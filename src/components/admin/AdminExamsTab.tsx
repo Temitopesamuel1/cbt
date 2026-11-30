@@ -16,6 +16,7 @@ import {
   Settings,
   Image as ImageIcon,
   ShieldAlert,
+  ListOrdered,
   X
 } from 'lucide-react';
 import {
@@ -37,7 +38,9 @@ import {
   fetchQuestions,
   saveQuestion,
   deleteQuestion,
-  reconcileExamTargetComponentInBroadsheet
+  reconcileExamTargetComponentInBroadsheet,
+  renumberExamQuestions,
+  hasDuplicateOrGappedQuestionNumbers
 } from '../../services/firebase';
 import { StudentTimerResetModal } from '../common/StudentTimerResetModal';
 import { FormattedAcademicText } from '../common/FormattedAcademicText';
@@ -128,6 +131,7 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
   const [activeExamForQuestions, setActiveExamForQuestions] = useState<Examination | null>(null);
   const [examQuestions, setExamQuestions] = useState<Question[]>([]);
   const [loadingQuestions, setLoadingQuestions] = useState(false);
+  const [arrangingQuestions, setArrangingQuestions] = useState(false);
 
   // Add / Edit Single Question
   const [showQuestionEditModal, setShowQuestionEditModal] = useState(false);
@@ -476,6 +480,35 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
         }
       }
     });
+  };
+
+  const handleArrangeQuestionNumbers = async () => {
+    if (!activeExamForQuestions || arrangingQuestions) return;
+    setArrangingQuestions(true);
+    try {
+      const arranged = await renumberExamQuestions(
+        activeExamForQuestions.id,
+        activeExamForQuestions.subjectName
+      );
+      setExamQuestions(arranged);
+      if (arranged.length !== activeExamForQuestions.totalQuestions) {
+        setActiveExamForQuestions({
+          ...activeExamForQuestions,
+          totalQuestions: arranged.length,
+          updatedAt: new Date().toISOString()
+        });
+      }
+      onExamsUpdated();
+      showNotification(
+        arranged.length > 0
+          ? `Arranged & synced ${arranged.length} ${activeExamForQuestions.subjectName} question(s) sequentially (Q1–Q${arranged.length}).`
+          : 'No questions found in this examination.'
+      );
+    } catch (err: any) {
+      showNotification(err?.message || 'Failed to arrange question numbers.', 'error');
+    } finally {
+      setArrangingQuestions(false);
+    }
   };
 
   // Filtered exams
@@ -1028,6 +1061,16 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
               </div>
               <div className="flex items-center gap-2">
                 <button
+                  type="button"
+                  onClick={handleArrangeQuestionNumbers}
+                  disabled={examQuestions.length === 0 || arrangingQuestions}
+                  className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-45"
+                  title="Automatically arrange all questions sequentially (Q1, Q2, ... without duplicates)"
+                >
+                  <ListOrdered className="w-3.5 h-3.5" />
+                  <span>{arrangingQuestions ? 'Arranging...' : 'Arrange & Sync Numbers'}</span>
+                </button>
+                <button
                   onClick={handleOpenAddQuestion}
                   className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs"
                 >
@@ -1044,6 +1087,25 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
             </div>
 
             <div className="p-6 overflow-y-auto flex-1 space-y-4">
+              {!loadingQuestions && hasDuplicateOrGappedQuestionNumbers(examQuestions) && (
+                <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-amber-950 font-semibold">
+                    <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>
+                      Duplicate or skipped question numbers found in this {activeExamForQuestions.subjectName} paper.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleArrangeQuestionNumbers}
+                    disabled={arrangingQuestions}
+                    className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg shrink-0 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <ListOrdered className="w-3.5 h-3.5" />
+                    <span>{arrangingQuestions ? 'Syncing...' : `Arrange Q1–Q${examQuestions.length} Now`}</span>
+                  </button>
+                </div>
+              )}
               {loadingQuestions ? (
                 <div className="py-12 text-center text-xs text-slate-500">
                   Loading question items...
@@ -1129,6 +1191,21 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
             </h3>
 
             <form onSubmit={handleSaveQuestion} className="space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="w-28">
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Question #</label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={questionForm.questionNumber}
+                    onChange={(e) => setQuestionForm({ ...questionForm, questionNumber: Math.max(1, Number(e.target.value) || 1) })}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-xl font-mono font-bold"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500 pt-4">
+                  Automatically re-numbers without duplicates on save.
+                </p>
+              </div>
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
                   <label className="block text-xs font-bold text-slate-700">Question Text (supports ^2, _2, \sqrt{'{x}'}, \frac{'{a}{b}'})</label>

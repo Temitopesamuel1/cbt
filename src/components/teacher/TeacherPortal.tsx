@@ -38,6 +38,7 @@ import {
   CheckSquare,
   Activity,
   Image as ImageIcon,
+  ListOrdered,
   X
 } from 'lucide-react';
 import { StudentBatchUploadModal } from './StudentBatchUploadModal';
@@ -99,7 +100,9 @@ import {
   fetchSubmissions,
   subscribeSubmissions,
   logoutTeacher,
-  reconcileExamTargetComponentInBroadsheet
+  reconcileExamTargetComponentInBroadsheet,
+  renumberExamQuestions,
+  hasDuplicateOrGappedQuestionNumbers
 } from '../../services/firebase';
 
 interface TeacherPortalProps {
@@ -178,6 +181,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const [isSavingExam, setIsSavingExam] = useState(false);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [replaceQuestionsOnUpload, setReplaceQuestionsOnUpload] = useState(true);
+  const [isArrangingQuestions, setIsArrangingQuestions] = useState(false);
   const [students, setStudents] = useState<Student[]>([]);
   const [classes, setClasses] = useState<SchoolClass[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -816,7 +820,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
     await saveQuestion(selectedExamId, newQ);
 
-    const updatedQs = [...questions.filter(q => q.id !== qId), newQ].sort((a, b) => a.questionNumber - b.questionNumber);
+    const updatedQs = await fetchQuestions(selectedExamId);
     setQuestions(updatedQs);
     setExams(prev => prev.map(ex => ex.id === selectedExamId ? { ...ex, totalQuestions: updatedQs.length } : ex));
 
@@ -835,6 +839,31 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       topic: 'General Concepts',
       explanation: ''
     });
+    showToast(`Question saved and arranged sequentially (Q1–Q${updatedQs.length}).`);
+  };
+
+  const handleArrangeQuestionNumbers = async () => {
+    if (!selectedExamId || isArrangingQuestions) return;
+    const targetExam = exams.find(e => e.id === selectedExamId);
+    setIsArrangingQuestions(true);
+    try {
+      const arranged = await renumberExamQuestions(selectedExamId, targetExam?.subjectName);
+      setQuestions(arranged);
+      setExams(prev =>
+        prev.map(ex =>
+          ex.id === selectedExamId ? { ...ex, totalQuestions: arranged.length } : ex
+        )
+      );
+      showToast(
+        arranged.length > 0
+          ? `Arranged & synced ${arranged.length} ${targetExam?.subjectName || ''} question(s) sequentially (Q1–Q${arranged.length}).`
+          : 'No questions to arrange in this examination.'
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Could not arrange question numbers.', 'error');
+    } finally {
+      setIsArrangingQuestions(false);
+    }
   };
 
   const handleDeleteQuestion = (qId: string) => {
@@ -846,12 +875,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       onConfirm: async () => {
         try {
           await deleteQuestion(examIdSnapshot, qId);
-          setQuestions(prev => {
-            const next = prev.filter(q => q.id !== qId);
-            setExams(exList => exList.map(ex => ex.id === examIdSnapshot ? { ...ex, totalQuestions: next.length } : ex));
-            return next;
-          });
-          showToast('Question deleted.');
+          const remaining = await fetchQuestions(examIdSnapshot);
+          setQuestions(remaining);
+          setExams(exList => exList.map(ex => ex.id === examIdSnapshot ? { ...ex, totalQuestions: remaining.length } : ex));
+          showToast(`Question deleted. Remaining ${remaining.length} question(s) arranged sequentially.`);
         } catch {
           showToast('Failed to delete question.', 'error');
         }
@@ -918,11 +945,15 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const handleImportCsvQuestions = async () => {
     if (!selectedExamId || csvPreview.length === 0) return;
     const targetExam = exams.find(e => e.id === selectedExamId);
+    const prevCount = replaceQuestionsOnUpload ? 0 : questions.length;
+    const batchTs = Date.now();
 
     const questionsToSave: Question[] = csvPreview.map((item, idx) => ({
-      id: `q-csv-${Date.now()}-${idx}-${Math.random().toString(36).substr(2, 5)}`,
+      id: `q-csv-${batchTs}-${idx}-${Math.random().toString(36).substr(2, 5)}`,
       examId: selectedExamId,
-      questionNumber: item.questionNumber || (idx + 1),
+      questionNumber: replaceQuestionsOnUpload
+        ? item.questionNumber || (idx + 1)
+        : prevCount + idx + 1,
       text: item.text || '',
       optionA: item.optionA || '',
       optionB: item.optionB || '',
@@ -938,9 +969,15 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
     const updated = await fetchQuestions(selectedExamId);
     setQuestions(updated);
+    setExams(prev => prev.map(ex => ex.id === selectedExamId ? { ...ex, totalQuestions: updated.length } : ex));
     setShowCsvImportModal(false);
     setCsvText('');
     setCsvPreview([]);
+    showToast(
+      replaceQuestionsOnUpload
+        ? `Imported ${updated.length} questions (Q1–Q${updated.length}) for ${targetExam?.subjectName || 'this exam'}.`
+        : `Appended ${csvPreview.length} new questions (auto-numbered Q${prevCount + 1}–Q${updated.length}). Total: ${updated.length}.`
+    );
   };
 
   // CSV Export for Questions (Allows Excel Editing and Re-upload)
@@ -2034,10 +2071,21 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 </select>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleArrangeQuestionNumbers}
+                  disabled={questions.length === 0 || isArrangingQuestions}
+                  className="px-3 py-2 text-xs font-bold text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 transition-colors flex items-center gap-1.5 shadow-sm disabled:opacity-45 cursor-pointer"
+                  title="Automatically arrange same-subject questions sequentially (Q1, Q2, ... without duplicates or gaps)"
+                >
+                  <ListOrdered className="w-3.5 h-3.5 text-amber-700" />
+                  <span>{isArrangingQuestions ? 'Arranging...' : 'Arrange & Sync Numbers'}</span>
+                </button>
+
                 <button
                   onClick={handleExportQuestionsCsv}
-                  className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors flex items-center gap-1.5 shadow-sm"
+                  className="px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors flex items-center gap-1.5 shadow-sm cursor-pointer"
                   title="Download all questions as CSV to edit in Microsoft Excel"
                 >
                   <Download className="w-3.5 h-3.5 text-slate-600" />
@@ -2045,8 +2093,11 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 </button>
 
                 <button
-                  onClick={() => setShowCsvImportModal(true)}
-                  className="px-3 py-2 text-xs font-semibold text-blue-900 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors flex items-center gap-1.5 shadow-sm"
+                  onClick={() => {
+                    setReplaceQuestionsOnUpload(questions.length === 0);
+                    setShowCsvImportModal(true);
+                  }}
+                  className="px-3 py-2 text-xs font-semibold text-blue-900 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors flex items-center gap-1.5 shadow-sm cursor-pointer"
                   title="Upload CSV question bank from Excel"
                 >
                   <Upload className="w-3.5 h-3.5" />
@@ -2071,13 +2122,34 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                     });
                     setShowAddQuestionModal(true);
                   }}
-                  className="px-4 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg shadow-sm transition-colors flex items-center gap-1.5"
+                  className="px-4 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg shadow-sm transition-colors flex items-center gap-1.5 cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
                   <span>Add Question</span>
                 </button>
               </div>
             </div>
+
+            {/* Duplicate / Non-Sequential Warning Banner */}
+            {hasDuplicateOrGappedQuestionNumbers(questions) && (
+              <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2 text-amber-950 font-semibold">
+                  <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>
+                    Duplicate or skipped question numbers detected in this {selectedExam?.subjectName || 'subject'} bank. Click to re-arrange sequentially from Q1 to Q{questions.length}.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleArrangeQuestionNumbers}
+                  disabled={isArrangingQuestions}
+                  className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg shadow-xs shrink-0 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <ListOrdered className="w-3.5 h-3.5" />
+                  <span>{isArrangingQuestions ? 'Syncing...' : `Arrange Q1–Q${questions.length} Now`}</span>
+                </button>
+              </div>
+            )}
 
             {/* Questions Table */}
             <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
@@ -3429,22 +3501,42 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 </button>
               </div>
 
-              <div className="p-3 bg-amber-50/70 border border-amber-200 rounded-xl flex items-center justify-between gap-3">
-                <div>
-                  <div className="font-bold text-slate-800 text-xs">Separate & Unique Question Bank</div>
-                  <div className="text-[11px] text-slate-600">
-                    Replace existing questions in this exam so each question file upload is unique and separate (does not append to previous uploads).
+              <div className="p-3 bg-amber-50/70 border border-amber-200 rounded-xl space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-bold text-slate-800 text-xs">
+                    Upload Numbering & Sync Mode ({questions.length} existing in {selectedExam?.subjectName || 'exam'})
                   </div>
                 </div>
-                <label className="flex items-center gap-1.5 cursor-pointer font-bold text-xs text-blue-900 shrink-0">
-                  <input
-                    type="checkbox"
-                    checked={replaceQuestionsOnUpload}
-                    onChange={(e) => setReplaceQuestionsOnUpload(e.target.checked)}
-                    className="w-4 h-4 rounded text-blue-900"
-                  />
-                  <span>Replace existing</span>
-                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setReplaceQuestionsOnUpload(false)}
+                    className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                      !replaceQuestionsOnUpload
+                        ? 'bg-blue-900 text-white border-blue-900 shadow-xs'
+                        : 'bg-white text-slate-700 border-slate-300 hover:border-blue-400'
+                    }`}
+                  >
+                    <div className="font-bold text-[11px]">Append & Auto-Number</div>
+                    <div className={`text-[10px] ${!replaceQuestionsOnUpload ? 'text-blue-200' : 'text-slate-500'}`}>
+                      Continues from Q{questions.length + 1} (no duplicates)
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReplaceQuestionsOnUpload(true)}
+                    className={`p-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                      replaceQuestionsOnUpload
+                        ? 'bg-amber-700 text-white border-amber-700 shadow-xs'
+                        : 'bg-white text-slate-700 border-slate-300 hover:border-amber-400'
+                    }`}
+                  >
+                    <div className="font-bold text-[11px]">Replace Existing Bank</div>
+                    <div className={`text-[10px] ${replaceQuestionsOnUpload ? 'text-amber-100' : 'text-slate-500'}`}>
+                      Replaces existing questions & starts from Q1
+                    </div>
+                  </button>
+                </div>
               </div>
 
               <div>
@@ -3485,17 +3577,20 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               {csvPreview.length > 0 && (
                 <div>
                   <h4 className="font-bold text-slate-900 mb-2">
-                    Parsed Questions Preview ({csvPreview.length} Ready):
+                    Parsed Questions Preview ({csvPreview.length} Ready · Will save as Q{replaceQuestionsOnUpload ? 1 : questions.length + 1}–Q{(replaceQuestionsOnUpload ? 0 : questions.length) + csvPreview.length}):
                   </h4>
                   <div className="max-h-40 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100 text-[11px]">
-                    {csvPreview.map((item, idx) => (
-                      <div key={idx} className="p-2 flex items-center justify-between gap-2">
-                        <span className="font-bold font-mono">Q{item.questionNumber}:</span>
-                        <span className="truncate flex-1">{item.text}</span>
-                        <span className="font-mono text-slate-500 font-semibold">{item.topic}</span>
-                        <span className="font-bold text-emerald-700 font-mono">Key: {item.correctOption}</span>
-                      </div>
-                    ))}
+                    {csvPreview.map((item, idx) => {
+                      const effectiveNum = replaceQuestionsOnUpload ? idx + 1 : questions.length + idx + 1;
+                      return (
+                        <div key={idx} className="p-2 flex items-center justify-between gap-2">
+                          <span className="font-bold font-mono text-blue-900">Q{effectiveNum}:</span>
+                          <span className="truncate flex-1">{item.text}</span>
+                          <span className="font-mono text-slate-500 font-semibold">{item.topic}</span>
+                          <span className="font-bold text-emerald-700 font-mono">Key: {item.correctOption}</span>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

@@ -2545,6 +2545,135 @@ export async function fetchStudentAttempts(studentId: string): Promise<ExamAttem
   return Array.from(map.values());
 }
 
+function extractQuestionCreatedMs(id?: string): number {
+  if (!id) return 0;
+  const match = id.match(/(?:^|[-_])(1\d{12})(?:[-_]|$)/);
+  return match ? Number(match[1]) : 0;
+}
+
+export function hasDuplicateOrGappedQuestionNumbers(questions: Question[]): boolean {
+  if (!questions || questions.length === 0) return false;
+  const sorted = [...questions].sort(
+    (a, b) => (Number(a.questionNumber) || 0) - (Number(b.questionNumber) || 0)
+  );
+  for (let i = 0; i < sorted.length; i++) {
+    if (Number(sorted[i].questionNumber) !== i + 1) return true;
+  }
+  return false;
+}
+
+export function arrangeSequentialQuestionNumbers(
+  list: Question[],
+  preferredSubject?: string
+): Question[] {
+  if (!list || list.length === 0) return [];
+  const normPref = (preferredSubject || '').trim().toLowerCase();
+
+  const byId = new Map<string, Question>();
+  list.forEach(q => {
+    if (q && q.id) byId.set(q.id, q);
+  });
+  const uniqueList = Array.from(byId.values());
+
+  // Group by normalized subject so same-subject questions remain cleanly arranged together
+  const subjectGroups = new Map<string, Question[]>();
+  uniqueList.forEach(q => {
+    const subjRaw = (q.subject || preferredSubject || 'General').trim();
+    const subjKey = subjRaw.toLowerCase();
+    const arr = subjectGroups.get(subjKey) || [];
+    arr.push(
+      preferredSubject && (!q.subject || q.subject === 'General')
+        ? { ...q, subject: preferredSubject }
+        : q
+    );
+    subjectGroups.set(subjKey, arr);
+  });
+
+  const orderedSubjectKeys = Array.from(subjectGroups.keys()).sort((a, b) => {
+    if (normPref) {
+      if (a === normPref && b !== normPref) return -1;
+      if (b === normPref && a !== normPref) return 1;
+    }
+    return a.localeCompare(b);
+  });
+
+  const arranged: Question[] = [];
+
+  for (const subjKey of orderedSubjectKeys) {
+    const group = subjectGroups.get(subjKey) || [];
+    const preSorted = [...group].sort((a, b) => {
+      const nDiff = (Number(a.questionNumber) || 999999) - (Number(b.questionNumber) || 999999);
+      if (nDiff !== 0) return nDiff;
+      const tDiff = extractQuestionCreatedMs(a.id) - extractQuestionCreatedMs(b.id);
+      if (tDiff !== 0) return tDiff;
+      return (a.id || '').localeCompare(b.id || '');
+    });
+
+    // Separate duplicate numberings into sequential waves so Batch 1 (Q1-20) stays before Batch 2 (Q21-40)
+    const waves: Question[][] = [];
+    for (const q of preSorted) {
+      const qNum = Number(q.questionNumber) || 0;
+      let placed = false;
+      for (const wave of waves) {
+        if (!wave.some(existing => (Number(existing.questionNumber) || 0) === qNum)) {
+          wave.push(q);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        waves.push([q]);
+      }
+    }
+
+    waves.forEach(wave => {
+      wave.sort((a, b) => (Number(a.questionNumber) || 999999) - (Number(b.questionNumber) || 999999));
+      arranged.push(...wave);
+    });
+  }
+
+  return arranged.map((q, idx) => ({
+    ...q,
+    questionNumber: idx + 1
+  }));
+}
+
+function readLocalQuestionsCache(examId: string): Question[] {
+  try {
+    const raw = localStorage.getItem(`prime_cbt_questions_${examId}`);
+    if (raw) {
+      const parsed: Question[] = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.sort(
+          (a, b) =>
+            (Number(a.questionNumber) || 0) - (Number(b.questionNumber) || 0) ||
+            (a.id || '').localeCompare(b.id || '')
+        );
+      }
+    }
+  } catch {}
+  return [];
+}
+
+function writeLocalQuestionsCache(examId: string, list: Question[]): void {
+  try {
+    localStorage.setItem(`prime_cbt_questions_${examId}`, JSON.stringify(list));
+  } catch {}
+  try {
+    const exams = readLocalExaminations();
+    let modified = false;
+    const now = new Date().toISOString();
+    const updated = exams.map(e => {
+      if (e.id === examId) {
+        modified = true;
+        return { ...e, totalQuestions: list.length, updatedAt: now };
+      }
+      return e;
+    });
+    if (modified) writeLocalExaminations(updated);
+  } catch {}
+}
+
 // Question Service methods (Server-First Sync across Systems)
 export async function fetchQuestions(examId: string): Promise<Question[]> {
   if (getDeletedExamIds().has(examId) || pendingExamDeletes.has(examId)) {
@@ -2556,7 +2685,7 @@ export async function fetchQuestions(examId: string): Promise<Question[]> {
 
   try {
     const snapshot = isOnline
-      ? await getDocsFromServer(colRef).catch(() => getDocs(colRef))
+      ? await getDocsServerWithFallback(colRef, 4500)
       : await getDocs(colRef);
 
     if (!snapshot.metadata.fromCache) {
@@ -2564,7 +2693,12 @@ export async function fetchQuestions(examId: string): Promise<Question[]> {
       snapshot.forEach(docSnap => {
         questions.push({ id: docSnap.id, ...docSnap.data() } as Question);
       });
-      const sorted = questions.sort((a, b) => a.questionNumber - b.questionNumber);
+      const sorted = questions.sort(
+        (a, b) =>
+          (Number(a.questionNumber) || 0) - (Number(b.questionNumber) || 0) ||
+          extractQuestionCreatedMs(a.id) - extractQuestionCreatedMs(b.id) ||
+          (a.id || '').localeCompare(b.id || '')
+      );
       try {
         localStorage.setItem(`prime_cbt_questions_${examId}`, JSON.stringify(sorted));
       } catch {}
@@ -2574,13 +2708,8 @@ export async function fetchQuestions(examId: string): Promise<Question[]> {
     console.warn('Firestore questions fetch fallback to local cache:', examId, error);
   }
 
-  try {
-    const raw = localStorage.getItem(`prime_cbt_questions_${examId}`);
-    if (raw) {
-      const parsed: Question[] = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed.sort((a, b) => a.questionNumber - b.questionNumber);
-    }
-  } catch {}
+  const cached = readLocalQuestionsCache(examId);
+  if (cached.length > 0) return cached;
 
   if (!isSchoolBootstrapped()) {
     return DEFAULT_QUESTIONS_MAP[examId] || [];
@@ -2588,81 +2717,219 @@ export async function fetchQuestions(examId: string): Promise<Question[]> {
   return [];
 }
 
-export async function saveQuestion(examId: string, question: Question): Promise<void> {
-  const cleanQuestion = sanitizeFirestoreData(question);
-  let totalCount = 1;
+// Re-indexes all questions in an examination sequentially (1..N) without duplicates or gaps and persists to Firestore
+export async function renumberExamQuestions(
+  examId: string,
+  preferredSubject?: string
+): Promise<Question[]> {
+  if (!examId || getDeletedExamIds().has(examId) || pendingExamDeletes.has(examId)) {
+    return [];
+  }
 
-  // Update local cache
+  let subjectHint = preferredSubject;
+  if (!subjectHint) {
+    const localExam = readLocalExaminations().find(e => e.id === examId);
+    if (localExam?.subjectName) {
+      subjectHint = localExam.subjectName;
+    } else {
+      const remoteExam = await getExaminationById(examId).catch(() => null);
+      if (remoteExam?.subjectName) subjectHint = remoteExam.subjectName;
+    }
+  }
+
+  const colRef = collection(db, 'examinations', examId, 'questions');
+  const existingMap = new Map<string, Question>();
+  readLocalQuestionsCache(examId).forEach(q => {
+    if (q && q.id) existingMap.set(q.id, q);
+  });
+
   try {
-    const raw = localStorage.getItem(`prime_cbt_questions_${examId}`);
-    const list: Question[] = raw ? JSON.parse(raw) : [];
-    const filtered = list.filter(q => q.id !== cleanQuestion.id);
-    const updated = [...filtered, cleanQuestion].sort((a, b) => a.questionNumber - b.questionNumber);
-    totalCount = updated.length;
-    localStorage.setItem(`prime_cbt_questions_${examId}`, JSON.stringify(updated));
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+    const snap = isOnline
+      ? await getDocsServerWithFallback(colRef, 4500)
+      : await getDocs(colRef);
+    if (!snap.metadata.fromCache) {
+      existingMap.clear();
+    }
+    snap.forEach(d => {
+      existingMap.set(d.id, { id: d.id, ...d.data() } as Question);
+    });
   } catch {}
 
+  const rawList = Array.from(existingMap.values());
+  const arranged = arrangeSequentialQuestionNumbers(rawList, subjectHint);
+  writeLocalQuestionsCache(examId, arranged);
+
+  const prevById = new Map<string, Question>();
+  rawList.forEach(q => prevById.set(q.id, q));
+
+  const changedDocs = arranged.filter(q => {
+    const prev = prevById.get(q.id);
+    return !prev || prev.questionNumber !== q.questionNumber || prev.subject !== q.subject;
+  });
+
+  const now = new Date().toISOString();
+  const commitChanges = async () => {
+    const CHUNK_SIZE = 350;
+    if (changedDocs.length === 0) {
+      await setDoc(
+        doc(db, 'examinations', examId),
+        { totalQuestions: arranged.length, updatedAt: now },
+        { merge: true }
+      );
+      return;
+    }
+    for (let i = 0; i < changedDocs.length; i += CHUNK_SIZE) {
+      const chunk = changedDocs.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      chunk.forEach(q => {
+        batch.set(doc(db, 'examinations', examId, 'questions', q.id), sanitizeFirestoreData(q), { merge: true });
+      });
+      if (i + CHUNK_SIZE >= changedDocs.length) {
+        batch.set(
+          doc(db, 'examinations', examId),
+          { totalQuestions: arranged.length, updatedAt: now },
+          { merge: true }
+        );
+      }
+      await batch.commit();
+    }
+  };
+
+  await commitFirestoreFast(commitChanges(), OperationType.WRITE, `examinations/${examId}/questions/renumber`, 10000);
+  broadcastExamSync('EXAM_SAVED', { examId });
+  return arranged;
+}
+
+export async function saveQuestion(examId: string, question: Question): Promise<void> {
+  const cleanQuestion = sanitizeFirestoreData(question);
+  const existingMap = new Map<string, Question>();
+  readLocalQuestionsCache(examId).forEach(q => {
+    if (q && q.id) existingMap.set(q.id, q);
+  });
+
+  // Ensure we also know about any cloud questions not yet cached locally
+  if (existingMap.size === 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+    try {
+      const snap = await getDocsServerWithFallback(collection(db, 'examinations', examId, 'questions'), 3000);
+      snap.forEach(d => {
+        existingMap.set(d.id, { id: d.id, ...d.data() } as Question);
+      });
+    } catch {}
+  }
+
+  const prevExisting = Array.from(existingMap.values());
+  const others = arrangeSequentialQuestionNumbers(
+    prevExisting.filter(q => q.id !== cleanQuestion.id),
+    cleanQuestion.subject
+  );
+
+  const requestedPos = Math.max(
+    1,
+    Math.min(others.length + 1, Number(cleanQuestion.questionNumber) || others.length + 1)
+  );
+  const mergedOrdered = [...others];
+  mergedOrdered.splice(requestedPos - 1, 0, cleanQuestion);
+  const finalOrdered = mergedOrdered.map((q, idx) => ({
+    ...q,
+    questionNumber: idx + 1
+  }));
+
+  writeLocalQuestionsCache(examId, finalOrdered);
+
+  const prevNumMap = new Map<string, number>();
+  prevExisting.forEach(q => prevNumMap.set(q.id, Number(q.questionNumber)));
+  const docsToWrite = finalOrdered.filter(
+    q => q.id === cleanQuestion.id || prevNumMap.get(q.id) !== q.questionNumber
+  );
+
   const path = `examinations/${examId}/questions/${cleanQuestion.id}`;
-  const writePromise = Promise.all([
-    setDoc(doc(db, 'examinations', examId, 'questions', cleanQuestion.id), cleanQuestion, { merge: true }),
-    setDoc(
+  const now = new Date().toISOString();
+  const writePromise = (async () => {
+    const batch = writeBatch(db);
+    docsToWrite.forEach(q => {
+      batch.set(doc(db, 'examinations', examId, 'questions', q.id), sanitizeFirestoreData(q), { merge: true });
+    });
+    batch.set(
       doc(db, 'examinations', examId),
-      { totalQuestions: totalCount, updatedAt: new Date().toISOString() },
+      { totalQuestions: finalOrdered.length, updatedAt: now },
       { merge: true }
-    ).catch(() => {})
-  ]);
+    );
+    await batch.commit();
+  })();
 
   await commitFirestoreFast(writePromise, OperationType.WRITE, path);
   broadcastExamSync('EXAM_SAVED', { examId });
 }
 
-// Batch save questions atomically via chunked writeBatch with explicit Replace vs Append control
+// Batch save questions atomically via chunked writeBatch with automatic sequential numbering (no duplicates)
 export async function saveQuestionsBatch(examId: string, newQuestions: Question[], replaceExisting = true): Promise<void> {
   const cleanNew = newQuestions.map(q => sanitizeFirestoreData(q));
+  const examMeta = readLocalExaminations().find(e => e.id === examId);
+  const subjectHint = examMeta?.subjectName || cleanNew.find(q => q.subject && q.subject !== 'General')?.subject;
+
+  let existingRemote: Question[] = [];
+  const existingIdsOnServer = new Set<string>();
+  try {
+    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+    const colRef = collection(db, 'examinations', examId, 'questions');
+    const existingSnap = isOnline
+      ? await getDocsServerWithFallback(colRef, 4500)
+      : await getDocs(colRef);
+    existingSnap.forEach(d => {
+      existingIdsOnServer.add(d.id);
+      existingRemote.push({ id: d.id, ...d.data() } as Question);
+    });
+  } catch {
+    existingRemote = readLocalQuestionsCache(examId);
+  }
+
+  const newIds = new Set(cleanNew.map(q => q.id));
   let finalList: Question[] = [];
+  let changedExisting: Question[] = [];
 
-  try {
-    if (replaceExisting) {
-      finalList = [...cleanNew];
-    } else {
-      const raw = localStorage.getItem(`prime_cbt_questions_${examId}`);
-      const list: Question[] = raw ? JSON.parse(raw) : [];
-      const newIds = new Set(cleanNew.map(q => q.id));
-      finalList = [...list.filter(q => !newIds.has(q.id)), ...cleanNew];
-    }
-    finalList.sort((a, b) => a.questionNumber - b.questionNumber);
-    localStorage.setItem(`prime_cbt_questions_${examId}`, JSON.stringify(finalList));
-  } catch {}
+  if (replaceExisting) {
+    finalList = arrangeSequentialQuestionNumbers(cleanNew, subjectHint);
+  } else {
+    const baseExisting =
+      existingRemote.length > 0 ? existingRemote : readLocalQuestionsCache(examId);
+    const keptExistingRaw = baseExisting.filter(q => !newIds.has(q.id));
+    const arrangedExisting = arrangeSequentialQuestionNumbers(keptExistingRaw, subjectHint);
 
-  // Update exam's totalQuestions in local cache
-  try {
-    const rawExams = localStorage.getItem('prime_cbt_saved_examinations');
-    if (rawExams) {
-      const exams: Examination[] = JSON.parse(rawExams);
-      const target = exams.find(e => e.id === examId);
-      if (target) {
-        target.totalQuestions = finalList.length;
-        target.updatedAt = new Date().toISOString();
-        localStorage.setItem('prime_cbt_saved_examinations', JSON.stringify(exams));
-      }
-    }
-  } catch {}
+    const prevNumMap = new Map<string, number>();
+    keptExistingRaw.forEach(q => prevNumMap.set(q.id, Number(q.questionNumber)));
+    changedExisting = arrangedExisting.filter(q => prevNumMap.get(q.id) !== q.questionNumber);
+
+    const incomingSorted = [...cleanNew].sort(
+      (a, b) => (Number(a.questionNumber) || 0) - (Number(b.questionNumber) || 0)
+    );
+    const offset = arrangedExisting.length;
+    const numberedIncoming = incomingSorted.map((q, idx) => ({
+      ...q,
+      subject: q.subject && q.subject !== 'General' ? q.subject : subjectHint || q.subject || 'General',
+      questionNumber: offset + idx + 1
+    }));
+
+    finalList = [...arrangedExisting, ...numberedIncoming];
+  }
+
+  writeLocalQuestionsCache(examId, finalList);
 
   const syncBatch = async () => {
     const deleteRefs: ReturnType<typeof doc>[] = [];
     if (replaceExisting) {
-      try {
-        const existingSnap = await getDocs(collection(db, 'examinations', examId, 'questions'));
-        const keepIds = new Set(cleanNew.map(q => q.id));
-        existingSnap.forEach(d => {
-          if (!keepIds.has(d.id)) {
-            deleteRefs.push(d.ref);
-          }
-        });
-      } catch {}
+      const keepIds = new Set(finalList.map(q => q.id));
+      existingIdsOnServer.forEach(id => {
+        if (!keepIds.has(id)) {
+          deleteRefs.push(doc(db, 'examinations', examId, 'questions', id));
+        }
+      });
     }
 
-    const ops: Array<() => void> = [];
+    const docsToUpsert = replaceExisting
+      ? finalList
+      : [...changedExisting, ...finalList.filter(q => newIds.has(q.id))];
+
     const CHUNK_SIZE = 350;
     const now = new Date().toISOString();
 
@@ -2672,7 +2939,7 @@ export async function saveQuestionsBatch(examId: string, newQuestions: Question[
 
     const allOps: BatchOp[] = [
       ...deleteRefs.map(ref => ({ type: 'delete' as const, ref })),
-      ...cleanNew.map(q => ({ type: 'set' as const, q }))
+      ...docsToUpsert.map(q => ({ type: 'set' as const, q: sanitizeFirestoreData(q) }))
     ];
 
     if (allOps.length === 0) {
@@ -2705,7 +2972,6 @@ export async function saveQuestionsBatch(examId: string, newQuestions: Question[
       }
       await batch.commit();
     }
-    void ops;
   };
 
   await commitFirestoreFast(syncBatch(), OperationType.WRITE, `examinations/${examId}/questions`, 15000);
@@ -2713,55 +2979,46 @@ export async function saveQuestionsBatch(examId: string, newQuestions: Question[
 }
 
 export async function deleteQuestion(examId: string, questionId: string): Promise<void> {
-  let remainingCount: number | null = null;
-  try {
-    const raw = localStorage.getItem(`prime_cbt_questions_${examId}`);
-    if (raw) {
-      const list: Question[] = JSON.parse(raw);
-      const updated = list.filter(q => q.id !== questionId);
-      remainingCount = updated.length;
-      localStorage.setItem(`prime_cbt_questions_${examId}`, JSON.stringify(updated));
-    }
-  } catch {}
+  const localBefore = readLocalQuestionsCache(examId).filter(q => q.id !== questionId);
+  if (localBefore.length > 0) {
+    writeLocalQuestionsCache(examId, arrangeSequentialQuestionNumbers(localBefore));
+  } else {
+    writeLocalQuestionsCache(examId, []);
+  }
 
   const path = `examinations/${examId}/questions/${questionId}`;
   const runDelete = async () => {
     await deleteDoc(doc(db, 'examinations', examId, 'questions', questionId));
-    if (remainingCount === null) {
-      try {
-        const colRef = collection(db, 'examinations', examId, 'questions');
-        const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-        const snap = isOnline
-          ? await getDocsFromServer(colRef).catch(() => getDocs(colRef))
-          : await getDocs(colRef);
-        const remaining: Question[] = [];
-        snap.forEach(d => {
-          if (d.id !== questionId) remaining.push({ id: d.id, ...d.data() } as Question);
-        });
-        remainingCount = remaining.length;
-        try {
-          localStorage.setItem(
-            `prime_cbt_questions_${examId}`,
-            JSON.stringify(remaining.sort((a, b) => a.questionNumber - b.questionNumber))
-          );
-        } catch {}
-      } catch {}
-    }
+    try {
+      const colRef = collection(db, 'examinations', examId, 'questions');
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const snap = isOnline
+        ? await getDocsServerWithFallback(colRef, 4000)
+        : await getDocs(colRef);
+      const remaining: Question[] = [];
+      snap.forEach(d => {
+        if (d.id !== questionId) remaining.push({ id: d.id, ...d.data() } as Question);
+      });
 
-    if (remainingCount !== null) {
+      const arranged = arrangeSequentialQuestionNumbers(remaining);
+      const prevMap = new Map<string, number>();
+      remaining.forEach(q => prevMap.set(q.id, Number(q.questionNumber)));
+      const shifted = arranged.filter(q => prevMap.get(q.id) !== q.questionNumber);
+
+      writeLocalQuestionsCache(examId, arranged);
+
       const now = new Date().toISOString();
-      try {
-        const exams = readLocalExaminations().map(e =>
-          e.id === examId ? { ...e, totalQuestions: remainingCount!, updatedAt: now } : e
-        );
-        writeLocalExaminations(exams);
-      } catch {}
-      await setDoc(
+      const batch = writeBatch(db);
+      shifted.forEach(q => {
+        batch.set(doc(db, 'examinations', examId, 'questions', q.id), sanitizeFirestoreData(q), { merge: true });
+      });
+      batch.set(
         doc(db, 'examinations', examId),
-        { totalQuestions: remainingCount, updatedAt: now },
+        { totalQuestions: arranged.length, updatedAt: now },
         { merge: true }
-      ).catch(() => {});
-    }
+      );
+      await batch.commit();
+    } catch {}
   };
 
   await commitFirestoreFast(runDelete(), OperationType.DELETE, path);
