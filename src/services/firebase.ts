@@ -28,7 +28,12 @@ import {
   updateDoc,
   onSnapshot,
   arrayUnion,
-  arrayRemove
+  arrayRemove,
+  DocumentData,
+  DocumentReference,
+  DocumentSnapshot,
+  Query,
+  QuerySnapshot
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
@@ -57,7 +62,8 @@ import {
   getTargetComponentMax,
   formatOrdinalExamLabel,
   enrichSubmissionsWithOrdinals,
-  buildCanonicalCaRecordId
+  buildCanonicalCaRecordId,
+  calculateGrade
 } from '../types/cbt';
 import {
   DEFAULT_SCHOOL_CLASSES,
@@ -196,12 +202,12 @@ export function sanitizeFirestoreData<T>(value: T): T {
   return value;
 }
 
-// Await Firestore write cleanly when online (fast offline return if browser offline)
+// Await Firestore write cleanly when online (fast offline/slow-network return via local persistence)
 async function commitFirestoreFast(
   writePromise: Promise<unknown>,
   operationType: OperationType,
   path: string,
-  timeoutMs = 15000
+  timeoutMs = 3500
 ): Promise<void> {
   const guarded = writePromise.catch((error: unknown) => {
     const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
@@ -219,7 +225,7 @@ async function commitFirestoreFast(
   });
 
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    await Promise.race([guarded, new Promise<void>(resolve => setTimeout(resolve, 150))]);
+    await Promise.race([guarded, new Promise<void>(resolve => setTimeout(resolve, 120))]);
     return;
   }
 
@@ -262,14 +268,14 @@ function writeLocalAdminsList(list: AdminUser[]) {
   } catch {}
 }
 
-export async function fetchAdmins(): Promise<AdminUser[]> {
+export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
   const path = 'admins';
-  await fetchCloudSyncState(true).catch(() => null);
+  await fetchCloudSyncState(forceServer).catch(() => null);
   const deleted = getTombstoneSet(DELETED_ADMINS_KEY);
   const mergedMap = new Map<string, AdminUser>();
 
   try {
-    const snapshot = await fetchCollectionAuthoritative(path, true);
+    const snapshot = await fetchCollectionAuthoritative(path, forceServer);
     const isAuthoritative = !snapshot.metadata.fromCache;
 
     if (!isAuthoritative) {
@@ -348,6 +354,7 @@ export async function saveAdmin(admin: AdminUser): Promise<AdminUser> {
     writeLocalAdminsList([dataToSave, ...list]);
   } catch {}
 
+  invalidateCollectionCache('admins');
   broadcastEntitySync('adminsUpdated', 'ADMINS_UPDATED', { admin: dataToSave, adminId });
 
   const writePromise = Promise.all([
@@ -379,6 +386,7 @@ export async function deleteAdmin(adminId: string): Promise<void> {
     writeLocalAdminsList(readLocalAdminsList().filter(a => a.id !== adminId));
   } catch {}
 
+  invalidateCollectionCache('admins');
   broadcastEntitySync('adminsUpdated', 'ADMINS_UPDATED', { adminId, deleted: true });
 
   const delPromise = Promise.all([
@@ -796,16 +804,65 @@ function applyCloudSyncState(state?: CloudSyncState | null) {
 let cloudSyncStateCache: CloudSyncState | null = null;
 let cloudSyncStateFetchedAt = 0;
 let inFlightCloudSyncStatePromise: Promise<CloudSyncState | null> | null = null;
-const CLOUD_SYNC_STATE_TTL_MS = 5000;
+const CLOUD_SYNC_STATE_TTL_MS = 10000;
 
 function invalidateCloudSyncStateCache() {
   cloudSyncStateFetchedAt = 0;
   inFlightCloudSyncStatePromise = null;
 }
 
+const collectionSnapshotCache = new Map<string, { snapshot: QuerySnapshot<DocumentData>; fetchedAt: number }>();
+const inFlightCollectionQueries = new Map<string, Promise<QuerySnapshot<DocumentData>>>();
+const COLLECTION_CACHE_TTL_MS = 6000;
+
+function invalidateCollectionCache(collectionPath?: string) {
+  if (collectionPath) {
+    collectionSnapshotCache.delete(collectionPath);
+    inFlightCollectionQueries.delete(collectionPath);
+  } else {
+    collectionSnapshotCache.clear();
+    inFlightCollectionQueries.clear();
+  }
+}
+
+async function getDocServerWithFallback(
+  ref: DocumentReference<DocumentData>,
+  timeoutMs = 3500
+): Promise<DocumentSnapshot<DocumentData>> {
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (!isOnline) return getDoc(ref);
+  try {
+    return await Promise.race([
+      getDocFromServer(ref),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('getDoc timeout')), timeoutMs))
+    ]);
+  } catch {
+    return getDoc(ref);
+  }
+}
+
+async function getDocsServerWithFallback(
+  qRef: Query<DocumentData>,
+  timeoutMs = 4500
+): Promise<QuerySnapshot<DocumentData>> {
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (!isOnline) return getDocs(qRef);
+  try {
+    return await Promise.race([
+      getDocsFromServer(qRef),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('getDocs timeout')), timeoutMs))
+    ]);
+  } catch {
+    return getDocs(qRef);
+  }
+}
+
 async function fetchCloudSyncState(forceServer = false): Promise<CloudSyncState | null> {
   const now = Date.now();
-  if (cloudSyncStateCache && now - cloudSyncStateFetchedAt < CLOUD_SYNC_STATE_TTL_MS) {
+  if (!forceServer && cloudSyncStateCache && now - cloudSyncStateFetchedAt < CLOUD_SYNC_STATE_TTL_MS) {
+    return cloudSyncStateCache;
+  }
+  if (forceServer && cloudSyncStateCache && now - cloudSyncStateFetchedAt < 2500) {
     return cloudSyncStateCache;
   }
   if (inFlightCloudSyncStatePromise) {
@@ -815,17 +872,7 @@ async function fetchCloudSyncState(forceServer = false): Promise<CloudSyncState 
   inFlightCloudSyncStatePromise = (async () => {
     try {
       const ref = doc(db, 'settings', 'syncState');
-      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-      let snap;
-      if (forceServer && isOnline) {
-        try {
-          snap = await getDocFromServer(ref);
-        } catch {
-          snap = await getDoc(ref);
-        }
-      } else {
-        snap = await getDoc(ref);
-      }
+      const snap = forceServer ? await getDocServerWithFallback(ref, 3500) : await getDoc(ref);
       if (snap.exists()) {
         const data = snap.data() as CloudSyncState;
         applyCloudSyncState(data);
@@ -844,24 +891,39 @@ async function fetchCloudSyncState(forceServer = false): Promise<CloudSyncState 
   return inFlightCloudSyncStatePromise;
 }
 
-async function fetchCollectionAuthoritative(collectionPath: string, forceServer = false) {
+async function fetchCollectionAuthoritative(
+  collectionPath: string,
+  forceServer = false
+): Promise<QuerySnapshot<DocumentData>> {
+  const now = Date.now();
+  if (!forceServer) {
+    const cached = collectionSnapshotCache.get(collectionPath);
+    if (cached && now - cached.fetchedAt < COLLECTION_CACHE_TTL_MS) {
+      return cached.snapshot;
+    }
+    const existingFlight = inFlightCollectionQueries.get(collectionPath);
+    if (existingFlight) {
+      return existingFlight;
+    }
+  }
+
   const colRef = collection(db, collectionPath);
-  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-  if (isOnline && forceServer) {
+  const loadPromise = (async (): Promise<QuerySnapshot<DocumentData>> => {
     try {
-      return await getDocsFromServer(colRef);
-    } catch {
-      return await getDocs(colRef);
+      const snap = forceServer
+        ? await getDocsServerWithFallback(colRef, 5000)
+        : await getDocs(colRef);
+      collectionSnapshotCache.set(collectionPath, { snapshot: snap, fetchedAt: Date.now() });
+      return snap;
+    } finally {
+      inFlightCollectionQueries.delete(collectionPath);
     }
+  })();
+
+  if (!forceServer) {
+    inFlightCollectionQueries.set(collectionPath, loadPromise);
   }
-  if (isOnline) {
-    try {
-      return await getDocsFromServer(colRef);
-    } catch {
-      return await getDocs(colRef);
-    }
-  }
-  return await getDocs(colRef);
+  return loadPromise;
 }
 
 async function recordCloudDeletion(field: DeletionField, ids: string[]): Promise<void> {
@@ -936,7 +998,10 @@ function retainSyncStateListener(): () => void {
         { includeMetadataChanges: true },
         snap => {
           if (snap.exists()) {
-            applyCloudSyncState(snap.data() as CloudSyncState);
+            const syncData = snap.data() as CloudSyncState;
+            cloudSyncStateCache = syncData;
+            cloudSyncStateFetchedAt = Date.now();
+            applyCloudSyncState(syncData);
             if (typeof window !== 'undefined') {
               window.dispatchEvent(new CustomEvent('adminsUpdated', { detail: { type: 'SYNC_STATE' } }));
               window.dispatchEvent(new CustomEvent('prime_cbt_exams_updated', { detail: { type: 'SYNC_STATE' } }));
@@ -1004,14 +1069,14 @@ function writeLocalStaffList(list: StaffMember[]) {
   } catch {}
 }
 
-export async function fetchStaffMembers(): Promise<StaffMember[]> {
+export async function fetchStaffMembers(forceServer = false): Promise<StaffMember[]> {
   const path = 'teachers';
-  await fetchCloudSyncState(true).catch(() => null);
+  await fetchCloudSyncState(forceServer).catch(() => null);
   const deleted = getTombstoneSet(DELETED_STAFF_KEY);
   const mergedMap = new Map<string, StaffMember>();
 
   try {
-    const snapshot = await fetchCollectionAuthoritative(path, true);
+    const snapshot = await fetchCollectionAuthoritative(path, forceServer);
     const isAuthoritative = !snapshot.metadata.fromCache;
 
     if (!isAuthoritative) {
@@ -1085,6 +1150,7 @@ export async function saveStaffMember(staff: StaffMember): Promise<StaffMember> 
     writeLocalStaffList(list);
   } catch {}
 
+  invalidateCollectionCache('teachers');
   // 2. Broadcast real-time update immediately across portals & tabs
   broadcastEntitySync('staffUpdated', 'STAFF_UPDATED', { staff: cleanStaff, staffId: cleanStaff.id });
 
@@ -1115,6 +1181,7 @@ export async function deleteStaffMember(staffId: string): Promise<void> {
     writeLocalStaffList(list);
   } catch {}
 
+  invalidateCollectionCache('teachers');
   broadcastEntitySync('staffUpdated', 'STAFF_UPDATED', { staffId, deleted: true });
 
   const delPromise = Promise.all([
@@ -1368,6 +1435,7 @@ export async function updateTeacherProfile(staffId: string, updates: Partial<Sta
     }
   } catch {}
 
+  invalidateCollectionCache('teachers');
   // 2. Broadcast immediately across all portals & tabs
   broadcastEntitySync('staffUpdated', 'STAFF_UPDATED', { staff: mergedStaff, staffId });
 
@@ -1415,14 +1483,14 @@ function writeLocalClassesList(list: SchoolClass[]) {
   } catch {}
 }
 
-export async function fetchSchoolClasses(): Promise<SchoolClass[]> {
+export async function fetchSchoolClasses(forceServer = false): Promise<SchoolClass[]> {
   const path = 'classes';
-  await fetchCloudSyncState(true).catch(() => null);
+  await fetchCloudSyncState(forceServer).catch(() => null);
   const deleted = getTombstoneSet(DELETED_CLASSES_KEY);
   const mergedMap = new Map<string, SchoolClass>();
 
   try {
-    const snapshot = await fetchCollectionAuthoritative(path, true);
+    const snapshot = await fetchCollectionAuthoritative(path, forceServer);
     const isAuthoritative = !snapshot.metadata.fromCache;
 
     if (!isAuthoritative) {
@@ -1477,6 +1545,7 @@ export async function saveSchoolClass(c: SchoolClass): Promise<void> {
     writeLocalClassesList(list);
   } catch {}
 
+  invalidateCollectionCache('classes');
   broadcastEntitySync('classesUpdated', 'CLASSES_UPDATED', { classObj: cleanClass, classId: cleanClass.id });
 
   const writePromise = Promise.all([
@@ -1503,6 +1572,7 @@ export async function deleteSchoolClass(classId: string): Promise<void> {
     writeLocalClassesList(list);
   } catch {}
 
+  invalidateCollectionCache('classes');
   broadcastEntitySync('classesUpdated', 'CLASSES_UPDATED', { classId, deleted: true });
 
   const delPromise = Promise.all([
@@ -1617,14 +1687,14 @@ function writeLocalSubjectsList(list: Subject[]) {
   } catch {}
 }
 
-export async function fetchSubjects(): Promise<Subject[]> {
+export async function fetchSubjects(forceServer = false): Promise<Subject[]> {
   const path = 'subjects';
-  await fetchCloudSyncState(true).catch(() => null);
+  await fetchCloudSyncState(forceServer).catch(() => null);
   const deleted = getTombstoneSet(DELETED_SUBJECTS_KEY);
   const mergedMap = new Map<string, Subject>();
 
   try {
-    const snapshot = await fetchCollectionAuthoritative(path, true);
+    const snapshot = await fetchCollectionAuthoritative(path, forceServer);
     const isAuthoritative = !snapshot.metadata.fromCache;
 
     if (!isAuthoritative) {
@@ -1679,6 +1749,7 @@ export async function saveSubject(sub: Subject): Promise<void> {
     writeLocalSubjectsList(list);
   } catch {}
 
+  invalidateCollectionCache('subjects');
   broadcastEntitySync('subjectsUpdated', 'SUBJECTS_UPDATED', { subject: cleanSub, subjectId: cleanSub.id });
 
   const writePromise = Promise.all([
@@ -1705,6 +1776,7 @@ export async function deleteSubject(subjectId: string): Promise<void> {
     writeLocalSubjectsList(list);
   } catch {}
 
+  invalidateCollectionCache('subjects');
   broadcastEntitySync('subjectsUpdated', 'SUBJECTS_UPDATED', { subjectId, deleted: true });
 
   const delPromise = Promise.all([
@@ -1800,6 +1872,10 @@ export function subscribeSubjects(callback: (subjects: Subject[]) => void): () =
 
 // School Settings
 let pendingSchoolSettingsSave: SchoolSettings | null = null;
+let schoolSettingsCache: SchoolSettings | null = null;
+let schoolSettingsFetchedAt = 0;
+let inFlightSchoolSettingsPromise: Promise<SchoolSettings> | null = null;
+const SCHOOL_SETTINGS_TTL_MS = 8000;
 
 function normalizeSchoolSettingsData(raw?: Partial<SchoolSettings> | null): SchoolSettings {
   return {
@@ -1809,7 +1885,15 @@ function normalizeSchoolSettingsData(raw?: Partial<SchoolSettings> | null): Scho
   };
 }
 
-export async function fetchSchoolSettings(): Promise<SchoolSettings> {
+export async function fetchSchoolSettings(forceServer = false): Promise<SchoolSettings> {
+  const now = Date.now();
+  if (!forceServer && schoolSettingsCache && now - schoolSettingsFetchedAt < SCHOOL_SETTINGS_TTL_MS) {
+    return schoolSettingsCache;
+  }
+  if (!forceServer && inFlightSchoolSettingsPromise) {
+    return inFlightSchoolSettingsPromise;
+  }
+
   let localCached: SchoolSettings | null = null;
   try {
     const raw = localStorage.getItem('prime_edutech_school_settings');
@@ -1818,43 +1902,61 @@ export async function fetchSchoolSettings(): Promise<SchoolSettings> {
     }
   } catch {}
 
-  try {
-    const ref = doc(db, 'settings', 'school');
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-    const snap = isOnline
-      ? await getDocFromServer(ref).catch(() => getDoc(ref))
-      : await getDoc(ref);
+  const promise = (async () => {
+    try {
+      const ref = doc(db, 'settings', 'school');
+      const snap = forceServer
+        ? await getDocServerWithFallback(ref, 3500)
+        : await getDoc(ref);
 
-    if (snap.exists()) {
-      const data = snap.data() as SchoolSettings;
-      if (!data.schoolName || data.schoolName === 'PRIME EDUTECH') {
-        const merged = normalizeSchoolSettingsData({
-          ...data,
-          schoolName: "Honey's World High School",
-          address: data.address !== undefined ? data.address : DEFAULT_SCHOOL_SETTINGS.address,
-          location: data.location !== undefined ? data.location : DEFAULT_SCHOOL_SETTINGS.location
-        });
-        saveSchoolSettings(merged).catch(() => {});
-        return merged;
+      if (snap.exists()) {
+        const data = snap.data() as SchoolSettings;
+        if (!data.schoolName || data.schoolName === 'PRIME EDUTECH') {
+          const merged = normalizeSchoolSettingsData({
+            ...data,
+            schoolName: "Honey's World High School",
+            address: data.address !== undefined ? data.address : DEFAULT_SCHOOL_SETTINGS.address,
+            location: data.location !== undefined ? data.location : DEFAULT_SCHOOL_SETTINGS.location
+          });
+          schoolSettingsCache = merged;
+          schoolSettingsFetchedAt = Date.now();
+          saveSchoolSettings(merged).catch(() => {});
+          return merged;
+        }
+        const normalized = normalizeSchoolSettingsData(
+          pendingSchoolSettingsSave &&
+          new Date(pendingSchoolSettingsSave.updatedAt || 0).getTime() > new Date(data.updatedAt || 0).getTime()
+            ? pendingSchoolSettingsSave
+            : data
+        );
+        schoolSettingsCache = normalized;
+        schoolSettingsFetchedAt = Date.now();
+        try {
+          localStorage.setItem('prime_edutech_school_settings', JSON.stringify(normalized));
+        } catch {}
+        return normalized;
       }
-      const normalized = normalizeSchoolSettingsData(
-        pendingSchoolSettingsSave &&
-        new Date(pendingSchoolSettingsSave.updatedAt || 0).getTime() > new Date(data.updatedAt || 0).getTime()
-          ? pendingSchoolSettingsSave
-          : data
-      );
-      try {
-        localStorage.setItem('prime_edutech_school_settings', JSON.stringify(normalized));
-      } catch {}
-      return normalized;
+      if (localCached) {
+        schoolSettingsCache = localCached;
+        schoolSettingsFetchedAt = Date.now();
+        return localCached;
+      }
+      const defaultWithWeights = normalizeSchoolSettingsData(DEFAULT_SCHOOL_SETTINGS);
+      schoolSettingsCache = defaultWithWeights;
+      schoolSettingsFetchedAt = Date.now();
+      saveSchoolSettings(defaultWithWeights).catch(() => {});
+      return defaultWithWeights;
+    } catch {
+      return localCached || schoolSettingsCache || normalizeSchoolSettingsData(DEFAULT_SCHOOL_SETTINGS);
+    } finally {
+      inFlightSchoolSettingsPromise = null;
     }
-    if (localCached) return localCached;
-    const defaultWithWeights = normalizeSchoolSettingsData(DEFAULT_SCHOOL_SETTINGS);
-    saveSchoolSettings(defaultWithWeights).catch(() => {});
-    return defaultWithWeights;
-  } catch {
-    return localCached || normalizeSchoolSettingsData(DEFAULT_SCHOOL_SETTINGS);
+  })();
+
+  if (!forceServer) {
+    inFlightSchoolSettingsPromise = promise;
   }
+  return promise;
 }
 
 export async function saveSchoolSettings(settings: SchoolSettings): Promise<void> {
@@ -1870,6 +1972,8 @@ export async function saveSchoolSettings(settings: SchoolSettings): Promise<void
     updatedAt: new Date().toISOString()
   });
   pendingSchoolSettingsSave = cleanSettings;
+  schoolSettingsCache = cleanSettings;
+  schoolSettingsFetchedAt = Date.now();
 
   try {
     localStorage.setItem('prime_edutech_school_settings', JSON.stringify(cleanSettings));
@@ -1891,7 +1995,9 @@ export function subscribeSchoolSettings(callback: (settings: SchoolSettings) => 
     try {
       const raw = localStorage.getItem('prime_edutech_school_settings');
       if (raw) {
-        callback(normalizeSchoolSettingsData(JSON.parse(raw) as SchoolSettings));
+        const parsed = normalizeSchoolSettingsData(JSON.parse(raw) as SchoolSettings);
+        schoolSettingsCache = parsed;
+        callback(parsed);
         return;
       }
     } catch {}
@@ -1913,6 +2019,8 @@ export function subscribeSchoolSettings(callback: (settings: SchoolSettings) => 
           new Date(pendingSchoolSettingsSave.updatedAt || 0).getTime() > new Date(remote.updatedAt || 0).getTime()
             ? pendingSchoolSettingsSave
             : remote;
+        schoolSettingsCache = current;
+        schoolSettingsFetchedAt = Date.now();
         try {
           localStorage.setItem('prime_edutech_school_settings', JSON.stringify(current));
         } catch {}
@@ -2003,10 +2111,10 @@ const writeLocalExaminations = (exams: Examination[]) => {
   } catch {}
 };
 
-// Examination Service methods (Authoritative Cloud Sync)
+// Examination Service methods (Fast Cache + Authoritative Cloud Sync)
 export async function fetchExaminations(
   filterPublishedOnly = false,
-  forceServer = true
+  forceServer = false
 ): Promise<Examination[]> {
   const path = 'examinations';
   await fetchCloudSyncState(forceServer).catch(() => null);
@@ -2199,9 +2307,7 @@ export async function getExaminationById(examId: string): Promise<Examination | 
 
   try {
     const ref = doc(db, 'examinations', examId);
-    const snap = (typeof navigator === 'undefined' || navigator.onLine !== false)
-      ? await getDocFromServer(ref).catch(() => getDoc(ref))
-      : await getDoc(ref);
+    const snap = await getDocServerWithFallback(ref, 2500);
     if (snap.exists() && !getDeletedExamIds().has(snap.id)) {
       return { id: snap.id, ...snap.data() } as Examination;
     }
@@ -2224,6 +2330,7 @@ export async function saveExamination(exam: Examination): Promise<void> {
   pendingExamDeletes.delete(exam.id);
   unmarkExamAsDeleted(exam.id);
   markSchoolBootstrappedLocal();
+  invalidateCollectionCache('examinations');
 
   // Explicitly preserve empty string for cleared dates so merge:true overwrites stale dates in Firestore
   const normalizedExam: Examination = {
@@ -2289,6 +2396,7 @@ export async function deleteExamination(examId: string): Promise<void> {
   } catch (e) {}
 
   // Broadcast deletion to student portals and tabs immediately
+  invalidateCollectionCache('examinations');
   broadcastExamSync('EXAM_DELETED', { examId });
 
   const path = `examinations/${examId}`;
@@ -2324,6 +2432,7 @@ export async function deleteExaminationsBatch(examIds: string[]): Promise<void> 
   } catch (e) {}
 
   // Broadcast mass deletion immediately
+  invalidateCollectionCache('examinations');
   broadcastExamSync('EXAMS_BATCH_DELETED', { examIds });
 
   const delPromise = Promise.all([
@@ -2941,8 +3050,8 @@ const pickNewerLessonNote = (a: LessonNote | undefined, b: LessonNote): LessonNo
   return tB >= tA ? { ...a, ...b } : { ...b, ...a };
 };
 
-export async function fetchLessonNotes(teacherId?: string): Promise<LessonNote[]> {
-  await fetchCloudSyncState(true).catch(() => null);
+export async function fetchLessonNotes(teacherId?: string, forceServer = false): Promise<LessonNote[]> {
+  await fetchCloudSyncState(forceServer).catch(() => null);
   const deleted = getTombstoneSet(DELETED_LESSON_NOTES_KEY);
   let cachedList: LessonNote[] = [];
   try {
@@ -2959,9 +3068,8 @@ export async function fetchLessonNotes(teacherId?: string): Promise<LessonNote[]
     const q = teacherId
       ? query(collection(db, 'lesson_notes'), where('teacherId', '==', teacherId))
       : collection(db, 'lesson_notes');
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-    const snapshot = isOnline
-      ? await getDocsFromServer(q).catch(() => getDocs(q))
+    const snapshot = forceServer
+      ? await getDocsServerWithFallback(q, 4500)
       : await getDocs(q);
     const isAuthoritative = !snapshot.metadata.fromCache;
 
@@ -3088,21 +3196,22 @@ function writeLocalStudentsList(list: Student[]) {
   } catch {}
 }
 
-export async function fetchStudents(classGrade?: string): Promise<Student[]> {
+export async function fetchStudents(classGrade?: string, forceServer = false): Promise<Student[]> {
   const path = 'students';
-  await fetchCloudSyncState(true).catch(() => null);
+  await fetchCloudSyncState(forceServer).catch(() => null);
   const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
   const mergedMap = new Map<string, Student>();
 
   try {
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-    const q = classGrade
-      ? query(collection(db, path), where('classGrade', '==', classGrade))
-      : collection(db, path);
-
-    const snapshot = isOnline
-      ? await getDocsFromServer(q).catch(() => getDocs(q))
-      : await getDocs(q);
+    let snapshot;
+    if (classGrade) {
+      const q = query(collection(db, path), where('classGrade', '==', classGrade));
+      snapshot = forceServer
+        ? await getDocsServerWithFallback(q, 4500)
+        : await getDocs(q);
+    } else {
+      snapshot = await fetchCollectionAuthoritative(path, forceServer);
+    }
 
     const isAuthoritative = !snapshot.metadata.fromCache;
 
@@ -3208,6 +3317,7 @@ export async function saveStudent(student: Student): Promise<Student> {
     }
   } catch {}
 
+  invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { student: cleanStudent, studentId: cleanStudent.id });
 
   const writePromise = Promise.all([
@@ -3267,6 +3377,7 @@ export async function saveStudentsBatch(
     writeLocalStudentsList(Array.from(byId.values()));
   } catch {}
 
+  invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { count: cleanList.length });
 
   let syncedToCloud = true;
@@ -3335,6 +3446,7 @@ export async function deleteStudent(studentId: string): Promise<void> {
     writeLocalStudentsList(readLocalStudentsList().filter(s => s.id !== studentId));
   } catch {}
 
+  invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { studentId, deleted: true });
 
   const delPromise = Promise.all([
@@ -3536,7 +3648,11 @@ export async function authenticateStudent(
 // Asynchronously bootstrap school data ONCE on fresh database; never re-seeds deleted items
 export async function ensureInitialSchoolData(): Promise<void> {
   try {
-    const syncState = await fetchCloudSyncState(true);
+    if (isSchoolBootstrapped()) {
+      void fetchCloudSyncState(false).catch(() => null);
+      return;
+    }
+    const syncState = await fetchCloudSyncState(false);
     if (syncState?.hasBootstrapped) {
       markSchoolBootstrappedLocal();
       return;
@@ -3854,7 +3970,7 @@ export async function saveSubmission(submission: Submission): Promise<string> {
 
   const localList = readLocalSubmissionsList();
 
-  // Compute ordinal sitting number per student + normalized subject + session + term
+  // Compute ordinal sitting number per student + normalized subject + session + term using fast local+cache read
   let computedAttemptNumber = submission.attemptNumber;
   if (!computedAttemptNumber) {
     try {
@@ -3862,9 +3978,20 @@ export async function saveSubmission(submission: Submission): Promise<string> {
       const normSess = (submission.academicSession || '').trim().toUpperCase();
       const normTerm = (submission.term || '').trim().toUpperCase().replace(/\s+/g, '');
 
-      const existingForStudent = await fetchSubmissions(undefined, submission.studentId).catch(() =>
-        localList.filter(s => s.studentId === submission.studentId)
-      );
+      let existingForStudent = localList.filter(s => s.studentId === submission.studentId);
+      if (existingForStudent.length === 0) {
+        try {
+          const snap = await Promise.race([
+            getDocs(query(collection(db, path), where('studentId', '==', submission.studentId))),
+            new Promise<null>(resolve => setTimeout(() => resolve(null), 1200))
+          ]);
+          if (snap) {
+            const arr: Submission[] = [];
+            snap.forEach(d => arr.push({ id: d.id, ...d.data() } as Submission));
+            existingForStudent = arr;
+          }
+        } catch {}
+      }
       const priorSameSubject = existingForStudent.filter(s => {
         if (s.id === subId) return false;
         const sSubj = (s.subject || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -3911,7 +4038,8 @@ export async function saveSubmission(submission: Submission): Promise<string> {
         pendingSubmissionSaves.delete(subId);
       }),
       OperationType.WRITE,
-      `${path}/${subId}`
+      `${path}/${subId}`,
+      3500
     );
   } catch (error) {
     console.warn('Submission Firestore write queued offline:', error);
@@ -3920,22 +4048,72 @@ export async function saveSubmission(submission: Submission): Promise<string> {
   return subId;
 }
 
+// Recompute 1st CA, 2nd CA, and Exam scores on an assessment record from its CbtExamEntry list,
+// resetting any column whose CBT entries were moved out while preserving unrelated columns.
+function recalculateCaComponentsFromEntries(
+  existing: Partial<StudentAssessmentRecord> | undefined,
+  nextEntries: CbtExamEntry[],
+  affectedComponents: Set<CbtTargetComponent>,
+  caWeights: ReturnType<typeof resolveCaWeights>
+): { firstCaScore: number; secondCaScore: number; examScore: number } {
+  let firstCaScore = Math.min(caWeights.firstCaMax, Math.max(0, existing?.firstCaScore ?? existing?.testScore ?? 0));
+  let secondCaScore = Math.min(caWeights.secondCaMax, Math.max(0, existing?.secondCaScore ?? existing?.projectScore ?? 0));
+  let examScore = Math.min(caWeights.examMax, Math.max(0, existing?.examScore ?? 0));
+
+  const computeAvgFor = (comp: CbtTargetComponent, maxVal: number): number | null => {
+    const items = nextEntries.filter(e => (e.targetCaComponent || 'exam') === comp);
+    if (items.length === 0) return null;
+    const avg = Math.round(items.reduce((sum, e) => sum + (e.scaledScore || 0), 0) / items.length);
+    return Math.min(maxVal, Math.max(0, avg));
+  };
+
+  if (affectedComponents.has('first_ca')) {
+    const val = computeAvgFor('first_ca', caWeights.firstCaMax);
+    firstCaScore = val !== null ? val : 0;
+  }
+  if (affectedComponents.has('second_ca')) {
+    const val = computeAvgFor('second_ca', caWeights.secondCaMax);
+    secondCaScore = val !== null ? val : 0;
+  }
+  if (affectedComponents.has('exam')) {
+    const val = computeAvgFor('exam', caWeights.examMax);
+    examScore = val !== null ? val : 0;
+  }
+
+  return { firstCaScore, secondCaScore, examScore };
+}
+
 // Auto-fill CBT score into the student's Continuous Assessment / Terminal Report Sheet record
 // Routes into 1st CA, 2nd CA, or Term's Exam based on exam.targetCaComponent while preserving all sittings separately
 export async function syncCbtSubmissionToReportSheet(
   submission: Submission,
   exam?: Examination
 ): Promise<{ scaledExamScore: number; examMax: number; targetCaComponent: CbtTargetComponent }> {
-  const settings = await fetchSchoolSettings().catch(() => DEFAULT_SCHOOL_SETTINGS);
-  const caWeights = resolveCaWeights(settings?.caWeights);
+  const cachedLocalExam = !exam && !submission.targetCaComponent && submission.examId
+    ? readLocalExaminations().find(e => e.id === submission.examId)
+    : undefined;
 
-  let resolvedExam: Partial<Examination> | undefined = exam;
-  if (!resolvedExam && !submission.targetCaComponent && submission.examId) {
-    try {
-      const examsList = await fetchExaminations(false);
-      resolvedExam = examsList.find(e => e.id === submission.examId);
-    } catch {}
-  }
+  const [settings, fetchedExam, existingPool] = await Promise.all([
+    fetchSchoolSettings(false).catch(() => DEFAULT_SCHOOL_SETTINGS),
+    exam
+      ? Promise.resolve(exam)
+      : cachedLocalExam
+      ? Promise.resolve(cachedLocalExam)
+      : (!submission.targetCaComponent && submission.examId
+          ? getExaminationById(submission.examId).catch(() => null)
+          : Promise.resolve(null)),
+    fetchAssessmentRecords(
+      exam?.subjectId || cachedLocalExam?.subjectId || undefined,
+      submission.classGrade,
+      submission.academicSession,
+      submission.term,
+      submission.subject,
+      submission.studentId
+    ).catch(() => [] as StudentAssessmentRecord[])
+  ]);
+
+  const caWeights = resolveCaWeights(settings?.caWeights);
+  const resolvedExam: Partial<Examination> | undefined = exam || fetchedExam || undefined;
 
   const targetComponent: CbtTargetComponent = resolveExamTargetComponent(resolvedExam, submission);
   const componentMax = getTargetComponentMax(targetComponent, caWeights);
@@ -3944,33 +4122,27 @@ export async function syncCbtSubmissionToReportSheet(
     Math.max(0, Math.round(((submission.percentage || 0) / 100) * componentMax))
   );
 
-  // Resolve subject ID reliably
+  // Resolve subject ID reliably from exam, local cache, or Firestore
   let resolvedSubjectId = resolvedExam?.subjectId || '';
   if (!resolvedSubjectId) {
-    try {
-      const subjects = await fetchSubjects();
-      const matchedSub = subjects.find(
-        s => s.name.trim().toLowerCase() === (submission.subject || '').trim().toLowerCase()
-      );
-      if (matchedSub) resolvedSubjectId = matchedSub.id;
-    } catch {}
+    const normTarget = (submission.subject || '').trim().toLowerCase();
+    const localSub = readLocalSubjectsList().find(s => s.name.trim().toLowerCase() === normTarget);
+    if (localSub) {
+      resolvedSubjectId = localSub.id;
+    } else {
+      try {
+        const subjects = await fetchSubjects(false);
+        const matchedSub = subjects.find(s => s.name.trim().toLowerCase() === normTarget);
+        if (matchedSub) resolvedSubjectId = matchedSub.id;
+      } catch {}
+    }
   }
   if (!resolvedSubjectId) {
     resolvedSubjectId = `sub_${(submission.subject || 'general').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
   }
 
-  // Query ONLY this student's CA records so syncing never triggers a full collection scan
   const normSubjName = (submission.subject || '').trim().toLowerCase();
   const normAdm = (submission.admissionNumber || '').trim().toUpperCase();
-  const existingPool = await fetchAssessmentRecords(
-    resolvedSubjectId,
-    submission.classGrade,
-    submission.academicSession,
-    submission.term,
-    submission.subject,
-    submission.studentId
-  ).catch(() => []);
-
   const existing = existingPool.find(r => {
     const sameStudent =
       (submission.studentId && r.studentId === submission.studentId) ||
@@ -4010,6 +4182,12 @@ export async function syncCbtSubmissionToReportSheet(
   }
 
   const subId = submission.id || `sub_${submission.studentId}_${submission.examId}_${Date.now()}`;
+  const affectedComponents = new Set<CbtTargetComponent>([targetComponent]);
+  const prevEntry = priorEntries.find(e => e.submissionId === subId);
+  if (prevEntry?.targetCaComponent && prevEntry.targetCaComponent !== targetComponent) {
+    affectedComponents.add(prevEntry.targetCaComponent);
+  }
+
   const incomingEntry: CbtExamEntry = {
     submissionId: subId,
     examId: submission.examId,
@@ -4037,31 +4215,13 @@ export async function syncCbtSubmissionToReportSheet(
       sittingLabel: formatOrdinalExamLabel(idx + 1)
     }));
 
-  const matchingComponentEntries = nextEntries.filter(
-    e => (e.targetCaComponent || 'exam') === targetComponent
-  );
-  const aggregatedComponentScore = matchingComponentEntries.length > 0
-    ? Math.min(
-        componentMax,
-        Math.round(
-          matchingComponentEntries.reduce((sum, e) => sum + (e.scaledScore || 0), 0) /
-            matchingComponentEntries.length
-        )
-      )
-    : scaledScore;
-
   const assignmentScore = Math.min(caWeights.assignmentMax, Math.max(0, existing?.assignmentScore ?? 0));
-  let firstCaScore = Math.min(caWeights.firstCaMax, Math.max(0, existing?.firstCaScore ?? existing?.testScore ?? 0));
-  let secondCaScore = Math.min(caWeights.secondCaMax, Math.max(0, existing?.secondCaScore ?? existing?.projectScore ?? 0));
-  let examScore = Math.min(caWeights.examMax, Math.max(0, existing?.examScore ?? 0));
-
-  if (targetComponent === 'first_ca') {
-    firstCaScore = aggregatedComponentScore;
-  } else if (targetComponent === 'second_ca') {
-    secondCaScore = aggregatedComponentScore;
-  } else {
-    examScore = aggregatedComponentScore;
-  }
+  const { firstCaScore, secondCaScore, examScore } = recalculateCaComponentsFromEntries(
+    existing,
+    nextEntries,
+    affectedComponents,
+    caWeights
+  );
 
   const maxTotal =
     (caWeights.assignmentMax || 0) +
@@ -4070,22 +4230,7 @@ export async function syncCbtSubmissionToReportSheet(
     (caWeights.examMax || 0) || 100;
   const totalScore = Math.min(maxTotal, assignmentScore + firstCaScore + secondCaScore + examScore);
   const pct = maxTotal > 0 ? Math.round((totalScore / maxTotal) * 100) : totalScore;
-
-  let grade = 'F9';
-  let remark = 'FAIL';
-  if (pct >= 75) {
-    grade = 'A';
-    remark = 'EXCELLENT';
-  } else if (pct >= 60) {
-    grade = 'B';
-    remark = 'V.GOOD';
-  } else if (pct >= 50) {
-    grade = 'C';
-    remark = 'GOOD';
-  } else if (pct >= 40) {
-    grade = 'D';
-    remark = 'FAIR';
-  }
+  const gradeInfo = calculateGrade(pct);
 
   const record: StudentAssessmentRecord = {
     id: recordId,
@@ -4104,8 +4249,8 @@ export async function syncCbtSubmissionToReportSheet(
     projectScore: secondCaScore,
     examScore,
     totalScore,
-    grade,
-    remark,
+    grade: gradeInfo.grade,
+    remark: gradeInfo.remark.toUpperCase(),
     cbtSubmissionId: subId,
     examEntries: nextEntries,
     isAutoSynced: true,
@@ -4118,9 +4263,270 @@ export async function syncCbtSubmissionToReportSheet(
   return { scaledExamScore: scaledScore, examMax: componentMax, targetCaComponent: targetComponent };
 }
 
-export async function fetchSubmissions(examId?: string, studentId?: string): Promise<Submission[]> {
+/**
+ * Automatically re-correlates existing CBT submissions and CA broadsheet records whenever an exam's
+ * targetCaComponent (1st CA / 2nd CA / Exam), subject, or class is modified after students have submitted.
+ */
+export async function reconcileExamTargetComponentInBroadsheet(
+  updatedExam: Examination,
+  previousExam?: Examination | null
+): Promise<{ updatedSubmissions: number; updatedRecords: number; targetCaComponent: CbtTargetComponent }> {
+  const newTarget = resolveExamTargetComponent(updatedExam);
+  const prevTarget = previousExam ? resolveExamTargetComponent(previousExam) : undefined;
+
+  const [settings, examSubs, existingRecords] = await Promise.all([
+    fetchSchoolSettings(false).catch(() => DEFAULT_SCHOOL_SETTINGS),
+    fetchSubmissions(updatedExam.id).catch(() => [] as Submission[]),
+    fetchAssessmentRecords(
+      updatedExam.subjectId,
+      updatedExam.classGrade,
+      updatedExam.academicSession,
+      updatedExam.term,
+      updatedExam.subjectName
+    ).catch(() => [] as StudentAssessmentRecord[])
+  ]);
+
+  if (examSubs.length === 0 && existingRecords.length === 0) {
+    return { updatedSubmissions: 0, updatedRecords: 0, targetCaComponent: newTarget };
+  }
+
+  const caWeights = resolveCaWeights(settings?.caWeights);
+  const newCompMax = getTargetComponentMax(newTarget, caWeights);
+  const maxTotal =
+    (caWeights.assignmentMax || 0) +
+    (caWeights.firstCaMax || 0) +
+    (caWeights.secondCaMax || 0) +
+    (caWeights.examMax || 0) || 100;
+
+  // 1. Update matching Submission documents so result slips reflect the updated component
+  const subsToPatch = examSubs.filter(
+    sub =>
+      sub.targetCaComponent !== newTarget ||
+      sub.subject !== updatedExam.subjectName ||
+      sub.classGrade !== updatedExam.classGrade
+  );
+  if (subsToPatch.length > 0) {
+    const localSubs = readLocalSubmissionsList();
+    const patchedById = new Map<string, Submission>();
+    subsToPatch.forEach(sub => {
+      const patched: Submission = sanitizeFirestoreData({
+        ...sub,
+        targetCaComponent: newTarget,
+        subject: updatedExam.subjectName || sub.subject,
+        classGrade: updatedExam.classGrade || sub.classGrade
+      });
+      if (patched.id) {
+        pendingSubmissionSaves.set(patched.id, patched);
+        patchedById.set(patched.id, patched);
+      }
+    });
+    if (patchedById.size > 0) {
+      const nextLocal = localSubs.map(s => (s.id && patchedById.has(s.id) ? patchedById.get(s.id)! : s));
+      writeLocalSubmissionsList(nextLocal);
+      broadcastExamSync('SUBMISSIONS_UPDATED', { examId: updatedExam.id });
+
+      const batchWrite = (async () => {
+        const list = Array.from(patchedById.values());
+        for (let i = 0; i < list.length; i += 350) {
+          const chunk = list.slice(i, i + 350);
+          const batch = writeBatch(db);
+          chunk.forEach(s => {
+            if (s.id) batch.set(doc(db, 'submissions', s.id), s, { merge: true });
+          });
+          await batch.commit();
+        }
+        list.forEach(s => {
+          if (s.id) pendingSubmissionSaves.delete(s.id);
+        });
+      })();
+      await commitFirestoreFast(batchWrite, OperationType.WRITE, 'submissions/reconcile', 5000);
+    }
+  }
+
+  // 2. Re-correlate broadsheet CA records
+  const subIdsForExam = new Set(examSubs.map(s => s.id).filter(Boolean) as string[]);
+  const subsByStudent = new Map<string, Submission[]>();
+  const subsByAdm = new Map<string, Submission[]>();
+  examSubs.forEach(sub => {
+    if (sub.studentId) {
+      const list = subsByStudent.get(sub.studentId) || [];
+      list.push(sub);
+      subsByStudent.set(sub.studentId, list);
+    }
+    if (sub.admissionNumber) {
+      const key = sub.admissionNumber.trim().toUpperCase();
+      const list = subsByAdm.get(key) || [];
+      list.push(sub);
+      subsByAdm.set(key, list);
+    }
+  });
+
+  const recordByStudent = new Map<string, StudentAssessmentRecord>();
+  const recordByAdm = new Map<string, StudentAssessmentRecord>();
+  existingRecords.forEach(r => {
+    if (r.studentId) recordByStudent.set(r.studentId, r);
+    if (r.admissionNumber) recordByAdm.set(r.admissionNumber.trim().toUpperCase(), r);
+  });
+
+  const targetStudentsMap = new Map<string, StudentAssessmentRecord | null>();
+  existingRecords.forEach(r => {
+    const hasExamEntry = (r.examEntries || []).some(
+      e => e.examId === updatedExam.id || (e.submissionId && subIdsForExam.has(e.submissionId))
+    );
+    const hasStudentSub =
+      subsByStudent.has(r.studentId) ||
+      Boolean(r.admissionNumber && subsByAdm.has(r.admissionNumber.trim().toUpperCase()));
+    if (hasExamEntry || hasStudentSub) {
+      targetStudentsMap.set(r.studentId, r);
+    }
+  });
+  examSubs.forEach(sub => {
+    const key = sub.studentId || `adm_${sub.admissionNumber}`;
+    if (!targetStudentsMap.has(key)) {
+      const existingRec =
+        (sub.studentId ? recordByStudent.get(sub.studentId) : undefined) ||
+        (sub.admissionNumber ? recordByAdm.get(sub.admissionNumber.trim().toUpperCase()) : undefined) ||
+        null;
+      targetStudentsMap.set(existingRec?.studentId || key, existingRec);
+    }
+  });
+
+  const recordsToSave: StudentAssessmentRecord[] = [];
+  const nowIso = new Date().toISOString();
+
+  targetStudentsMap.forEach((existingRec, studentKey) => {
+    const stuSubs = [
+      ...(subsByStudent.get(existingRec?.studentId || studentKey) || []),
+      ...(existingRec?.admissionNumber ? (subsByAdm.get(existingRec.admissionNumber.trim().toUpperCase()) || []) : [])
+    ];
+    const dedupStuSubs = new Map<string, Submission>();
+    stuSubs.forEach(s => dedupStuSubs.set(s.id || `${s.examId}_${s.submittedAt}`, s));
+
+    const priorEntries: CbtExamEntry[] = Array.isArray(existingRec?.examEntries) ? [...existingRec!.examEntries] : [];
+    const affectedComponents = new Set<CbtTargetComponent>([newTarget]);
+    if (prevTarget && prevTarget !== newTarget) {
+      affectedComponents.add(prevTarget);
+    }
+
+    const entryMap = new Map<string, CbtExamEntry>();
+    priorEntries.forEach(entry => {
+      const belongsToExam =
+        entry.examId === updatedExam.id ||
+        (entry.submissionId && subIdsForExam.has(entry.submissionId));
+      if (belongsToExam) {
+        if (entry.targetCaComponent && entry.targetCaComponent !== newTarget) {
+          affectedComponents.add(entry.targetCaComponent);
+        }
+        const scaled = Math.min(newCompMax, Math.max(0, Math.round(((entry.percentage || 0) / 100) * newCompMax)));
+        entryMap.set(entry.submissionId, {
+          ...entry,
+          examId: updatedExam.id,
+          examTitle: updatedExam.title || entry.examTitle,
+          targetCaComponent: newTarget,
+          scaledScore: scaled,
+          examMax: newCompMax
+        });
+      } else if (entry.submissionId) {
+        entryMap.set(entry.submissionId, entry);
+      }
+    });
+
+    dedupStuSubs.forEach(sub => {
+      const subId = sub.id || `sub_${sub.studentId}_${sub.examId}_${sub.submittedAt}`;
+      const scaled = Math.min(newCompMax, Math.max(0, Math.round(((sub.percentage || 0) / 100) * newCompMax)));
+      const prev = entryMap.get(subId);
+      if (prev?.targetCaComponent && prev.targetCaComponent !== newTarget) {
+        affectedComponents.add(prev.targetCaComponent);
+      }
+      entryMap.set(subId, {
+        submissionId: subId,
+        examId: updatedExam.id,
+        examTitle: updatedExam.title || sub.examTitle,
+        sittingNumber: sub.attemptNumber || 1,
+        sittingLabel: sub.sittingLabel || formatOrdinalExamLabel(sub.attemptNumber || 1),
+        targetCaComponent: newTarget,
+        rawScore: sub.score,
+        totalQuestions: sub.totalQuestions,
+        percentage: sub.percentage,
+        scaledScore: scaled,
+        examMax: newCompMax,
+        submittedAt: sub.submittedAt
+      });
+    });
+
+    if (entryMap.size === 0) return;
+
+    const nextEntries = Array.from(entryMap.values())
+      .sort((a, b) => new Date(a.submittedAt || 0).getTime() - new Date(b.submittedAt || 0).getTime())
+      .map((entry, idx) => ({
+        ...entry,
+        sittingNumber: idx + 1,
+        sittingLabel: formatOrdinalExamLabel(idx + 1)
+      }));
+
+    const firstSub = Array.from(dedupStuSubs.values())[0];
+    const assignmentScore = Math.min(caWeights.assignmentMax, Math.max(0, existingRec?.assignmentScore ?? 0));
+    const { firstCaScore, secondCaScore, examScore } = recalculateCaComponentsFromEntries(
+      existingRec || undefined,
+      nextEntries,
+      affectedComponents,
+      caWeights
+    );
+    const totalScore = Math.min(maxTotal, assignmentScore + firstCaScore + secondCaScore + examScore);
+    const pct = maxTotal > 0 ? Math.round((totalScore / maxTotal) * 100) : totalScore;
+    const gradeInfo = calculateGrade(pct);
+
+    const canonicalId =
+      existingRec?.id ||
+      buildCanonicalCaRecordId(
+        firstSub?.studentId || firstSub?.admissionNumber || studentKey,
+        updatedExam.subjectId || updatedExam.subjectName || 'sub',
+        updatedExam.academicSession || settings.academicSession || '2025/2026',
+        updatedExam.term || settings.currentTerm || '1st Term'
+      );
+
+    recordsToSave.push({
+      id: canonicalId,
+      studentId: existingRec?.studentId || firstSub?.studentId || studentKey,
+      studentName: existingRec?.studentName || firstSub?.studentName || 'Student',
+      admissionNumber: existingRec?.admissionNumber || firstSub?.admissionNumber || '',
+      classGrade: existingRec?.classGrade || updatedExam.classGrade || firstSub?.classGrade || '',
+      subjectId: existingRec?.subjectId || updatedExam.subjectId,
+      subjectName: updatedExam.subjectName || existingRec?.subjectName || 'Subject',
+      academicSession: existingRec?.academicSession || updatedExam.academicSession || settings.academicSession,
+      term: ((existingRec?.term || updatedExam.term || settings.currentTerm) as '1st Term' | '2nd Term' | '3rd Term') || '1st Term',
+      assignmentScore,
+      firstCaScore,
+      secondCaScore,
+      testScore: firstCaScore,
+      projectScore: secondCaScore,
+      examScore,
+      totalScore,
+      grade: gradeInfo.grade,
+      remark: gradeInfo.remark.toUpperCase(),
+      cbtSubmissionId: nextEntries[nextEntries.length - 1]?.submissionId,
+      examEntries: nextEntries,
+      isAutoSynced: true,
+      teacherComment: existingRec?.teacherComment || '',
+      teacherSignature: existingRec?.teacherSignature || 'Signed',
+      updatedAt: nowIso
+    });
+  });
+
+  if (recordsToSave.length > 0) {
+    await saveAssessmentBatch(recordsToSave);
+  }
+
+  return {
+    updatedSubmissions: subsToPatch.length,
+    updatedRecords: recordsToSave.length,
+    targetCaComponent: newTarget
+  };
+}
+
+export async function fetchSubmissions(examId?: string, studentId?: string, forceServer = false): Promise<Submission[]> {
   const path = 'submissions';
-  await fetchCloudSyncState(true).catch(() => null);
+  await fetchCloudSyncState(forceServer).catch(() => null);
   const deleted = getTombstoneSet(DELETED_SUBMISSIONS_KEY);
   const mergedMap = new Map<string, Submission>();
 
@@ -4149,9 +4555,8 @@ export async function fetchSubmissions(examId?: string, studentId?: string): Pro
       q = collection(db, path);
     }
 
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-    const snapshot = isOnline
-      ? await getDocsFromServer(q).catch(() => getDocs(q))
+    const snapshot = forceServer
+      ? await getDocsServerWithFallback(q, 4500)
       : await getDocs(q);
 
     const isAuthoritative = !snapshot.metadata.fromCache;
@@ -4475,6 +4880,14 @@ function scheduleCaStorageFlush() {
 if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => flushCaStorageImmediately());
   window.addEventListener('beforeunload', () => flushCaStorageImmediately());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushCaStorageImmediately();
+    } else if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+      if (pendingCaRecordSaves.size > 0) flushDirtyCaRecords().catch(() => {});
+      if (pendingTermReportSaves.size > 0) flushDirtyTermReports().catch(() => {});
+    }
+  });
 }
 
 function readLocalCaRecords(): StudentAssessmentRecord[] {
@@ -4639,7 +5052,7 @@ function isRetryableNetworkError(error: unknown): boolean {
 
 async function commitCaRecordsBatchToFirestore(
   cleanRecords: StudentAssessmentRecord[],
-  timeoutMs = 20000
+  timeoutMs = 8000
 ): Promise<boolean> {
   if (cleanRecords.length === 0) return true;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -4746,11 +5159,11 @@ if (typeof window !== 'undefined') {
 
 // Executes one or more single-field Firestore queries in parallel (zero composite indexes required)
 async function executeSingleFieldCaQueries(
-  queries: Array<ReturnType<typeof query> | ReturnType<typeof collection>>
+  queries: Array<Query<DocumentData>>,
+  forceServer = false
 ): Promise<{ docs: Array<{ id: string; data: StudentAssessmentRecord }>; isAuthoritative: boolean }> {
-  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
   const snapshots = await Promise.all(
-    queries.map(q => (isOnline ? getDocsFromServer(q).catch(() => getDocs(q)) : getDocs(q)))
+    queries.map(q => (forceServer ? getDocsServerWithFallback(q, 4500) : getDocs(q)))
   );
   const docMap = new Map<string, { id: string; data: StudentAssessmentRecord }>();
   let isAuthoritative = snapshots.length > 0;
@@ -4773,14 +5186,15 @@ export async function fetchAssessmentRecords(
   academicSession?: string,
   term?: string,
   subjectName?: string,
-  studentId?: string
+  studentId?: string,
+  forceServer = false
 ): Promise<StudentAssessmentRecord[]> {
   const path = 'caRecords';
   if (pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-    // Replay any queued local edits before reading so server and local converge immediately
+    // Replay any queued local edits in background/fast race so server and local converge immediately
     await flushDirtyCaRecords().catch(() => null);
   }
-  await fetchCloudSyncState(true).catch(() => null);
+  await fetchCloudSyncState(forceServer).catch(() => null);
 
   const deleted = getTombstoneSet(DELETED_CA_RECORDS_KEY);
   const mergedMap: Record<string, StudentAssessmentRecord> = {};
@@ -4811,7 +5225,7 @@ export async function fetchAssessmentRecords(
 
   try {
     const colRef = collection(db, path);
-    const queries: Array<ReturnType<typeof query> | ReturnType<typeof collection>> = [];
+    const queries: Array<Query<DocumentData>> = [];
 
     if (studentId) {
       queries.push(query(colRef, where('studentId', '==', studentId)));
@@ -4838,7 +5252,7 @@ export async function fetchAssessmentRecords(
       queries.push(colRef);
     }
 
-    const { docs, isAuthoritative } = await executeSingleFieldCaQueries(queries);
+    const { docs, isAuthoritative } = await executeSingleFieldCaQueries(queries, forceServer);
 
     if (!isAuthoritative) {
       allLocal.forEach(r => {
@@ -5114,7 +5528,7 @@ export async function fetchStudentAllAssessmentRecords(
   if (pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
     await flushDirtyCaRecords().catch(() => null);
   }
-  await fetchCloudSyncState(true).catch(() => null);
+  await fetchCloudSyncState(false).catch(() => null);
   const deleted = getTombstoneSet(DELETED_CA_RECORDS_KEY);
   const cleanAdm = (admissionNumber || '').trim();
   const normAdm = cleanAdm.toUpperCase();
@@ -5142,7 +5556,7 @@ export async function fetchStudentAllAssessmentRecords(
       queries.push(colRef);
     }
 
-    const { docs, isAuthoritative } = await executeSingleFieldCaQueries(queries);
+    const { docs, isAuthoritative } = await executeSingleFieldCaQueries(queries, false);
 
     if (!isAuthoritative) {
       allLocal.forEach(lr => {

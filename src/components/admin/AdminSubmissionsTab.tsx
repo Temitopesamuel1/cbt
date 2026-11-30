@@ -350,6 +350,7 @@ export const AdminSubmissionsTab: React.FC<AdminSubmissionsTabProps> = ({
           <div className="relative w-full max-w-5xl max-h-[95vh] overflow-y-auto bg-slate-100 rounded-2xl shadow-2xl border border-slate-300 p-2 sm:p-4">
             <StudentResultView
               submission={viewingSlipSubmission}
+              exam={exams.find(e => e.id === viewingSlipSubmission.examId) || null}
               allowReview={true}
               onReturnToDashboard={() => setViewingSlipSubmission(null)}
               settings={schoolSettings}

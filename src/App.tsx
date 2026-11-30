@@ -474,6 +474,7 @@ export default function App() {
               {currentRoute === '/student/results' && activeSubmission && (
                 <StudentResultView
                   submission={activeSubmission}
+                  exam={activeExam?.id === activeSubmission.examId ? activeExam : undefined}
                   allowReview={activeExam?.resultVisibility !== 'teacher_publish'}
                   onReturnToDashboard={() => {
                     setStudentDashboardTab('examinations');

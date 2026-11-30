@@ -98,7 +98,8 @@ import {
   subscribeSchoolSettings,
   fetchSubmissions,
   subscribeSubmissions,
-  logoutTeacher
+  logoutTeacher,
+  reconcileExamTargetComponentInBroadsheet
 } from '../../services/firebase';
 
 interface TeacherPortalProps {
@@ -411,8 +412,6 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   };
 
   useEffect(() => {
-    loadAllData();
-
     const unsubStaff = subscribeStaffMembers((liveStaff) => {
       const targetId = activeStaff?.id || teacherStaff?.id;
       const targetUnique = (activeStaff?.uniqueId || teacherStaff?.uniqueId || '').toUpperCase();
@@ -489,7 +488,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       subjectId: defaultSubject?.id || '',
       subjectName: defaultSubject?.name || '',
       classGrade: defaultClass,
-      academicSession: settings.academicSession || '2024/2025',
+      academicSession: settings.academicSession || '2025/2026',
       term: (settings.currentTerm as '1st Term' | '2nd Term' | '3rd Term') || '1st Term',
       examType: 'Final Examination',
       targetCaComponent: 'exam',
@@ -592,9 +591,21 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       };
 
       await saveExamination(examData);
+      let syncNote = '';
+      if (
+        existingExam &&
+        (resolveExamTargetComponent(existingExam) !== resolveExamTargetComponent(examData) ||
+          existingExam.subjectId !== examData.subjectId ||
+          existingExam.classGrade !== examData.classGrade)
+      ) {
+        const syncRes = await reconcileExamTargetComponentInBroadsheet(examData, existingExam).catch(() => null);
+        if (syncRes && syncRes.updatedRecords > 0) {
+          syncNote = ` Re-correlated ${syncRes.updatedRecords} student broadsheet record(s).`;
+        }
+      }
       if (existingExam) {
         setExams(prev => prev.map(ex => ex.id === examData.id ? examData : ex));
-        showToast(`Examination "${examData.title}" updated (${formatTargetComponentLabel(targetCaComponent, settings.caWeights)}).`);
+        showToast(`Examination "${examData.title}" updated (${formatTargetComponentLabel(targetCaComponent, settings.caWeights)}).${syncNote}`);
       } else {
         setExams(prev => [examData, ...prev]);
         showToast(`Examination "${examData.title}" created & mapped to ${formatTargetComponentLabel(targetCaComponent, settings.caWeights)}.`);

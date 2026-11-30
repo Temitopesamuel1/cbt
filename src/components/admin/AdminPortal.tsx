@@ -209,18 +209,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     withheldReason: ''
   });
 
-  // Load all institutional data
-  const loadData = async () => {
+  // Load all institutional data (pass forceServer=true for manual Refresh button)
+  const loadData = async (forceServer = false) => {
     setLoading(true);
     try {
       const [adm, st, stu, cls, subs, ex, sett] = await Promise.all([
-        fetchAdmins(),
-        fetchStaffMembers(),
-        fetchStudents(),
-        fetchSchoolClasses(),
-        fetchSubjects(),
-        fetchExaminations(false),
-        fetchSchoolSettings()
+        fetchAdmins(forceServer),
+        fetchStaffMembers(forceServer),
+        fetchStudents(undefined, forceServer),
+        fetchSchoolClasses(forceServer),
+        fetchSubjects(forceServer),
+        fetchExaminations(false, forceServer),
+        fetchSchoolSettings(forceServer)
       ]);
 
       if (adm) setAdmins(adm);
@@ -250,7 +250,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   }, [admins, isSuperAdminUser, activeTab]);
 
   useEffect(() => {
-    loadData();
     const unsubAdmins = subscribeAdmins((liveAdmins) => {
       setAdmins(liveAdmins);
     });
@@ -644,7 +643,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
           <div className="flex items-center gap-3">
             <button
-              onClick={loadData}
+              onClick={() => loadData(true)}
               disabled={loading}
               className="p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
               title="Refresh Institutional Data"

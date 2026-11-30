@@ -36,7 +36,8 @@ import {
   deleteExamination,
   fetchQuestions,
   saveQuestion,
-  deleteQuestion
+  deleteQuestion,
+  reconcileExamTargetComponentInBroadsheet
 } from '../../services/firebase';
 import { StudentTimerResetModal } from '../common/StudentTimerResetModal';
 import { FormattedAcademicText } from '../common/FormattedAcademicText';
@@ -265,13 +266,25 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
 
     try {
       await saveExamination(newExam);
+      let syncNote = '';
+      if (
+        editingExam &&
+        (resolveExamTargetComponent(editingExam) !== resolveExamTargetComponent(newExam) ||
+          editingExam.subjectId !== newExam.subjectId ||
+          editingExam.classGrade !== newExam.classGrade)
+      ) {
+        const syncRes = await reconcileExamTargetComponentInBroadsheet(newExam, editingExam).catch(() => null);
+        if (syncRes && syncRes.updatedRecords > 0) {
+          syncNote = ` Broadsheet scores re-correlated across ${syncRes.updatedRecords} student record(s).`;
+        }
+      }
       setShowExamModal(false);
       onExamsUpdated();
       showNotification(
         autoClearedPastEnd
           ? `Examination "${newExam.title}" published & expired closing date cleared so students can enter immediately!`
           : editingExam
-          ? `Examination "${newExam.title}" updated successfully!`
+          ? `Examination "${newExam.title}" updated successfully!${syncNote}`
           : `New Examination "${newExam.title}" created!`
       );
     } catch (err: any) {

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Printer,
   RotateCcw,
@@ -20,6 +20,7 @@ import {
   FileSpreadsheet
 } from 'lucide-react';
 import {
+  Examination,
   Submission,
   calculateGrade,
   calculateGradePoint,
@@ -31,9 +32,11 @@ import {
   Student
 } from '../../types/cbt';
 import { DEFAULT_SCHOOL_SETTINGS } from '../../data/initialSchoolData';
+import { getExaminationById } from '../../services/firebase';
 
 interface StudentResultViewProps {
   submission: Submission;
+  exam?: Examination | null;
   allowReview?: boolean;
   onReturnToDashboard: () => void;
   onOpenReportSheet?: () => void;
@@ -43,6 +46,7 @@ interface StudentResultViewProps {
 
 export const StudentResultView: React.FC<StudentResultViewProps> = ({
   submission,
+  exam = null,
   allowReview = true,
   onReturnToDashboard,
   onOpenReportSheet,
@@ -50,9 +54,26 @@ export const StudentResultView: React.FC<StudentResultViewProps> = ({
   student
 }) => {
   const [showQuestionsReview, setShowQuestionsReview] = useState(false);
+  const [resolvedExam, setResolvedExam] = useState<Examination | null>(exam);
+
+  useEffect(() => {
+    setResolvedExam(exam);
+    if (!exam && !submission.targetCaComponent && submission.examId) {
+      let active = true;
+      getExaminationById(submission.examId)
+        .then(found => {
+          if (active && found) setResolvedExam(found);
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }
+  }, [exam, submission.examId, submission.targetCaComponent]);
+
   const activeSettings = settings || DEFAULT_SCHOOL_SETTINGS;
   const caWeights = resolveCaWeights(activeSettings.caWeights);
-  const targetComponent = resolveExamTargetComponent(null, submission);
+  const targetComponent = resolveExamTargetComponent(resolvedExam, submission);
   const targetLabel = formatTargetComponentLabel(targetComponent, caWeights);
   const targetMax = getTargetComponentMax(targetComponent, caWeights);
   const scaledReportExamScore = Math.min(

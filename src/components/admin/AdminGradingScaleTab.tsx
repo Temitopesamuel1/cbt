@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   FileSpreadsheet,
   Award,
@@ -54,7 +54,11 @@ export const AdminGradingScaleTab: React.FC<AdminGradingScaleTabProps> = ({
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
 
+  const lastSyncedUpdatedAtRef = useRef<string | undefined>(settings.updatedAt);
+
   useEffect(() => {
+    if (settings.updatedAt && settings.updatedAt === lastSyncedUpdatedAtRef.current) return;
+    lastSyncedUpdatedAtRef.current = settings.updatedAt;
     setSession(settings.academicSession || '2025/2026');
     setTerm(settings.currentTerm || '1st Term');
     setPassMark(settings.passMarkPercentage ?? 50);

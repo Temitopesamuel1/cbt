@@ -356,10 +356,10 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
     return {
       cgpa,
       average,
-      totalSubjects: caRecords.length,
+      totalSubjects: pool.length,
       standing: getAcademicStanding(cgpa)
     };
-  }, [caRecords, studentSubmissions]);
+  }, [filteredCaRecords, caRecords, studentSubmissions]);
 
   const handleProfileUpdated = (updated: Student) => {
     setCurrentStudent(updated);

@@ -634,6 +634,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         row.remark = g.remark;
       }
 
+      row.explicitlySaved = true;
       row.updatedAt = new Date().toISOString();
       list[idx] = row;
       return list;
@@ -751,11 +752,11 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       // 3. Save any edited subject CA scores
       if (editableRows && editableRows.length > 0) {
         const modifiedRecords = editableRows
-          .filter(r => hasEnteredScores(r))
+          .filter(r => hasEnteredScores(r) || r.explicitlySaved)
           .map(r => {
             const first = resolveFirstCa(r);
             const second = resolveSecondCa(r);
-            const tot = Math.min(maxTotalPossible, r.totalScore || ((r.assignmentScore || 0) + first + second + (r.examScore || 0)));
+            const tot = Math.min(maxTotalPossible, ((r.assignmentScore || 0) + first + second + (r.examScore || 0)) || r.totalScore || 0);
             return {
               ...r,
               studentName: formData.studentName || student.fullName,

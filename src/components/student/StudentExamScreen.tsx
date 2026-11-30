@@ -216,7 +216,7 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
 
   // Final submission handler
   const handleFinalSubmit = useCallback(async (isAutoSubmit = false) => {
-    if (hasSubmittedRef.current || isSubmitting) return;
+    if (hasSubmittedRef.current) return;
     hasSubmittedRef.current = true;
     setIsSubmitting(true);
 
@@ -225,11 +225,12 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
     }
 
     const elapsedSeconds = Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000));
+    const latestAnswers = answersRef.current;
 
     // Calculate score
     let score = 0;
     const detailedResults: QuestionResultDetail[] = questions.map(q => {
-      const studentAns = answers[q.id];
+      const studentAns = latestAnswers[q.id];
       const isCorrect = studentAns === q.correctOption;
       if (isCorrect) score += 1;
 
@@ -270,7 +271,7 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
       totalQuestions,
       percentage,
       timeSpentSeconds: elapsedSeconds,
-      answers,
+      answers: latestAnswers,
       submittedAt: new Date().toISOString(),
       detailedResults,
       topicAnalysis,
@@ -280,17 +281,19 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
     try {
       const docId = await saveSubmission(submissionData);
       submissionData.id = docId;
-      await markExamAttemptSubmitted(attemptId).catch(() => {});
-      await syncCbtSubmissionToReportSheet(submissionData, exam).catch(err => {
-        console.warn('Report sheet auto-fill notice:', err);
-      });
+      await Promise.all([
+        markExamAttemptSubmitted(attemptId).catch(() => {}),
+        syncCbtSubmissionToReportSheet(submissionData, exam).catch(err => {
+          console.warn('Report sheet auto-fill notice:', err);
+        })
+      ]);
       localStorage.removeItem(`prime_cbt_attempt_${attemptId}`);
     } catch (err) {
       console.warn('Submission persistence notice:', err);
     }
 
     onCompleteExam(submissionData);
-  }, [isSubmitting, answers, questions, exam, student, attemptId, onCompleteExam]);
+  }, [questions, exam, student, attemptId, onCompleteExam]);
 
   // Live Firestore attempt listener (receives invigilator +5m timer extensions or force-submit across devices)
   useEffect(() => {
@@ -448,25 +451,25 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
   });
 
   const handleSelectOption = (qId: string, opt: 'A' | 'B' | 'C' | 'D') => {
-    const nextAnswers = { ...answers, [qId]: opt };
+    const nextAnswers = { ...answersRef.current, [qId]: opt };
     answersRef.current = nextAnswers;
     setAnswers(nextAnswers);
-    updateExamAttemptProgress(attemptId, nextAnswers, flagged, buildProgressMeta());
+    updateExamAttemptProgress(attemptId, nextAnswers, flaggedRef.current, buildProgressMeta());
   };
 
   const handleClearAnswer = (qId: string) => {
-    const nextAnswers = { ...answers };
+    const nextAnswers = { ...answersRef.current };
     delete nextAnswers[qId];
     answersRef.current = nextAnswers;
     setAnswers(nextAnswers);
-    updateExamAttemptProgress(attemptId, nextAnswers, flagged, buildProgressMeta());
+    updateExamAttemptProgress(attemptId, nextAnswers, flaggedRef.current, buildProgressMeta());
   };
 
   const toggleFlag = (qId: string) => {
-    const nextFlagged = { ...flagged, [qId]: !flagged[qId] };
+    const nextFlagged = { ...flaggedRef.current, [qId]: !flaggedRef.current[qId] };
     flaggedRef.current = nextFlagged;
     setFlagged(nextFlagged);
-    updateExamAttemptProgress(attemptId, answers, nextFlagged, buildProgressMeta());
+    updateExamAttemptProgress(attemptId, answersRef.current, nextFlagged, buildProgressMeta());
   };
 
   const handleEnterFullscreen = () => {

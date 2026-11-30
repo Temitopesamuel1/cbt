@@ -324,7 +324,19 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
 
   useEffect(() => {
     loadRecords();
-  }, [loadRecords]);
+    return () => {
+      if (dirtyStudentIdsRef.current.size > 0) {
+        const currentMap = recordsRef.current;
+        const recs = Array.from(dirtyStudentIdsRef.current)
+          .map(id => currentMap[id])
+          .filter((r): r is StudentAssessmentRecord => Boolean(r));
+        if (recs.length > 0) {
+          stageCaRecordsLocalDraft(recs);
+        }
+        flushAutoSave().catch(() => {});
+      }
+    };
+  }, [loadRecords, flushAutoSave]);
 
   useEffect(() => {
     const handleExternalCaSync = () => {
@@ -836,12 +848,38 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       const copy = { ...recordsRef.current };
       const changedRecords: StudentAssessmentRecord[] = [];
       const cleanSubj = currentSubjectName.trim().toLowerCase();
+      const normClass = (v?: string) => (v || '').trim().toLowerCase().replace(/[\s\-_]/g, '');
+      const normSess = (v?: string) => (v || '').trim().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+      const normTerm = (v?: string) => {
+        const clean = (v || '').trim().toLowerCase().replace(/[\s\-_]/g, '');
+        if (clean.startsWith('first') || clean === '1st') return '1stterm';
+        if (clean.startsWith('second') || clean === '2nd') return '2ndterm';
+        if (clean.startsWith('third') || clean === '3rd') return '3rdterm';
+        return clean;
+      };
+      const targetClassKey = normClass(selectedClass);
+      const targetSessKey = normSess(academicSession);
+      const targetTermKey = normTerm(term);
 
-      // Index matching subject submissions in O(submissions) so lookup per student is O(1)
+      // Index matching subject + class + session + term submissions in O(submissions)
       const subsByStudentId = new Map<string, typeof submissions>();
       const subsByAdm = new Map<string, typeof submissions>();
       for (const s of submissions) {
-        if (!s.subject || s.subject.trim().toLowerCase() !== cleanSubj) continue;
+        const ex = examById.get(s.examId);
+        const matchesSubj =
+          (ex?.subjectId && selectedSubjectId && ex.subjectId === selectedSubjectId) ||
+          (!!s.subject && s.subject.trim().toLowerCase() === cleanSubj);
+        if (!matchesSubj) continue;
+
+        const subClass = normClass(s.classGrade || ex?.classGrade);
+        if (targetClassKey && subClass && subClass !== targetClassKey) continue;
+
+        const subSess = normSess(s.academicSession || ex?.academicSession);
+        if (targetSessKey && subSess && subSess !== targetSessKey) continue;
+
+        const subTerm = normTerm(s.term || ex?.term);
+        if (targetTermKey && subTerm && subTerm !== targetTermKey) continue;
+
         if (s.studentId) {
           const arr = subsByStudentId.get(s.studentId) || [];
           arr.push(s);
@@ -898,6 +936,11 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
             updatedAt: new Date().toISOString()
           };
 
+          const prevCbtComponents = new Set<CbtTargetComponent>();
+          (existing.examEntries || []).forEach(e => {
+            prevCbtComponents.add(e.targetCaComponent || 'exam');
+          });
+
           const examEntries: CbtExamEntry[] = studentMatches.map((sub, i) => {
             const targetComp: CbtTargetComponent = resolveExamTargetComponent(examById.get(sub.examId), sub);
             const compMax = getTargetComponentMax(targetComp, caWeights);
@@ -929,6 +972,8 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
               caWeights.firstCaMax,
               Math.round(firstCaEntries.reduce((sum, item) => sum + item.scaledScore, 0) / firstCaEntries.length)
             );
+          } else if (prevCbtComponents.has('first_ca')) {
+            firstCa = 0;
           }
 
           const secondCaEntries = examEntries.filter(e => e.targetCaComponent === 'second_ca');
@@ -937,6 +982,8 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
               caWeights.secondCaMax,
               Math.round(secondCaEntries.reduce((sum, item) => sum + item.scaledScore, 0) / secondCaEntries.length)
             );
+          } else if (prevCbtComponents.has('second_ca')) {
+            secondCa = 0;
           }
 
           const termExamEntries = examEntries.filter(e => (e.targetCaComponent || 'exam') === 'exam');
@@ -945,6 +992,8 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
               caWeights.examMax,
               Math.round(termExamEntries.reduce((sum, item) => sum + item.scaledScore, 0) / termExamEntries.length)
             );
+          } else if (prevCbtComponents.has('exam')) {
+            examVal = 0;
           }
 
           const total = Math.min(totalOverallMax, (existing.assignmentScore || 0) + firstCa + secondCa + examVal);
@@ -984,11 +1033,11 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
         setTimeout(() => {
           isInternalSaveRef.current = false;
         }, 150);
-        scheduleAutoSave();
+        await flushAutoSave();
       }
 
       const colSummary = Array.from(syncedColumns).join(', ') || caWeights.examLabel;
-      showNotification(`Auto-filled ${filledCount} student record(s) into ${colSummary} and syncing to database!`);
+      showNotification(`Auto-filled ${filledCount} student record(s) into ${colSummary} and synced to database!`);
     } catch {
       showNotification('Failed to auto-fill CBT scores.', 'error');
     } finally {
@@ -1036,8 +1085,8 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
         `"${academicSession}"`,
         `"${term}"`,
         asg,
-        proj,
         tst,
+        proj,
         caTot,
         ex,
         tot,

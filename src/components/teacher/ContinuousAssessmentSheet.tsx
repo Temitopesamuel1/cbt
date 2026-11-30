@@ -382,7 +382,19 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
 
   useEffect(() => {
     loadAssessmentRecords();
-  }, [loadAssessmentRecords]);
+    return () => {
+      if (dirtyStudentIdsRef.current.size > 0) {
+        const currentMap = assessmentRecordsRef.current;
+        const recs = Array.from(dirtyStudentIdsRef.current)
+          .map(id => currentMap[id])
+          .filter((r): r is StudentAssessmentRecord => Boolean(r));
+        if (recs.length > 0) {
+          stageCaRecordsLocalDraft(recs);
+        }
+        flushAutoSave().catch(() => {});
+      }
+    };
+  }, [loadAssessmentRecords, flushAutoSave]);
 
   useEffect(() => {
     const handleExternalCaSync = () => {
@@ -590,15 +602,42 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
     const syncedComponents = new Set<string>();
     const updatedMap = { ...assessmentRecordsRef.current };
     const cleanSubj = activeSubject.name.trim().toLowerCase();
+    const normClass = (v?: string) => (v || '').trim().toLowerCase().replace(/[\s\-_]/g, '');
+    const normSess = (v?: string) => (v || '').trim().replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    const normTerm = (v?: string) => {
+      const clean = (v || '').trim().toLowerCase().replace(/[\s\-_]/g, '');
+      if (clean.startsWith('first') || clean === '1st') return '1stterm';
+      if (clean.startsWith('second') || clean === '2nd') return '2ndterm';
+      if (clean.startsWith('third') || clean === '3rd') return '3rdterm';
+      return clean;
+    };
+    const targetClassKey = normClass(selectedClassCode);
+    const targetSessKey = normSess(academicSession);
+    const targetTermKey = normTerm(currentTerm);
+
     const enrichedSubs = enrichSubmissionsWithOrdinals(submissions);
     const examById = new Map<string, Examination>();
     exams.forEach(ex => { if (ex?.id) examById.set(ex.id, ex); });
 
-    // Pre-index subject submissions by studentId and normalized admissionNumber for O(students + submissions) matching
+    // Pre-index subject + class + session + term submissions by studentId and normalized admissionNumber
     const subsByStudentId = new Map<string, Submission[]>();
     const subsByAdm = new Map<string, Submission[]>();
     enrichedSubs.forEach(sub => {
-      if (!sub.subject || sub.subject.trim().toLowerCase() !== cleanSubj) return;
+      const ex = examById.get(sub.examId);
+      const matchesSubj =
+        (ex?.subjectId && activeSubject.id && ex.subjectId === activeSubject.id) ||
+        (!!sub.subject && sub.subject.trim().toLowerCase() === cleanSubj);
+      if (!matchesSubj) return;
+
+      const subClass = normClass(sub.classGrade || ex?.classGrade);
+      if (targetClassKey && subClass && subClass !== targetClassKey) return;
+
+      const subSess = normSess(sub.academicSession || ex?.academicSession);
+      if (targetSessKey && subSess && subSess !== targetSessKey) return;
+
+      const subTerm = normTerm(sub.term || ex?.term);
+      if (targetTermKey && subTerm && subTerm !== targetTermKey) return;
+
       if (sub.studentId) {
         const list = subsByStudentId.get(sub.studentId) || [];
         list.push(sub);
@@ -627,6 +666,12 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
       );
 
       if (studentSubs.length > 0) {
+        const current = updatedMap[student.id] || getRecord(student);
+        const prevCbtComponents = new Set<CbtTargetComponent>();
+        (current.examEntries || []).forEach(e => {
+          prevCbtComponents.add(e.targetCaComponent || 'exam');
+        });
+
         const examEntries: CbtExamEntry[] = studentSubs.map((sub, i) => {
           const targetComp: CbtTargetComponent = resolveExamTargetComponent(examById.get(sub.examId), sub);
           const compMax = getTargetComponentMax(targetComp, caWeights);
@@ -648,7 +693,6 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
           };
         });
 
-        const current = updatedMap[student.id] || getRecord(student);
         let nextFirstCa = current.firstCaScore ?? current.testScore ?? 0;
         let nextSecondCa = current.secondCaScore ?? current.projectScore ?? 0;
         let nextExam = current.examScore ?? 0;
@@ -659,6 +703,8 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
             caWeights.firstCaMax,
             Math.round(firstCaEntries.reduce((sum, item) => sum + item.scaledScore, 0) / firstCaEntries.length)
           );
+        } else if (prevCbtComponents.has('first_ca')) {
+          nextFirstCa = 0;
         }
 
         const secondCaEntries = examEntries.filter(e => e.targetCaComponent === 'second_ca');
@@ -667,6 +713,8 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
             caWeights.secondCaMax,
             Math.round(secondCaEntries.reduce((sum, item) => sum + item.scaledScore, 0) / secondCaEntries.length)
           );
+        } else if (prevCbtComponents.has('second_ca')) {
+          nextSecondCa = 0;
         }
 
         const termExamEntries = examEntries.filter(e => (e.targetCaComponent || 'exam') === 'exam');
@@ -675,6 +723,8 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
             caWeights.examMax,
             Math.round(termExamEntries.reduce((sum, item) => sum + item.scaledScore, 0) / termExamEntries.length)
           );
+        } else if (prevCbtComponents.has('exam')) {
+          nextExam = 0;
         }
 
         const latest = studentSubs[studentSubs.length - 1];
@@ -713,7 +763,7 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
       setTimeout(() => {
         isInternalSaveRef.current = false;
       }, 150);
-      scheduleAutoSave();
+      flushAutoSave().catch(() => {});
 
       const colSummary = Array.from(syncedComponents).join(', ') || caWeights.examLabel;
       setSaveStatus({
