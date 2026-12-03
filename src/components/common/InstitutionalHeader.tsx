@@ -1,7 +1,8 @@
 import React from 'react';
-import { Shield, GraduationCap, UserCheck, LogOut, School, MessageSquare } from 'lucide-react';
+import { LogOut, MessageSquare, Music, Volume2, VolumeX } from 'lucide-react';
 import { SchoolSettings } from '../../types/cbt';
 import { PWAInstallButton } from './PWAInstallButton';
+import { useSoundscape } from '../../services/soundscape';
 
 interface InstitutionalHeaderProps {
   currentPortal: 'landing' | 'teacher' | 'student' | 'admin';
@@ -12,6 +13,7 @@ interface InstitutionalHeaderProps {
   settings?: SchoolSettings;
   examInProgress?: boolean;
   onOpenChat?: () => void;
+  unreadChatCount?: number;
 }
 
 export const InstitutionalHeader: React.FC<InstitutionalHeaderProps> = ({
@@ -22,10 +24,12 @@ export const InstitutionalHeader: React.FC<InstitutionalHeaderProps> = ({
   onLogout,
   settings,
   examInProgress,
-  onOpenChat
+  onOpenChat,
+  unreadChatCount = 0
 }) => {
   const logoSrc = (settings?.schoolLogo || '').trim() || '/school-logo.png';
   const [logoError, setLogoError] = React.useState(false);
+  const { musicPlaying, sfxEnabled, toggleMusic, toggleSfx, playSfx } = useSoundscape();
 
   React.useEffect(() => {
     setLogoError(false);
@@ -171,21 +175,59 @@ export const InstitutionalHeader: React.FC<InstitutionalHeaderProps> = ({
           </nav>
 
           {/* Zone 3: Primary Action / User Profile */}
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            {/* Ambient Campus Sound & SFX Toggle (Available everywhere inside app) */}
+            {!examInProgress && (
+              <div className="flex items-center rounded-lg bg-slate-800 border border-slate-700 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => toggleMusic()}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    musicPlaying ? 'bg-amber-400 text-slate-950 font-bold' : 'text-slate-200 hover:bg-slate-700'
+                  }`}
+                  title={musicPlaying ? 'Pause Background Music' : 'Play Background Study Music'}
+                >
+                  <Music className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden lg:inline">{musicPlaying ? 'Music On' : 'Music'}</span>
+                  {musicPlaying && (
+                    <span className="inline-flex items-end gap-0.5 h-3" aria-hidden="true">
+                      <span className="w-0.5 h-full bg-slate-950 animate-eq-1 rounded-xs" />
+                      <span className="w-0.5 h-full bg-slate-950 animate-eq-2 rounded-xs" />
+                      <span className="w-0.5 h-full bg-slate-950 animate-eq-3 rounded-xs" />
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => toggleSfx()}
+                  className="px-2 py-1.5 text-slate-300 hover:text-white hover:bg-slate-700 border-l border-slate-700 transition-colors cursor-pointer"
+                  title={sfxEnabled ? 'Mute UI Sound Effects' : 'Enable UI Sound Effects'}
+                  aria-label={sfxEnabled ? 'Mute UI Sound Effects' : 'Enable UI Sound Effects'}
+                >
+                  {sfxEnabled ? <Volume2 className="w-3.5 h-3.5 text-amber-300" /> : <VolumeX className="w-3.5 h-3.5 text-slate-500" />}
+                </button>
+              </div>
+            )}
+
             {/* Install PWA Button on PC & Mobile Phones */}
             {!examInProgress && (
               <PWAInstallButton className="inline-flex" />
             )}
 
-            {/* Campus Communications Button */}
+            {/* Campus Communications Button with Unread WhatsApp Badge */}
             {!examInProgress && userDisplayName && onOpenChat && (
               <button
                 onClick={onOpenChat}
-                className="px-2.5 py-1.5 bg-blue-800 hover:bg-blue-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs border border-blue-600"
-                title="Open Campus Chat Groups & Messages"
+                className="relative px-2.5 py-1.5 bg-[#008069] hover:bg-[#006e5a] text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs border border-emerald-500/40"
+                title="Open Campus WhatsApp Chat & Messages"
               >
-                <MessageSquare className="w-3.5 h-3.5 text-amber-300" />
+                <MessageSquare className="w-3.5 h-3.5 text-emerald-100" />
                 <span className="hidden md:inline">Campus Chat</span>
+                {unreadChatCount > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#25D366] text-slate-950 text-[10px] font-black flex items-center justify-center shadow-xs">
+                    {unreadChatCount > 99 ? '99+' : unreadChatCount}
+                  </span>
+                )}
               </button>
             )}
 
@@ -217,16 +259,22 @@ export const InstitutionalHeader: React.FC<InstitutionalHeaderProps> = ({
               <div className="flex items-center gap-2">
                 {currentRoute !== '/student/login' && (
                   <button
-                    onClick={() => onNavigate('/student/login')}
-                    className="px-3 py-1.5 text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg border border-slate-700 transition-colors"
+                    onClick={() => {
+                      playSfx('click');
+                      onNavigate('/student/login');
+                    }}
+                    className="px-3 py-1.5 text-xs font-semibold text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-lg border border-slate-700 transition-colors cursor-pointer"
                   >
                     Student Login
                   </button>
                 )}
                 {currentRoute !== '/teacher/login' && (
                   <button
-                    onClick={() => onNavigate('/teacher/login')}
-                    className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-600 rounded-lg shadow-sm transition-colors"
+                    onClick={() => {
+                      playSfx('click');
+                      onNavigate('/teacher/login');
+                    }}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-600 rounded-lg shadow-sm transition-colors cursor-pointer"
                   >
                     Staff Login
                   </button>

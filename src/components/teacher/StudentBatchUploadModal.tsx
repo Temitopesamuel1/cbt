@@ -92,6 +92,10 @@ export const StudentBatchUploadModal: React.FC<StudentBatchUploadModalProps> = (
 
       const existingCodes = existingStudents.map(s => s.accessCode || '');
       const allocatedCodes = [...existingCodes];
+      const allocatedAdmissions = new Set(
+        existingStudents.map(s => (s.admissionNumber || '').trim().toUpperCase()).filter(Boolean)
+      );
+      let nextSeqIdx = existingStudents.length + 1;
       const parsedList: Student[] = [];
 
       for (let i = startIndex; i < lines.length; i++) {
@@ -140,19 +144,25 @@ export const StudentBatchUploadModal: React.FC<StudentBatchUploadModalProps> = (
           surname = parts.slice(1).join(' ') || 'Candidate';
         }
 
-        // Auto-generate Admission Number if empty
+        // Auto-generate unique Admission Number if empty
         if (!admissionNumber) {
-          const countIdx = existingStudents.length + parsedList.length + 1;
           const yr = new Date().getFullYear();
-          admissionNumber = `STU/${yr}/${String(countIdx).padStart(3, '0')}`;
+          let candidate = `STU/${yr}/${String(nextSeqIdx).padStart(3, '0')}`;
+          while (allocatedAdmissions.has(candidate.toUpperCase())) {
+            nextSeqIdx++;
+            candidate = `STU/${yr}/${String(nextSeqIdx).padStart(3, '0')}`;
+          }
+          nextSeqIdx++;
+          admissionNumber = candidate;
         }
+        allocatedAdmissions.add(admissionNumber.toUpperCase());
 
         // Auto-generate Unique Student Access Code (e.g. PRM-7839)
         const accessCode = generateStudentAccessCode(allocatedCodes);
         allocatedCodes.push(accessCode);
 
         const newStudent: Student = {
-          id: `stu-${Date.now()}-${i}`,
+          id: `stu-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
           admissionNumber: admissionNumber.toUpperCase(),
           firstName,
           surname,

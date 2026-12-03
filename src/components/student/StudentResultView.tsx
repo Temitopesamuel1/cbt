@@ -44,6 +44,8 @@ interface StudentResultViewProps {
   student?: Student | null;
 }
 
+const ORIENTATION_STORAGE_KEY = 'hws_result_print_orientation';
+
 export const StudentResultView: React.FC<StudentResultViewProps> = ({
   submission,
   exam = null,
@@ -55,6 +57,20 @@ export const StudentResultView: React.FC<StudentResultViewProps> = ({
 }) => {
   const [showQuestionsReview, setShowQuestionsReview] = useState(false);
   const [resolvedExam, setResolvedExam] = useState<Examination | null>(exam);
+  const [printOrientation, setPrintOrientation] = useState<'portrait' | 'landscape'>(() => {
+    try {
+      return localStorage.getItem(ORIENTATION_STORAGE_KEY) === 'landscape' ? 'landscape' : 'portrait';
+    } catch {
+      return 'portrait';
+    }
+  });
+
+  const handleOrientationChange = (next: 'portrait' | 'landscape') => {
+    setPrintOrientation(next);
+    try {
+      localStorage.setItem(ORIENTATION_STORAGE_KEY, next);
+    } catch {}
+  };
 
   useEffect(() => {
     setResolvedExam(exam);
@@ -183,13 +199,13 @@ export const StudentResultView: React.FC<StudentResultViewProps> = ({
             print-color-adjust: exact !important;
           }
           @page {
-            size: A4 portrait;
-            margin: 8mm 10mm;
+            size: A4 ${printOrientation};
+            margin: ${printOrientation === 'landscape' ? '6mm 8mm' : '8mm 10mm'};
           }
         }
       `}</style>
 
-      <div className="max-w-4xl mx-auto space-y-6">
+      <div className={`${printOrientation === 'landscape' ? 'max-w-5xl' : 'max-w-4xl'} mx-auto space-y-6`}>
         {/* Navigation & Action Bar (Hidden on print) */}
         <div className="space-y-3 no-print">
           <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
@@ -214,10 +230,34 @@ export const StudentResultView: React.FC<StudentResultViewProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="hidden sm:inline-block text-xs font-semibold text-slate-500">
                 Session {submission.academicSession}
               </span>
+              <div className="inline-flex items-center rounded-lg border border-slate-300 bg-slate-100 p-0.5" title="Choose print orientation">
+                <button
+                  type="button"
+                  onClick={() => handleOrientationChange('portrait')}
+                  className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-colors cursor-pointer ${
+                    printOrientation === 'portrait'
+                      ? 'bg-blue-900 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Portrait
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOrientationChange('landscape')}
+                  className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-colors cursor-pointer ${
+                    printOrientation === 'landscape'
+                      ? 'bg-blue-900 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Landscape
+                </button>
+              </div>
               <button
                 onClick={handlePrint}
                 className="px-5 py-2.5 text-xs font-bold text-white bg-blue-900 hover:bg-blue-950 rounded-lg shadow-sm transition-all flex items-center gap-2 cursor-pointer active:scale-98"

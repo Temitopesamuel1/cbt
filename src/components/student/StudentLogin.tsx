@@ -64,21 +64,39 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
     loadRoster();
   }, []);
 
-  // Real-time matched candidate preview for passcode mode
-  const matchedStudentPreview = useMemo(() => {
+  // Real-time matched candidate preview for passcode mode (strict priority: Passcode > ID > unique Admission No)
+  const { matchedStudentPreview, duplicateAdmissionWarning } = useMemo(() => {
     const clean = studentCodeOrId.trim().toUpperCase();
-    if (!clean || clean.length < 3) return null;
-    return registeredStudents.find(
-      s => (s.accessCode && s.accessCode.toUpperCase() === clean) ||
-           s.admissionNumber.toUpperCase() === clean ||
-           s.id.toUpperCase() === clean
+    if (!clean || clean.length < 3) {
+      return { matchedStudentPreview: null as Student | null, duplicateAdmissionWarning: false };
+    }
+    const byAccessCode = registeredStudents.find(
+      s => s.accessCode && s.accessCode.trim().toUpperCase() === clean
     );
+    if (byAccessCode) {
+      return { matchedStudentPreview: byAccessCode, duplicateAdmissionWarning: false };
+    }
+    const byDocId = registeredStudents.find(s => s.id.trim().toUpperCase() === clean);
+    if (byDocId) {
+      return { matchedStudentPreview: byDocId, duplicateAdmissionWarning: false };
+    }
+    const admMatches = registeredStudents.filter(
+      s => (s.admissionNumber || '').trim().toUpperCase() === clean
+    );
+    if (admMatches.length === 1) {
+      return { matchedStudentPreview: admMatches[0], duplicateAdmissionWarning: false };
+    }
+    if (admMatches.length > 1) {
+      return { matchedStudentPreview: null, duplicateAdmissionWarning: true };
+    }
+    return { matchedStudentPreview: null, duplicateAdmissionWarning: false };
   }, [studentCodeOrId, registeredStudents]);
 
   const saveLoginToDevice = (student: Student) => {
     try {
+      const studentCode = (student.accessCode || student.admissionNumber).toUpperCase();
       const currentSaved = savedLogins.filter(
-        s => s.admissionNumber.toUpperCase() !== student.admissionNumber.toUpperCase()
+        s => (s.accessCode || s.admissionNumber).toUpperCase() !== studentCode
       );
       const newEntry: SavedStudentLogin = {
         admissionNumber: student.admissionNumber,
@@ -258,6 +276,16 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
                     <div className="text-xs">
                       <strong className="text-emerald-950 block">{matchedStudentPreview.fullName}</strong>
                       <span className="text-emerald-700">Enrolled: {matchedStudentPreview.classGrade} ({matchedStudentPreview.admissionNumber})</span>
+                    </div>
+                  </div>
+                )}
+
+                {duplicateAdmissionWarning && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-2.5 text-xs text-amber-900 animate-fadeIn">
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div>
+                      <strong className="block font-bold">Multiple Students Share This Admission Number</strong>
+                      <span>Please enter your unique <span className="font-mono font-bold">PRM-...</span> Student Passcode or sign in via Connected Email to open your exact profile.</span>
                     </div>
                   </div>
                 )}

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="112" fill="#0f172a"/>
+  <circle cx="256" cy="256" r="196" fill="#1e3a8a" stroke="#fbbf24" stroke-width="14"/>
+  <text x="256" y="250" text-anchor="middle" font-family="Georgia, serif" font-weight="900" font-size="136" fill="#ffffff">HW</text>
+  <text x="256" y="330" text-anchor="middle" font-family="sans-serif" font-weight="800" font-size="44" letter-spacing="6" fill="#fbbf24">CBT</text>
+</svg>

@@ -370,6 +370,7 @@ export interface SavedStudentLogin {
 // Generate automatic unique student login passcode (e.g. PRM-78392)
 export function generateStudentAccessCode(existingCodes: string[] = []): string {
   const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const existingSet = new Set(existingCodes.map(c => (c || '').trim().toUpperCase()));
   let code = '';
   let attempts = 0;
   do {
@@ -379,8 +380,30 @@ export function generateStudentAccessCode(existingCodes: string[] = []): string 
     }
     code = `PRM-${rand}`;
     attempts++;
-  } while (existingCodes.includes(code) && attempts < 100);
+  } while (existingSet.has(code) && attempts < 100);
   return code;
+}
+
+// Deterministic collision-resistant fallback passcode derived from full document ID (never truncates to last 4 chars)
+export function deriveDeterministicStudentAccessCode(studentId: string): string {
+  const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const input = (studentId || 'STU').trim();
+  let h1 = 2166136261;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= ch + ((h2 << 5) - h2);
+    h2 = Math.imul(h2, 2246822519);
+  }
+  let code = '';
+  let state = (h1 ^ h2) >>> 0;
+  for (let i = 0; i < 6; i++) {
+    code += chars.charAt(state % chars.length);
+    state = Math.imul(state ^ (i + 17), 1103515245) >>> 0;
+  }
+  return `PRM-${code}`;
 }
 
 export interface StaffMember {
@@ -445,6 +468,40 @@ export interface StudentAssessmentRecord {
   explicitlySaved?: boolean;
   teacherComment?: string;
   updatedAt: string;
+}
+
+/**
+ * Returns true ONLY when a teacher has actually inputted at least one score component,
+ * a CBT submission was auto-synced, or a teacher comment was written for this student & subject.
+ * Prevents blank all-zero broadsheet rows from appearing on student result slips.
+ */
+export function hasTeacherEnteredSubjectScores(r?: Partial<StudentAssessmentRecord> | null): boolean {
+  if (!r) return false;
+  const firstCa =
+    typeof r.firstCaScore === 'number' && r.firstCaScore > 0
+      ? r.firstCaScore
+      : (typeof r.testScore === 'number' && r.testScore > 0 ? r.testScore : 0);
+  const secondCa =
+    typeof r.secondCaScore === 'number' && r.secondCaScore > 0
+      ? r.secondCaScore
+      : (typeof r.projectScore === 'number' && r.projectScore > 0 ? r.projectScore : 0);
+  const assignment = Number(r.assignmentScore || 0);
+  const exam = Number(r.examScore || 0);
+  const total = Number(r.totalScore || 0);
+  const hasCbtEntries = Array.isArray(r.examEntries) && r.examEntries.length > 0;
+  const hasComment = typeof r.teacherComment === 'string' && r.teacherComment.trim().length > 0;
+
+  return (
+    assignment > 0 ||
+    firstCa > 0 ||
+    secondCa > 0 ||
+    exam > 0 ||
+    total > 0 ||
+    hasCbtEntries ||
+    Boolean(r.cbtSubmissionId) ||
+    Boolean(r.isAutoSynced) ||
+    hasComment
+  );
 }
 
 export function buildCanonicalCaRecordId(
@@ -560,8 +617,27 @@ export interface ChatMessage {
   replyToId?: string;
   replyToSender?: string;
   replyToText?: string;
+  reactions?: Record<string, string[]>; // emoji -> array of userIds
+  readBy?: string[]; // userIds who have read this message
+  deliveredTo?: string[]; // userIds whose devices received this message
+  starredBy?: string[]; // userIds who starred this message
+  deletedFor?: string[]; // userIds who chose "Delete for me"
+  editedAt?: string;
+  isForwarded?: boolean;
+  forwardedFromName?: string;
   deleted?: boolean;
   timestamp: string;
+}
+
+export interface ChatPresence {
+  id: string;
+  userId: string;
+  userName: string;
+  role: 'super_admin' | 'admin' | 'teacher' | 'student';
+  isOnline: boolean;
+  lastSeen: string;
+  typingInChannelId?: string;
+  typingAt?: string;
 }
 
 export interface LessonNote {

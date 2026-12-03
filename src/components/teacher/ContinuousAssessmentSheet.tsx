@@ -43,7 +43,8 @@ import {
   calculateGrade,
   enrichSubmissionsWithOrdinals,
   formatOrdinalExamLabel,
-  buildCanonicalCaRecordId
+  buildCanonicalCaRecordId,
+  hasTeacherEnteredSubjectScores
 } from '../../types/cbt';
 import {
   fetchAssessmentRecords,
@@ -553,11 +554,14 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
 
     let updated: StudentAssessmentRecord;
     if (field === 'teacherComment') {
-      updated = {
+      const nextDraft = {
         ...current,
         teacherComment: String(value),
-        explicitlySaved: true,
         updatedAt: new Date().toISOString()
+      };
+      updated = {
+        ...nextDraft,
+        explicitlySaved: hasTeacherEnteredSubjectScores(nextDraft)
       };
     } else {
       const numValue = Number(value) || 0;
@@ -568,12 +572,15 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
 
       const computed = computeScoreDetails(assignment, secondCa, firstCa, exam);
 
-      updated = {
+      const nextDraft = {
         ...current,
         ...computed,
         isAutoSynced: field === 'examScore' ? false : current.isAutoSynced,
-        explicitlySaved: true,
         updatedAt: new Date().toISOString()
+      };
+      updated = {
+        ...nextDraft,
+        explicitlySaved: hasTeacherEnteredSubjectScores(nextDraft)
       };
     }
 
@@ -786,9 +793,10 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
     setSyncState('saving');
     isInternalSaveRef.current = true;
     try {
+      const baseRec = getRecord(student);
       const rec: StudentAssessmentRecord = {
-        ...getRecord(student),
-        explicitlySaved: true,
+        ...baseRec,
+        explicitlySaved: hasTeacherEnteredSubjectScores(baseRec),
         updatedAt: new Date().toISOString()
       };
       setAssessmentRecords(prev => ({ ...prev, [student.id]: rec }));
@@ -841,12 +849,18 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
 
       const nowIso = new Date().toISOString();
       const recordsToSave: StudentAssessmentRecord[] = classStudents
-        .filter(s => Boolean(assessmentRecordsRef.current[s.id]))
-        .map(s => ({
-          ...getRecord(s),
-          explicitlySaved: true,
-          updatedAt: nowIso
-        }));
+        .filter(s => {
+          const rec = assessmentRecordsRef.current[s.id];
+          return Boolean(rec && (hasTeacherEnteredSubjectScores(rec) || dirtyStudentIdsRef.current.has(s.id)));
+        })
+        .map(s => {
+          const rec = getRecord(s);
+          return {
+            ...rec,
+            explicitlySaved: hasTeacherEnteredSubjectScores(rec),
+            updatedAt: nowIso
+          };
+        });
       if (recordsToSave.length === 0) {
         setSaveStatus({
           text: `Enter or modify at least one student score before saving ${activeSubject?.name || 'sheet'}.`,

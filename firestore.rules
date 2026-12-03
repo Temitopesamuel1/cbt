@@ -460,7 +460,9 @@ service cloud.firestore {
           'senderName', 'senderRole', 'recipientId', 'recipientName',
           'text', 'attachmentUrl', 'attachmentType', 'attachmentName',
           'attachmentSize', 'voiceDurationSeconds', 'replyToId',
-          'replyToSender', 'replyToText', 'deleted', 'timestamp'
+          'replyToSender', 'replyToText', 'reactions', 'readBy',
+          'deliveredTo', 'starredBy', 'deletedFor', 'editedAt',
+          'isForwarded', 'forwardedFromName', 'deleted', 'timestamp'
         ])
         && data.keys().hasAll(['channelId', 'channelType', 'senderId', 'senderName', 'senderRole', 'timestamp'])
         && optStr(data, 'id', 180)
@@ -481,8 +483,32 @@ service cloud.firestore {
         && optStr(data, 'replyToId', 128)
         && optStr(data, 'replyToSender', 140)
         && optStr(data, 'replyToText', 500)
+        && optMap(data, 'reactions')
+        && optList(data, 'readBy', 300)
+        && optList(data, 'deliveredTo', 300)
+        && optList(data, 'starredBy', 300)
+        && optList(data, 'deletedFor', 300)
+        && optStr(data, 'editedAt', 60)
+        && optBool(data, 'isForwarded')
+        && optStr(data, 'forwardedFromName', 140)
         && optBool(data, 'deleted')
         && data.timestamp is string && data.timestamp.size() <= 60;
+    }
+
+    function isValidChatPresence(data) {
+      return data.keys().hasOnly([
+          'id', 'userId', 'userName', 'role', 'isOnline',
+          'lastSeen', 'typingInChannelId', 'typingAt'
+        ])
+        && data.keys().hasAll(['userId', 'userName', 'role', 'isOnline', 'lastSeen'])
+        && optStr(data, 'id', 180)
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128
+        && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 140
+        && data.role in ['super_admin', 'admin', 'teacher', 'student']
+        && data.isOnline is bool
+        && data.lastSeen is string && data.lastSeen.size() <= 60
+        && optStr(data, 'typingInChannelId', 150)
+        && optStr(data, 'typingAt', 60);
     }
 
     // =========================================================================
@@ -601,6 +627,13 @@ service cloud.firestore {
       allow list: if true;
       allow create, update: if isValidId(messageId) && isValidChatMessage(incoming());
       allow delete: if isValidId(messageId);
+    }
+
+    match /chat_presence/{presenceId} {
+      allow get: if isValidId(presenceId);
+      allow list: if true;
+      allow create, update: if isValidId(presenceId) && isValidChatPresence(incoming());
+      allow delete: if isValidId(presenceId);
     }
   }
 }

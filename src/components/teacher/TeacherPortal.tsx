@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { motion } from 'motion/react';
+import { soundscape, triggerCelebrationConfetti } from '../../services/soundscape';
 import {
   BarChart3,
   BookOpen,
@@ -168,6 +170,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   }, [currentSubroute]);
 
   const handleTabChange = (tab: string) => {
+    soundscape.playSfx('click');
     setActiveTab(tab);
     if (onNavigateSubroute) {
       onNavigateSubroute(`/teacher/${tab}`);
@@ -1603,8 +1606,18 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
                 <div className="flex flex-wrap items-center gap-2">
                   <button
+                    type="button"
+                    onClick={() => triggerCelebrationConfetti()}
+                    className="px-3 py-2 bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
+                    title="Celebrate student progress"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                    <span>Celebrate</span>
+                  </button>
+
+                  <button
                     onClick={() => handleTabChange('profile')}
-                    className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5"
+                    className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
                   >
                     <User className="w-3.5 h-3.5 text-amber-400" />
                     <span>Edit Profile & Password</span>
@@ -1612,7 +1625,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
                   <button
                     onClick={() => handleTabChange('assessment-sheet')}
-                    className="px-3.5 py-2 bg-amber-400 hover:bg-amber-500 text-slate-950 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5"
+                    className="px-3.5 py-2 bg-amber-400 hover:bg-amber-500 text-slate-950 rounded-xl text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer"
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
                     <span>CA Broad Sheet</span>
@@ -1621,41 +1634,41 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               </div>
             )}
 
-            {/* KPI Cards Strip */}
+            {/* Animated KPI Cards Strip */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <motion.div whileHover={{ y: -3 }} className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">
                   Enrolled Students
                 </span>
-                <div className="text-3xl font-black font-mono text-slate-900 mt-1">{authorizedStudents.length}</div>
+                <div className="text-3xl font-black font-mono tabular-nums text-slate-900 mt-1">{authorizedStudents.length}</div>
                 <div className="text-xs text-slate-500 mt-1">Across {authorizedClasses.length} assigned class cohorts</div>
-              </div>
+              </motion.div>
 
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <motion.div whileHover={{ y: -3 }} className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">
                   Active Examinations
                 </span>
-                <div className="text-3xl font-black font-mono text-blue-900 mt-1">
+                <div className="text-3xl font-black font-mono tabular-nums text-blue-900 mt-1">
                   {authorizedExams.filter(e => e.status === 'published').length}
                 </div>
                 <div className="text-xs text-slate-500 mt-1">Published for your subjects</div>
-              </div>
+              </motion.div>
 
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <motion.div whileHover={{ y: -3 }} className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">
                   Completed Submissions
                 </span>
-                <div className="text-3xl font-black font-mono text-emerald-700 mt-1">{authorizedSubmissions.length}</div>
+                <div className="text-3xl font-black font-mono tabular-nums text-emerald-700 mt-1">{authorizedSubmissions.length}</div>
                 <div className="text-xs text-slate-500 mt-1">For your examination papers</div>
-              </div>
+              </motion.div>
 
-              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
+              <motion.div whileHover={{ y: -3 }} className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm">
                 <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">
                   Overall Pass Rate
                 </span>
-                <div className="text-3xl font-black font-mono text-slate-900 mt-1">{passRate}%</div>
+                <div className="text-3xl font-black font-mono tabular-nums text-slate-900 mt-1">{passRate}%</div>
                 <div className="text-xs text-slate-500 mt-1">Scores ≥ {settings.passMarkPercentage}% benchmark</div>
-              </div>
+              </motion.div>
             </div>
 
             {/* Quick Actions & Recent Examinations */}

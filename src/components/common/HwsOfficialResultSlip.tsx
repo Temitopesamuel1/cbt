@@ -25,7 +25,8 @@ import {
   DEFAULT_PSYCHOMOTOR,
   DEFAULT_SKILLS,
   CaWeightsConfig,
-  resolveCaWeights
+  resolveCaWeights,
+  hasTeacherEnteredSubjectScores
 } from '../../types/cbt';
 import {
   fetchStudentTermReport,
@@ -34,23 +35,39 @@ import {
   saveAssessmentBatch,
   deleteAssessmentRecord,
   fetchSubjects,
-  fetchSchoolSettings,
   saveSchoolSettings,
   subscribeSchoolSettings
 } from '../../services/firebase';
 import { compressLogoFile } from '../../services/imageUtils';
 import { DEFAULT_SCHOOL_SETTINGS, DEFAULT_SUBJECTS } from '../../data/initialSchoolData';
 
+export type ResultPrintOrientation = 'portrait' | 'landscape';
+
+const ORIENTATION_STORAGE_KEY = 'hws_result_print_orientation';
+
+const readStoredOrientation = (): ResultPrintOrientation => {
+  try {
+    const val = localStorage.getItem(ORIENTATION_STORAGE_KEY);
+    return val === 'landscape' ? 'landscape' : 'portrait';
+  } catch {
+    return 'portrait';
+  }
+};
+
 interface HwsOfficialResultSlipProps {
   student: Student;
   reportData?: StudentTermReportData | null;
   subjectRecords?: StudentAssessmentRecord[];
   draftRecords?: StudentAssessmentRecord[];
+  subjectsList?: Subject[];
   settings?: SchoolSettings;
   academicSession?: string;
   term?: '1st Term' | '2nd Term' | '3rd Term';
   isEditable?: boolean;
   usePrintPortal?: boolean;
+  orientation?: ResultPrintOrientation;
+  onOrientationChange?: (orientation: ResultPrintOrientation) => void;
+  disableLiveSettingsSync?: boolean;
   onSaved?: (updated: StudentTermReportData) => void;
   onClose?: () => void;
 }
@@ -137,38 +154,51 @@ const normalizeSessionCode = (val?: string) =>
 const normalizeSubjectKey = (name?: string) =>
   (name || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 
-const hasEnteredScores = (r: StudentAssessmentRecord): boolean => {
-  const firstCa = resolveFirstCa(r);
-  const secondCa = resolveSecondCa(r);
-  return (
-    Boolean(r.explicitlySaved) ||
-    Boolean(r.isAutoSynced) ||
-    (Array.isArray(r.examEntries) && r.examEntries.length > 0) ||
-    (r.assignmentScore || 0) > 0 ||
-    firstCa > 0 ||
-    secondCa > 0 ||
-    (r.examScore || 0) > 0 ||
-    (r.totalScore || 0) > 0 ||
-    Boolean(r.teacherComment && r.teacherComment.trim().length > 0)
-  );
-};
+const hasEnteredScores = (r: StudentAssessmentRecord): boolean =>
+  hasTeacherEnteredSubjectScores(r);
 
 export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   student,
   reportData,
   subjectRecords,
   draftRecords,
+  subjectsList,
   settings,
   academicSession = '2025/2026',
   term = '1st Term',
   isEditable = false,
   usePrintPortal = true,
+  orientation,
+  onOrientationChange,
+  disableLiveSettingsSync = false,
   onSaved,
   onClose
 }) => {
   const sheetRef = useRef<HTMLDivElement>(null);
   const logoInputRef = useRef<HTMLInputElement>(null);
   const [printContainer, setPrintContainer] = useState<HTMLElement | null>(null);
+  const [localOrientation, setLocalOrientation] = useState<ResultPrintOrientation>(() =>
+    orientation || readStoredOrientation()
+  );
+
+  useEffect(() => {
+    if (orientation) {
+      setLocalOrientation(orientation);
+    }
+  }, [orientation]);
+
+  const activeOrientation: ResultPrintOrientation = orientation || localOrientation;
+  const isLandscape = activeOrientation === 'landscape';
+
+  const handleSetOrientation = (next: ResultPrintOrientation) => {
+    setLocalOrientation(next);
+    try {
+      localStorage.setItem(ORIENTATION_STORAGE_KEY, next);
+    } catch {}
+    if (onOrientationChange) {
+      onOrientationChange(next);
+    }
+  };
 
   const [liveSettings, setLiveSettings] = useState<SchoolSettings>(() => ({
     ...DEFAULT_SCHOOL_SETTINGS,
@@ -210,6 +240,10 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       applySettings(settings);
     }
 
+    if (disableLiveSettingsSync) {
+      return;
+    }
+
     const unsubSettings = subscribeSchoolSettings((live) => {
       if (live) {
         applySettings(live);
@@ -225,7 +259,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       unsubSettings();
       window.removeEventListener('schoolSettingsUpdated', handleSettingsUpdated);
     };
-  }, [settings]);
+  }, [settings, disableLiveSettingsSync]);
 
   // Setup isolated print portal on body so modals print ONLY the 2-page report slip
   useEffect(() => {
@@ -280,7 +314,9 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   });
 
   const [liveCaRecords, setLiveCaRecords] = useState<StudentAssessmentRecord[]>(subjectRecords || []);
-  const [schoolSubjects, setSchoolSubjects] = useState<Subject[]>(DEFAULT_SUBJECTS);
+  const [schoolSubjects, setSchoolSubjects] = useState<Subject[]>(
+    subjectsList && subjectsList.length > 0 ? subjectsList : DEFAULT_SUBJECTS
+  );
   const [editableRows, setEditableRows] = useState<StudentAssessmentRecord[] | null>(null);
   const [removedRecordIds, setRemovedRecordIds] = useState<string[]>([]);
   // Default immediately to inline edit mode when teacher/admin opens an editable slip
@@ -320,14 +356,14 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   }, [reportData]);
 
   useEffect(() => {
-    if (subjectRecords && subjectRecords.length > 0) {
+    if (subjectRecords !== undefined) {
       setLiveCaRecords(subjectRecords);
     }
   }, [subjectRecords]);
 
   // Auto-hydrate term report data from Firestore/local cache + listen for live updates
   useEffect(() => {
-    if (reportData) return;
+    if (reportData !== undefined) return;
     let mounted = true;
     const loadReport = async () => {
       try {
@@ -349,7 +385,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
 
     const handleReportUpdate = (e: Event) => {
       const detail = (e as CustomEvent).detail as StudentTermReportData | undefined;
-      if (!detail || detail.studentId === student.id || detail.admissionNumber === student.admissionNumber) {
+      if (!detail || (detail.studentId ? detail.studentId === student.id : detail.admissionNumber === student.admissionNumber)) {
         loadReport();
       }
     };
@@ -374,8 +410,12 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     };
   }, [student.id, student.admissionNumber, student.fullName, student.classGrade, academicSession, term, reportData]);
 
-  // Load school subjects for optional "+ Add Subject" selector when editing
+  // Load school subjects for curriculum ordering and optional "+ Add Subject" selector
   useEffect(() => {
+    if (subjectsList && subjectsList.length > 0) {
+      setSchoolSubjects(subjectsList);
+      return;
+    }
     let mounted = true;
     fetchSubjects().then(subs => {
       if (mounted && subs && subs.length > 0) {
@@ -383,11 +423,11 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       }
     }).catch(() => {});
     return () => { mounted = false; };
-  }, []);
+  }, [subjectsList]);
 
-  // Subscribe live to ALL student CA records across every subject
+  // Subscribe live to ALL student CA records across every subject (skipped when parent supplies pre-loaded records)
   useEffect(() => {
-    if (subjectRecords && subjectRecords.length > 0) return;
+    if (subjectRecords !== undefined) return;
     const unsub = subscribeStudentAssessmentRecords(
       student.id,
       student.admissionNumber,
@@ -396,7 +436,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         const matching = records.filter(r => {
           const rTerm = normalizeTermCode(r.term);
           if (targetTerm && rTerm && rTerm !== targetTerm) return false;
-          return true;
+          return hasTeacherEnteredSubjectScores(r);
         });
         setLiveCaRecords(matching);
       }
@@ -419,13 +459,14 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     const normAdm = (student.admissionNumber || '').trim().toUpperCase();
     const combinedRaw: StudentAssessmentRecord[] = [...liveCaRecords];
 
-    // Merge any unsaved live draftRecords belonging to this student for this term
+    // Merge any unsaved live draftRecords belonging strictly to this student for this term
     if (draftRecords && draftRecords.length > 0) {
       const targetTerm = normalizeTermCode(term);
       draftRecords.forEach(dr => {
         const drAdm = (dr.admissionNumber || '').trim().toUpperCase();
-        const belongsToStudent =
-          dr.studentId === student.id || (normAdm && drAdm && drAdm === normAdm);
+        const belongsToStudent = dr.studentId
+          ? dr.studentId === student.id
+          : Boolean(normAdm && drAdm && drAdm === normAdm);
         const drTerm = normalizeTermCode(dr.term);
         const termMatches = !targetTerm || !drTerm || drTerm === targetTerm;
         if (belongsToStudent && termMatches) {
@@ -634,7 +675,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         row.remark = g.remark;
       }
 
-      row.explicitlySaved = true;
+      row.explicitlySaved = hasTeacherEnteredSubjectScores(row);
       row.updatedAt = new Date().toISOString();
       list[idx] = row;
       return list;
@@ -749,15 +790,15 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       }
       setRemovedRecordIds([]);
 
-      // 3. Save any edited subject CA scores
+      // 3. Save any edited subject CA scores (only subjects with entered scores)
       if (editableRows && editableRows.length > 0) {
         const modifiedRecords = editableRows
-          .filter(r => hasEnteredScores(r) || r.explicitlySaved)
+          .filter(r => hasTeacherEnteredSubjectScores(r))
           .map(r => {
             const first = resolveFirstCa(r);
             const second = resolveSecondCa(r);
             const tot = Math.min(maxTotalPossible, ((r.assignmentScore || 0) + first + second + (r.examScore || 0)) || r.totalScore || 0);
-            return {
+            const normalizedRow = {
               ...r,
               studentName: formData.studentName || student.fullName,
               admissionNumber: formData.admissionNumber || student.admissionNumber,
@@ -769,8 +810,11 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
               testScore: first,
               projectScore: second,
               totalScore: tot,
-              explicitlySaved: true,
               updatedAt: new Date().toISOString()
+            };
+            return {
+              ...normalizedRow,
+              explicitlySaved: hasTeacherEnteredSubjectScores(normalizedRow)
             };
           });
         if (modifiedRecords.length > 0) {
@@ -837,6 +881,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   // Download self-contained printable HTML slip directly to mobile or PC
   const handleDownloadSlip = () => {
     if (!sheetRef.current) return;
+    const pageMargin = isLandscape ? '5mm 7mm' : '6mm 8mm';
     const htmlContent = `<!doctype html>
 <html lang="en">
 <head>
@@ -845,19 +890,35 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
 <title>${formData.studentName} - ${formData.admissionNumber} - Official Report Sheet</title>
 <script src="https://cdn.tailwindcss.com"></script>
 <style>
-  @page { size: A4 portrait; margin: 8mm; }
+  @page { size: A4 ${activeOrientation}; margin: ${pageMargin}; }
   body { background: #ffffff; color: #000000; font-family: Arial, Helvetica, sans-serif; margin: 0; padding: 12px; }
   .hws-page-1 { page-break-after: always; break-after: page; margin-bottom: 24px; }
-  .hws-page-2 { page-break-before: always; break-before: page; }
+  .hws-page-2 { page-break-before: always; break-before: page; page-break-after: avoid; break-after: avoid; }
   @media print {
-    body { padding: 0; }
+    body { padding: 0; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     .no-print-btn, .no-print { display: none !important; }
+    .hws-sheet-container { max-width: 100% !important; width: 100% !important; border: none !important; box-shadow: none !important; padding: 0 !important; }
+    .hws-page-1 { margin-bottom: 0 !important; }
+    .hws-page-2 { padding-top: 2px !important; }
+    .hws-chart-svg { max-height: ${isLandscape ? '92px' : '145px'} !important; width: auto !important; margin: 0 auto !important; }
+    .hws-orientation-landscape .hws-school-logo { width: 46px !important; height: 46px !important; }
+    .hws-orientation-landscape .hws-school-name { font-size: 16px !important; line-height: 1.15 !important; }
+    .hws-orientation-landscape .hws-bio-grid { font-size: 9.5px !important; margin-bottom: 5px !important; }
+    .hws-orientation-landscape .hws-perf-table { font-size: 9px !important; }
+    .hws-orientation-landscape .hws-perf-table th,
+    .hws-orientation-landscape .hws-perf-table td { padding: 2px 3px !important; line-height: 1.15 !important; }
+    .hws-orientation-landscape .hws-compact-rows th,
+    .hws-orientation-landscape .hws-compact-rows td { padding: 1.5px 3px !important; font-size: 8.5px !important; }
+    .hws-orientation-landscape .hws-page2-grid { margin-bottom: 6px !important; gap: 6px !important; }
+    .hws-orientation-landscape .hws-comments-box { margin-bottom: 6px !important; font-size: 9px !important; }
+    .hws-orientation-landscape .hws-comment-row { padding: 3px 6px !important; }
+    .hws-orientation-landscape .hws-sig-row { min-height: 28px !important; padding: 3px 6px !important; }
   }
 </style>
 </head>
 <body>
   <div class="no-print-btn" style="text-align:right;margin-bottom:10px;">
-    <button onclick="window.print()" style="background:#1e3a8a;color:#fff;padding:8px 16px;border:none;border-radius:6px;font-weight:bold;cursor:pointer;">Print / Save as PDF</button>
+    <button onclick="window.print()" style="background:#1e3a8a;color:#fff;padding:8px 16px;border:none;border-radius:6px;font-weight:bold;cursor:pointer;">Print / Save as PDF (${isLandscape ? 'Landscape' : 'Portrait'} · Max 2 Pages)</button>
   </div>
   ${sheetRef.current.outerHTML}
 </body>
@@ -866,7 +927,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${(formData.studentName || 'Student').replace(/\s+/g, '_')}_${(formData.admissionNumber || 'Slip').replace(/[^a-zA-Z0-9]/g, '_')}_Report_Sheet.html`;
+    link.download = `${(formData.studentName || 'Student').replace(/\s+/g, '_')}_${(formData.admissionNumber || 'Slip').replace(/[^a-zA-Z0-9]/g, '_')}_Report_Sheet_${activeOrientation}.html`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -912,10 +973,14 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     const editing = !isPrintClone && isEditingInline;
     const rowsToRender = isPrintClone ? computedSubjects : displayedSubjects;
 
+    const hasManyRows = rowsToRender.length > 12;
+
     return (
       <div
         ref={!isPrintClone ? sheetRef : undefined}
-        className={`hws-sheet-container max-w-[850px] mx-auto bg-white font-sans text-slate-900 ${
+        className={`hws-sheet-container ${
+          isLandscape ? 'max-w-[1140px] hws-orientation-landscape' : 'max-w-[850px] hws-orientation-portrait'
+        } ${hasManyRows ? 'hws-compact-rows' : ''} mx-auto bg-white font-sans text-slate-900 ${
           isPrintClone ? 'p-0 border-none shadow-none' : 'border border-slate-300 shadow-xl p-3 sm:p-5'
         } rounded-none`}
       >
@@ -924,11 +989,11 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
             ======================================================== */}
         <section className="hws-page-1 mb-8 print:mb-0">
           {/* Top Double Line Accent */}
-          <div className="border-t-2 border-b border-slate-900 pb-0.5 mb-2" />
+          <div className="border-t-2 border-b border-slate-900 pb-0.5 mb-1.5" />
 
           {/* School Header */}
-          <div className="flex items-center justify-between gap-3 pb-2">
-            <div className="w-16 h-16 sm:w-20 sm:h-20 shrink-0 flex flex-col items-center justify-center relative group">
+          <div className="flex items-center justify-between gap-3 pb-1.5">
+            <div className="hws-school-logo w-16 h-16 sm:w-20 sm:h-20 shrink-0 flex flex-col items-center justify-center relative group">
               <img
                 src={headerMeta.schoolLogo || '/school-logo.png'}
                 alt="School Logo"
@@ -1004,7 +1069,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
                 </div>
               ) : (
                 <>
-                  <h1 className="text-xl sm:text-2xl lg:text-3xl font-black uppercase tracking-wider font-sans text-slate-950">
+                  <h1 className="hws-school-name text-xl sm:text-2xl lg:text-3xl font-black uppercase tracking-wider font-sans text-slate-950">
                     {headerMeta.schoolName}
                   </h1>
                   <div className="bg-slate-200/70 text-slate-800 text-[11px] sm:text-xs italic py-0.5 px-2 my-0.5 font-serif font-semibold">
@@ -1035,7 +1100,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
           </div>
 
           {/* Student Bio Grid */}
-          <div className="border border-slate-800 text-[11px] font-sans mb-3">
+          <div className="hws-bio-grid border border-slate-800 text-[11px] font-sans mb-2.5">
             {/* Row 1 */}
             <div className="grid grid-cols-12 border-b border-slate-800">
               <div className="col-span-6 border-r border-slate-800 px-2 py-1 flex items-center bg-slate-50/50">
@@ -1203,7 +1268,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
 
           {/* Academic Performance Table */}
           <div className="border border-slate-800 overflow-x-auto">
-            <table className="w-full border-collapse text-[10px] sm:text-[11px] text-center">
+            <table className="hws-perf-table w-full border-collapse text-[10px] sm:text-[11px] text-center">
               <thead>
                 {/* Main Header Row */}
                 <tr className="border-b border-slate-800 bg-slate-100 font-bold text-slate-900">
@@ -1689,10 +1754,10 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
             ======================================================== */}
         <section className="hws-page-2">
           {/* Top Double Line Accent on Page 2 */}
-          <div className="border-t-2 border-b border-slate-900 pb-0.5 mb-3" />
+          <div className="border-t-2 border-b border-slate-900 pb-0.5 mb-2" />
 
           {/* Side-by-side Psychomotor Tables */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-3">
+          <div className="hws-page2-grid grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 gap-3 mb-2.5">
             {/* Left: BEHAVIOURS ASSESSMENT */}
             <div className="border border-slate-800 text-[10px] sm:text-[11px]">
               <div className="grid grid-cols-12 bg-slate-200 border-b border-slate-800 font-bold text-slate-950 text-center">
@@ -1887,7 +1952,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
           </div>
 
           {/* Comments & Administrative Section */}
-          <div className="border border-slate-800 text-[10px] sm:text-[11px] mb-3">
+          <div className="hws-comments-box border border-slate-800 text-[10px] sm:text-[11px] mb-2.5">
             <div className="bg-slate-200 border-b border-slate-800 px-2 py-0.5 font-bold text-slate-950 uppercase">
               {editing ? (
                 <input
@@ -1902,7 +1967,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
             </div>
 
             {/* Class Teacher's Remarks */}
-            <div className="border-b border-slate-800 p-2 flex flex-col sm:flex-row sm:items-center gap-2">
+            <div className="hws-comment-row border-b border-slate-800 p-2 flex flex-col sm:flex-row print:flex-row sm:items-center print:items-center gap-2">
               <span className="font-bold text-slate-950 w-52 shrink-0 uppercase">
                 {editing ? (
                   <input
@@ -1930,7 +1995,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
             </div>
 
             {/* Principal's Remarks */}
-            <div className="border-b border-slate-800 p-2 flex flex-col sm:flex-row sm:items-center gap-2">
+            <div className="hws-comment-row border-b border-slate-800 p-2 flex flex-col sm:flex-row print:flex-row sm:items-center print:items-center gap-2">
               <span className="font-bold text-slate-950 w-52 shrink-0 uppercase">
                 {editing ? (
                   <input
@@ -1958,8 +2023,8 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
             </div>
 
             {/* Next Term Begins & Fees */}
-            <div className="border-b border-slate-800 grid grid-cols-1 sm:grid-cols-2">
-              <div className="border-b sm:border-b-0 sm:border-r border-slate-800 p-2 flex items-center gap-2">
+            <div className="border-b border-slate-800 grid grid-cols-1 sm:grid-cols-2 print:grid-cols-2">
+              <div className="hws-comment-row border-b sm:border-b-0 print:border-b-0 sm:border-r print:border-r border-slate-800 p-2 flex items-center gap-2">
                 <span className="font-bold text-slate-950 shrink-0 uppercase">
                   {editing ? (
                     <input
@@ -1985,7 +2050,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
                   </span>
                 )}
               </div>
-              <div className="p-2 flex items-center gap-2">
+              <div className="hws-comment-row p-2 flex items-center gap-2">
                 <span className="font-bold text-slate-950 shrink-0 uppercase">
                   {editing ? (
                     <input
@@ -2015,7 +2080,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
 
             {/* Principal's Signature & Proprietress Signature */}
             <div className="grid grid-cols-2">
-              <div className="border-r border-slate-800 p-2 min-h-[46px] flex items-center justify-between gap-2">
+              <div className="hws-sig-row border-r border-slate-800 p-2 min-h-[46px] flex items-center justify-between gap-2">
                 <span className="font-bold text-slate-950 uppercase shrink-0">
                   {editing ? (
                     <input
@@ -2041,7 +2106,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
                   </div>
                 )}
               </div>
-              <div className="p-2 min-h-[46px] flex items-center justify-between gap-2">
+              <div className="hws-sig-row p-2 min-h-[46px] flex items-center justify-between gap-2">
                 <span className="font-bold text-slate-950 uppercase shrink-0">
                   {editing ? (
                     <input
@@ -2071,13 +2136,13 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
           </div>
 
           {/* Visual Analytics Charts (Live-synced from Behaviours & Skills ratings) */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="hws-page2-grid grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 gap-3">
             {/* Chart 1: BEHAVIOURS ASSESSMENT BAR CHART */}
             <div className="border border-slate-300 rounded p-2 bg-white">
               <div className="bg-slate-300 text-slate-900 font-bold text-center py-0.5 text-[10px] uppercase mb-1">
                 {getLabel('behavioursTitle')}
               </div>
-              <svg viewBox="0 0 360 175" className="w-full h-auto">
+              <svg viewBox="0 0 360 175" className="hws-chart-svg w-full h-auto">
                 {[0, 1, 2, 3, 4, 5, 6].map((tick) => {
                   const y = 140 - tick * 20;
                   return (
@@ -2132,7 +2197,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
               <div className="bg-slate-300 text-slate-900 font-bold text-center py-0.5 text-[10px] uppercase mb-1">
                 {getLabel('skillsTitle')}
               </div>
-              <svg viewBox="0 0 360 175" className="w-full h-auto">
+              <svg viewBox="0 0 360 175" className="hws-chart-svg w-full h-auto">
                 {[0, 1, 2, 3, 4, 5, 6].map((tick) => {
                   const y = 140 - tick * 20;
                   return (
@@ -2218,6 +2283,32 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {/* Paper Orientation Selector (Portrait / Landscape) */}
+          <div className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-800 p-0.5" title="Choose result slip orientation">
+            <button
+              type="button"
+              onClick={() => handleSetOrientation('portrait')}
+              className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-colors cursor-pointer ${
+                activeOrientation === 'portrait'
+                  ? 'bg-amber-400 text-slate-950 shadow-xs'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Portrait
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSetOrientation('landscape')}
+              className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-colors cursor-pointer ${
+                activeOrientation === 'landscape'
+                  ? 'bg-amber-400 text-slate-950 shadow-xs'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Landscape
+            </button>
+          </div>
+
           {isEditable && (
             <button
               type="button"
@@ -2300,7 +2391,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         </div>
       )}
 
-      {/* STYLES FOR EXACT 2-PAGE PRINT REPRODUCTION */}
+      {/* STYLES FOR EXACT 2-PAGE MAX PRINT REPRODUCTION (PORTRAIT OR LANDSCAPE) */}
       <style>{`
         @media print {
           body {
@@ -2327,17 +2418,70 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
             page-break-after: always !important;
             break-after: page !important;
             padding-bottom: 0 !important;
+            margin-bottom: 0 !important;
           }
           .hws-page-2 {
             page-break-before: always !important;
             break-before: page !important;
             page-break-after: avoid !important;
             break-after: avoid !important;
-            padding-top: 6px !important;
+            padding-top: 2px !important;
+          }
+          .hws-chart-svg {
+            max-height: ${isLandscape ? '92px' : '145px'} !important;
+            width: auto !important;
+            margin: 0 auto !important;
+          }
+          .hws-orientation-landscape .hws-school-logo {
+            width: 46px !important;
+            height: 46px !important;
+          }
+          .hws-orientation-landscape .hws-school-name {
+            font-size: 16px !important;
+            line-height: 1.15 !important;
+          }
+          .hws-orientation-landscape .hws-bio-grid {
+            font-size: 9.5px !important;
+            margin-bottom: 5px !important;
+          }
+          .hws-orientation-landscape .hws-perf-table {
+            font-size: 9px !important;
+          }
+          .hws-orientation-landscape .hws-perf-table th,
+          .hws-orientation-landscape .hws-perf-table td {
+            padding: 2px 3px !important;
+            line-height: 1.15 !important;
+          }
+          .hws-compact-rows .hws-perf-table th,
+          .hws-compact-rows .hws-perf-table td {
+            padding: 2px 3px !important;
+            font-size: 9px !important;
+            line-height: 1.15 !important;
+          }
+          .hws-orientation-landscape.hws-compact-rows .hws-perf-table th,
+          .hws-orientation-landscape.hws-compact-rows .hws-perf-table td {
+            padding: 1.5px 3px !important;
+            font-size: 8.5px !important;
+            line-height: 1.1 !important;
+          }
+          .hws-orientation-landscape .hws-page2-grid {
+            margin-bottom: 6px !important;
+            gap: 6px !important;
+          }
+          .hws-orientation-landscape .hws-comments-box {
+            margin-bottom: 6px !important;
+            font-size: 9px !important;
+          }
+          .hws-orientation-landscape .hws-comment-row {
+            padding: 3px 6px !important;
+          }
+          .hws-orientation-landscape .hws-sig-row {
+            min-height: 28px !important;
+            padding: 3px 6px !important;
           }
           @page {
-            size: A4 portrait;
-            margin: 8mm 8mm 8mm 8mm;
+            size: A4 ${activeOrientation};
+            margin: ${isLandscape ? '5mm 7mm' : '6mm 8mm'};
           }
         }
       `}</style>

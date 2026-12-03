@@ -21,7 +21,8 @@ import {
   calculateGradePoint,
   getAcademicStanding,
   CumulativeTermRecord,
-  CumulativeStudentTranscript
+  CumulativeStudentTranscript,
+  hasTeacherEnteredSubjectScores
 } from '../../types/cbt';
 
 interface StudentCumulativeTranscriptProps {
@@ -38,10 +39,15 @@ export const StudentCumulativeTranscript: React.FC<StudentCumulativeTranscriptPr
   const [selectedTermFilter, setSelectedTermFilter] = useState<string>('all');
   const caMeta = useMemo(() => resolveCaWeights(settings?.caWeights), [settings?.caWeights]);
 
+  const enteredRecords = useMemo(
+    () => (records || []).filter(hasTeacherEnteredSubjectScores),
+    [records]
+  );
+
   // Group records by Academic Session and Term
   const transcriptData: CumulativeStudentTranscript = useMemo(() => {
-    // If no records, return baseline
-    if (!records || records.length === 0) {
+    // If no entered records, return baseline
+    if (enteredRecords.length === 0) {
       return {
         terms: [],
         cgpa: 0,
@@ -54,7 +60,7 @@ export const StudentCumulativeTranscript: React.FC<StudentCumulativeTranscriptPr
 
     // Grouping by session-term key
     const termMap: Record<string, StudentAssessmentRecord[]> = {};
-    records.forEach(r => {
+    enteredRecords.forEach(r => {
       const key = `${r.academicSession || '2025/2026'}_${r.term || '1st Term'}`;
       if (!termMap[key]) {
         termMap[key] = [];
@@ -82,12 +88,12 @@ export const StudentCumulativeTranscript: React.FC<StudentCumulativeTranscriptPr
     });
 
     // Overall metrics across all terms
-    const totalCourses = records.length;
-    const totalPoints = records.reduce((acc, r) => acc + calculateGradePoint(r.totalScore), 0);
+    const totalCourses = enteredRecords.length;
+    const totalPoints = enteredRecords.reduce((acc, r) => acc + calculateGradePoint(r.totalScore), 0);
     const cgpa = totalCourses > 0 ? parseFloat((totalPoints / totalCourses).toFixed(2)) : 0;
-    const overallSum = records.reduce((acc, r) => acc + r.totalScore, 0);
+    const overallSum = enteredRecords.reduce((acc, r) => acc + r.totalScore, 0);
     const overallAverage = totalCourses > 0 ? Math.round(overallSum / totalCourses) : 0;
-    const totalPassed = records.filter(r => r.totalScore >= 50).length;
+    const totalPassed = enteredRecords.filter(r => r.totalScore >= 50).length;
 
     return {
       terms: termRecords,
@@ -97,7 +103,7 @@ export const StudentCumulativeTranscript: React.FC<StudentCumulativeTranscriptPr
       totalPassedCourses: totalPassed,
       standing: getAcademicStanding(cgpa)
     };
-  }, [records]);
+  }, [enteredRecords]);
 
   // Filtered terms
   const displayTerms = useMemo(() => {

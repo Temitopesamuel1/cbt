@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { motion } from 'motion/react';
 import {
   BookOpen,
   Clock,
@@ -21,8 +22,10 @@ import {
   ExternalLink,
   Printer,
   Lock,
-  RefreshCw
+  RefreshCw,
+  Music
 } from 'lucide-react';
+import { useSoundscape, triggerCelebrationConfetti } from '../../services/soundscape';
 import {
   Student,
   Examination,
@@ -40,7 +43,8 @@ import {
   calculateGradePoint,
   getAcademicStanding,
   formatOrdinalExamLabel,
-  enrichSubmissionsWithOrdinals
+  enrichSubmissionsWithOrdinals,
+  hasTeacherEnteredSubjectScores
 } from '../../types/cbt';
 import {
   fetchExaminations,
@@ -90,6 +94,12 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'examinations' | 'broadsheet' | 'transcript' | 'practice' | 'ai-advisor' | 'profile'>(initialTab || 'examinations');
   const [currentStudent, setCurrentStudent] = useState<Student>(initialStudent);
+  const { musicPlaying, toggleMusic, playSfx } = useSoundscape();
+
+  const switchStudentTab = (tab: typeof activeTab) => {
+    playSfx('click');
+    setActiveTab(tab);
+  };
 
   useEffect(() => {
     if (initialTab) {
@@ -235,18 +245,19 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
       currentStudent.id,
       currentStudent.admissionNumber,
       updatedRecords => {
+        const enteredOnly = (updatedRecords || []).filter(hasTeacherEnteredSubjectScores);
         setCaRecords(prev => {
-          if (prev.length > 0 && updatedRecords.length !== prev.length) {
+          if (prev.length > 0 && enteredOnly.length !== prev.length) {
             setRecentSyncNotice('Faculty Gradebook Updated! Your marks have been synchronized live.');
             setTimeout(() => setRecentSyncNotice(null), 4000);
           }
-          return updatedRecords;
+          return enteredOnly;
         });
       }
     );
 
     return () => unsubscribe();
-  }, [currentStudent]);
+  }, [currentStudent.id, currentStudent.admissionNumber]);
 
   // Distinct subjects available for this student's class
   const availableSubjects = useMemo(() => {
@@ -328,6 +339,7 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
     const targetTerm = normTerm(selectedCaTerm);
 
     return caRecords.filter(r => {
+      if (!hasTeacherEnteredSubjectScores(r)) return false;
       const matchesSess = !targetSess || !r.academicSession || normSess(r.academicSession) === targetSess;
       const matchesTerm = selectedCaTerm === 'All Terms' || !r.term || normTerm(r.term) === targetTerm;
       return matchesSess && matchesTerm;
@@ -387,12 +399,17 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
           </div>
         )}
 
-        {/* Premium University SIS Banner */}
-        <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 shadow-sm">
+        {/* Premium University SIS Banner with Interactive Vibe Controls */}
+        <motion.div
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.35 }}
+          className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 shadow-sm"
+        >
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
             <div className="flex items-center gap-4 sm:gap-5">
               {/* Passport Photo */}
-              <div className="relative">
+              <motion.div whileHover={{ scale: 1.05 }} className="relative shrink-0">
                 {currentStudent.passportUrl ? (
                   <img
                     src={currentStudent.passportUrl}
@@ -405,73 +422,101 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
                   </div>
                 )}
                 <div className="absolute -bottom-1 -right-1 w-4 h-4 bg-emerald-500 rounded-full border-2 border-white shadow-xs" title="Enrolled & Active" />
-              </div>
+              </motion.div>
 
               {/* Biodata */}
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <h1 className="text-xl sm:text-2xl font-black text-slate-900">
                     {currentStudent.fullName}
                   </h1>
-                  <span className="text-[10px] uppercase font-bold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                    Active Student
+                  <span className="text-xs font-semibold text-emerald-700">
+                    · Active Student · Live Sync
                   </span>
-                  <div className="flex items-center gap-1 text-[10px] font-bold text-blue-900 bg-blue-50 px-2 py-0.5 rounded border border-blue-200">
-                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600 animate-ping" />
-                    <span>Live Gradebook Sync</span>
-                  </div>
                 </div>
 
                 <div className="text-xs text-slate-500 font-mono flex flex-wrap items-center gap-x-3 gap-y-1">
                   <span>Matric / Adm: <strong className="text-slate-800 font-bold">{currentStudent.admissionNumber}</strong></span>
                   <span>·</span>
-                  <span>Class: <strong className="text-blue-900 bg-blue-50 px-1.5 py-0.5 rounded font-bold">{currentStudent.classGrade}</strong></span>
+                  <span>Class: <strong className="text-blue-900 font-bold">{currentStudent.classGrade}</strong></span>
                   <span>·</span>
                   <span>Session: <strong>{currentStudent.academicSession}</strong></span>
                   <span>·</span>
                   <span>Passcode: <strong className="text-slate-900 font-bold">{currentStudent.accessCode || currentStudent.admissionNumber}</strong></span>
+                </div>
+
+                {/* Fun Interactive Sound & Celebration Bar Inside Portal */}
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => toggleMusic()}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                      musicPlaying
+                        ? 'bg-amber-400 text-slate-950 border-amber-300'
+                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    <Music className="w-3.5 h-3.5" />
+                    <span>{musicPlaying ? 'Study Music On' : 'Play Study Music'}</span>
+                    {musicPlaying && (
+                      <span className="inline-flex items-end gap-0.5 h-2.5" aria-hidden="true">
+                        <span className="w-0.5 h-full bg-slate-950 animate-eq-1 rounded-xs" />
+                        <span className="w-0.5 h-full bg-slate-950 animate-eq-2 rounded-xs" />
+                        <span className="w-0.5 h-full bg-slate-950 animate-eq-3 rounded-xs" />
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => triggerCelebrationConfetti()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 text-[11px] font-bold transition-colors cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                    <span>Celebrate Spark</span>
+                  </button>
                 </div>
               </div>
             </div>
 
             {/* University SIS Metrics (CGPA + Weighted Average) */}
             <div className="grid grid-cols-3 gap-3 sm:gap-6 border-t lg:border-t-0 lg:border-l border-slate-100 pt-4 lg:pt-0 lg:pl-6 text-center">
-              <div>
+              <motion.div whileHover={{ scale: 1.04 }} className="cursor-default">
                 <span className="text-[10px] uppercase font-bold text-slate-400 block">5.00 CGPA</span>
-                <span className="text-2xl sm:text-3xl font-black font-mono text-blue-950">
+                <span className="text-2xl sm:text-3xl font-black font-mono tabular-nums text-blue-950">
                   {academicSummary.cgpa.toFixed(2)}
                 </span>
                 <span className="text-[10px] text-slate-500 block font-semibold truncate max-w-[90px]">
                   {academicSummary.standing.badge}
                 </span>
-              </div>
+              </motion.div>
 
-              <div className="border-x border-slate-100 px-2">
+              <motion.div whileHover={{ scale: 1.04 }} className="border-x border-slate-100 px-2 cursor-default">
                 <span className="text-[10px] uppercase font-bold text-slate-400 block">Overall Avg</span>
-                <span className="text-2xl sm:text-3xl font-black font-mono text-emerald-800">
+                <span className="text-2xl sm:text-3xl font-black font-mono tabular-nums text-emerald-800">
                   {academicSummary.average}%
                 </span>
                 <span className="text-[10px] text-slate-500 block font-semibold">
                   {caRecords.length} Graded
                 </span>
-              </div>
+              </motion.div>
 
-              <div>
+              <motion.div whileHover={{ scale: 1.04 }} className="cursor-default">
                 <span className="text-[10px] uppercase font-bold text-slate-400 block">Tests Sat</span>
-                <span className="text-2xl sm:text-3xl font-black font-mono text-slate-900">
+                <span className="text-2xl sm:text-3xl font-black font-mono tabular-nums text-slate-900">
                   {studentSubmissions.length}
                 </span>
                 <span className="text-[10px] text-slate-500 block font-semibold">
                   CBT Papers
                 </span>
-              </div>
+              </motion.div>
             </div>
           </div>
 
           {/* Navigation Tabs */}
-          <div className="mt-8 pt-4 border-t border-slate-100 flex items-center gap-1 sm:gap-2 overflow-x-auto no-scrollbar">
+          <div className="mt-7 pt-4 border-t border-slate-100 flex items-center gap-1 sm:gap-2 overflow-x-auto no-scrollbar">
             <button
-              onClick={() => setActiveTab('examinations')}
+              onClick={() => switchStudentTab('examinations')}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 activeTab === 'examinations'
                   ? 'bg-blue-900 text-white shadow-xs'
@@ -479,16 +524,11 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
               }`}
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span>Examinations</span>
-              <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                activeTab === 'examinations' ? 'bg-blue-800 text-white' : 'bg-slate-200 text-slate-700'
-              }`}>
-                {availableExams.length}
-              </span>
+              <span>Examinations ({availableExams.length})</span>
             </button>
 
             <button
-              onClick={() => setActiveTab('broadsheet')}
+              onClick={() => switchStudentTab('broadsheet')}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 activeTab === 'broadsheet'
                   ? 'bg-blue-900 text-white shadow-xs'
@@ -496,16 +536,11 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
               }`}
             >
               <FileText className="w-3.5 h-3.5" />
-              <span>Live Results Sheet</span>
-              <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                activeTab === 'broadsheet' ? 'bg-blue-800 text-white' : 'bg-slate-200 text-slate-700'
-              }`}>
-                {caRecords.length}
-              </span>
+              <span>Live Results Sheet ({caRecords.length})</span>
             </button>
 
             <button
-              onClick={() => setActiveTab('transcript')}
+              onClick={() => switchStudentTab('transcript')}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 activeTab === 'transcript'
                   ? 'bg-blue-900 text-white shadow-xs'
@@ -517,7 +552,7 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
             </button>
 
             <button
-              onClick={() => setActiveTab('practice')}
+              onClick={() => switchStudentTab('practice')}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 activeTab === 'practice'
                   ? 'bg-blue-900 text-white shadow-xs'
@@ -529,7 +564,7 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
             </button>
 
             <button
-              onClick={() => setActiveTab('ai-advisor')}
+              onClick={() => switchStudentTab('ai-advisor')}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 activeTab === 'ai-advisor'
                   ? 'bg-blue-900 text-white shadow-xs'
@@ -541,7 +576,7 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
             </button>
 
             <button
-              onClick={() => setActiveTab('profile')}
+              onClick={() => switchStudentTab('profile')}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 activeTab === 'profile'
                   ? 'bg-blue-900 text-white shadow-xs'
@@ -552,7 +587,7 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
               <span>Student Profile</span>
             </button>
           </div>
-        </div>
+        </motion.div>
 
         {/* TAB 1: SCHEDULED EXAMINATIONS */}
         {activeTab === 'examinations' && (

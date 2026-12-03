@@ -19,7 +19,8 @@ import {
   StudentTermReportData,
   SchoolSettings,
   calculateGradePoint,
-  formatOrdinalSuffix
+  formatOrdinalSuffix,
+  hasTeacherEnteredSubjectScores
 } from '../../types/cbt';
 import {
   fetchClassAllAssessmentRecords,
@@ -54,15 +55,7 @@ interface StudentMatrixRow {
 
 const normSubj = (s?: string) => (s || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 
-const hasScoreData = (r: StudentAssessmentRecord) =>
-  Boolean(r.explicitlySaved) ||
-  Boolean(r.isAutoSynced) ||
-  (Array.isArray(r.examEntries) && r.examEntries.length > 0) ||
-  (r.totalScore || 0) > 0 ||
-  (r.assignmentScore || 0) > 0 ||
-  (r.examScore || 0) > 0 ||
-  (r.firstCaScore || r.testScore || 0) > 0 ||
-  (r.secondCaScore || r.projectScore || 0) > 0;
+const hasScoreData = (r: StudentAssessmentRecord) => hasTeacherEnteredSubjectScores(r);
 
 export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProps> = ({
   isOpen,

@@ -1,6 +1,69 @@
 @import "tailwindcss";
 
+@keyframes floatSlow {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes eqBounce {
+  0%, 100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+@keyframes shimmerSweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(200%);
+  }
+}
+
 @layer utilities {
+  .animate-float-slow {
+    animation: floatSlow 4.5s ease-in-out infinite;
+  }
+
+  .animate-eq-1 {
+    animation: eqBounce 0.65s ease-in-out infinite;
+    transform-origin: bottom;
+  }
+  .animate-eq-2 {
+    animation: eqBounce 0.48s ease-in-out 0.15s infinite;
+    transform-origin: bottom;
+  }
+  .animate-eq-3 {
+    animation: eqBounce 0.72s ease-in-out 0.3s infinite;
+    transform-origin: bottom;
+  }
+  .animate-eq-4 {
+    animation: eqBounce 0.55s ease-in-out 0.08s infinite;
+    transform-origin: bottom;
+  }
+
+  .animate-shimmer {
+    animation: shimmerSweep 3.2s ease-in-out infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .animate-float-slow,
+    .animate-eq-1,
+    .animate-eq-2,
+    .animate-eq-3,
+    .animate-eq-4,
+    .animate-shimmer {
+      animation: none !important;
+    }
+  }
+
   @media print {
     .no-print {
       display: none !important;

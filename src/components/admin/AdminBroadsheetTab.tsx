@@ -42,7 +42,8 @@ import {
   generateStudentAccessCode,
   enrichSubmissionsWithOrdinals,
   formatOrdinalExamLabel,
-  buildCanonicalCaRecordId
+  buildCanonicalCaRecordId,
+  hasTeacherEnteredSubjectScores
 } from '../../types/cbt';
 import {
   fetchAssessmentRecords,
@@ -529,7 +530,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       updated.remark = gradeInfo.remark;
     }
 
-    updated.explicitlySaved = true;
+    updated.explicitlySaved = hasTeacherEnteredSubjectScores(updated);
     updated.updatedAt = new Date().toISOString();
 
     const nextMap = { ...prev, [studentId]: updated };
@@ -576,7 +577,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       subjectName: currentSubjectName,
       academicSession,
       term,
-      explicitlySaved: true,
+      explicitlySaved: hasTeacherEnteredSubjectScores(rec),
       updatedAt: new Date().toISOString()
     };
 
@@ -663,7 +664,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
 
     for (const entry of combinedEntries) {
       const rec = recordsRef.current[entry.studentId];
-      if (rec) {
+      if (rec && (hasTeacherEnteredSubjectScores(rec) || dirtyStudentIdsRef.current.has(entry.studentId))) {
         const sanitizedId = rec.id
           ? rec.id.replace(/[^a-zA-Z0-9_-]/g, '_')
           : buildCanonicalCaRecordId(
@@ -683,7 +684,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
           subjectName: currentSubjectName,
           academicSession,
           term,
-          explicitlySaved: true,
+          explicitlySaved: hasTeacherEnteredSubjectScores(rec),
           updatedAt: nowIso
         });
       }

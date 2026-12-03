@@ -1,9 +1,9 @@
 import React from 'react';
+import { motion } from 'motion/react';
 import {
   School,
   GraduationCap,
   ShieldCheck,
-  BookOpen,
   Clock,
   FileSpreadsheet,
   BarChart2,
@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import { SchoolSettings } from '../../types/cbt';
 import { PWAInstallButton } from './PWAInstallButton';
+import { CampusVideoShowcase } from './CampusVideoShowcase';
+import { soundscape, triggerCelebrationConfetti } from '../../services/soundscape';
 
 interface LandingGatewayProps {
   onNavigate: (route: string) => void;
@@ -25,29 +27,53 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
   const isStudentActive = settings.isStudentPortalActive ?? true;
   const isTeacherActive = settings.isTeacherPortalActive ?? true;
 
+  const enterPortal = (route: string) => {
+    soundscape.playSfx('portal');
+    onNavigate(route);
+  };
+
   return (
-    <div className="min-h-[calc(100vh-4rem)] bg-slate-50 py-10 px-4 sm:px-6 lg:px-8">
+    <div className="min-h-[calc(100vh-4rem)] bg-slate-50 py-8 sm:py-10 px-4 sm:px-6 lg:px-8">
       <div className="max-w-6xl mx-auto space-y-8">
         {/* Global Announcement Banner from Admin */}
         {settings.announcementBanner && (
-          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex items-center gap-3 shadow-xs">
+          <motion.div
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex items-center gap-3 shadow-xs"
+          >
             <div className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-700 flex items-center justify-center shrink-0">
               <Megaphone className="w-4 h-4" />
             </div>
             <div className="flex-1 font-medium leading-relaxed">
-              <strong className="font-bold text-amber-900 mr-1.5 uppercase text-[10px] tracking-wider px-1.5 py-0.5 rounded bg-amber-200/80">
-                Institutional Notice
-              </strong>
+              <span className="font-bold text-amber-900 mr-2">Institutional Notice ·</span>
               {settings.announcementBanner}
             </div>
-          </div>
+          </motion.div>
         )}
 
         {/* Institutional Welcome Card */}
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-          <div className="bg-slate-900 text-white p-8 sm:p-12 relative overflow-hidden">
+        <motion.div
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.4 }}
+          className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden"
+        >
+          <div className="bg-slate-900 text-white p-7 sm:p-10 relative overflow-hidden">
+            {/* Subtle animated ambient background glow */}
+            <div
+              className="pointer-events-none absolute -top-24 -right-24 w-80 h-80 rounded-full bg-amber-400/10 blur-3xl animate-float-slow"
+              aria-hidden="true"
+            />
             <div className="flex flex-col sm:flex-row sm:items-center gap-6 relative z-10">
-              <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-white p-1.5 border-2 border-amber-400 shadow-lg flex items-center justify-center overflow-hidden shrink-0">
+              <motion.button
+                type="button"
+                whileHover={{ scale: 1.07, rotate: -3 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={() => triggerCelebrationConfetti()}
+                className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-white p-1.5 border-2 border-amber-400 shadow-lg flex items-center justify-center overflow-hidden shrink-0 animate-float-slow cursor-pointer"
+                title="Tap school crest for celebration!"
+              >
                 <img
                   src={(settings.schoolLogo || '').trim() || '/school-logo.png'}
                   alt={settings.schoolName || 'School Logo'}
@@ -60,17 +86,20 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
                     }
                   }}
                 />
-              </div>
-              <div className="max-w-3xl space-y-3">
-                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-md bg-blue-950/80 border border-blue-800 text-blue-300 text-xs font-semibold">
-                  <School className="w-4 h-4 text-amber-400" />
+              </motion.button>
+
+              <div className="max-w-3xl space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2 text-blue-300 text-xs font-semibold">
+                  <School className="w-4 h-4 text-amber-400 shrink-0" />
                   <span>{settings.schoolName || "Honey's World High School"}</span>
-                  <span>·</span>
-                  <span className="font-mono">{settings.academicSession} ({settings.currentTerm})</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono">{settings.academicSession}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{settings.currentTerm}</span>
                 </div>
 
                 <div>
-                  <h1 className="text-3xl sm:text-4xl font-black tracking-tight text-white">
+                  <h1 className="text-3xl sm:text-4xl font-black tracking-tight text-white text-balance">
                     {settings.schoolName || "Honey's World High School"}
                   </h1>
                   <p className="text-sm sm:text-base text-amber-300 font-semibold mt-1">
@@ -91,8 +120,12 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
           </div>
 
           {/* Mobile Phone & PC App Download Banner */}
-          <div className="bg-amber-400 text-slate-950 px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-amber-500/40">
-            <div className="flex items-center gap-3">
+          <div className="relative overflow-hidden bg-amber-400 text-slate-950 px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-amber-500/40">
+            <div
+              className="pointer-events-none absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-white/30 to-transparent animate-shimmer"
+              aria-hidden="true"
+            />
+            <div className="flex items-center gap-3 relative z-10">
               <div className="w-9 h-9 rounded-xl bg-slate-950 text-amber-300 flex items-center justify-center font-bold shrink-0 shadow-xs">
                 <Smartphone className="w-5 h-5" />
               </div>
@@ -101,23 +134,30 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
                   Install Honey's World CBT on Your Phone or PC
                 </span>
                 <span className="text-[11px] text-slate-800 font-medium">
-                  Add to home screen for ultra-fast startup, offline practice, and real-time exam alerts.
+                  Works on iPhone Safari, Android Chrome, and Desktop for instant full-screen launch.
                 </span>
               </div>
             </div>
-            <PWAInstallButton className="bg-slate-950 text-amber-300 hover:bg-slate-900 border border-slate-800 self-start sm:self-auto shrink-0 shadow-md" label="Download App on Phone" />
+            <PWAInstallButton
+              className="relative z-10 bg-slate-950 text-amber-300 hover:bg-slate-900 border border-slate-800 self-start sm:self-auto shrink-0 shadow-md"
+              label="Download App on Phone"
+            />
           </div>
 
           {/* Dual Portal Selection Cards */}
-          <div className="p-8 grid grid-cols-1 md:grid-cols-2 gap-8 bg-slate-50/50">
+          <div className="p-6 sm:p-8 grid grid-cols-1 md:grid-cols-2 gap-6 sm:gap-8 bg-slate-50/50">
             {/* Student Candidate Portal */}
-            <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm hover:border-blue-700 transition-all flex flex-col justify-between">
+            <motion.div
+              whileHover={{ y: -4 }}
+              transition={{ type: 'spring', stiffness: 320, damping: 24 }}
+              className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm hover:border-blue-700 hover:shadow-md transition-colors flex flex-col justify-between"
+            >
               <div>
                 <div className="w-12 h-12 rounded-xl bg-blue-50 text-blue-900 flex items-center justify-center mb-4 border border-blue-100">
                   <GraduationCap className="w-6 h-6 text-blue-700" />
                 </div>
 
-                <div className="text-xs font-bold uppercase tracking-wider text-blue-900 mb-1">
+                <div className="text-xs font-semibold text-blue-900 mb-1">
                   Candidate Access
                 </div>
                 <h2 className="text-xl font-bold text-slate-900 mb-2">Student Portal</h2>
@@ -136,14 +176,14 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
                   </div>
                   <div className="flex items-center gap-2">
                     <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>AI Academic Advisor & Practice Test Center</span>
+                    <span>Practice Test Center, AI Advisor & Campus Chat</span>
                   </div>
                 </div>
               </div>
 
               {isStudentActive ? (
                 <button
-                  onClick={() => onNavigate('/student/login')}
+                  onClick={() => enterPortal('/student/login')}
                   className="w-full py-3 px-4 bg-blue-900 hover:bg-blue-800 text-white font-bold text-xs rounded-xl shadow-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <span>Enter Student Portal</span>
@@ -155,16 +195,20 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
                   <span>Student Portal Temporarily Inactive</span>
                 </div>
               )}
-            </div>
+            </motion.div>
 
             {/* Teacher Administration Portal */}
-            <div className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm hover:border-slate-800 transition-all flex flex-col justify-between">
+            <motion.div
+              whileHover={{ y: -4 }}
+              transition={{ type: 'spring', stiffness: 320, damping: 24 }}
+              className="bg-white rounded-xl border border-slate-200 p-6 shadow-sm hover:border-slate-800 hover:shadow-md transition-colors flex flex-col justify-between"
+            >
               <div>
                 <div className="w-12 h-12 rounded-xl bg-slate-900 text-white flex items-center justify-center mb-4">
                   <ShieldCheck className="w-6 h-6 text-amber-400" />
                 </div>
 
-                <div className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-1">
+                <div className="text-xs font-semibold text-slate-500 mb-1">
                   Faculty & Invigilation
                 </div>
                 <h2 className="text-xl font-bold text-slate-900 mb-2">Faculty & Staff Portal</h2>
@@ -179,18 +223,18 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
                   </div>
                   <div className="flex items-center gap-2">
                     <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>Continuous Assessment broadsheet (Assignment, Project, Test, Exam)</span>
+                    <span>Continuous Assessment broadsheet (1st CA, 2nd CA, Exam)</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>Auto-sync CBT scores into broadsheet & export to Excel</span>
+                    <span>Auto-sync CBT scores into broadsheet & print 2-page slips</span>
                   </div>
                 </div>
               </div>
 
               {isTeacherActive ? (
                 <button
-                  onClick={() => onNavigate('/teacher/login')}
+                  onClick={() => enterPortal('/teacher/login')}
                   className="w-full py-3 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl shadow-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <span>Staff & Teacher Sign In</span>
@@ -202,43 +246,54 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
                   <span>Teacher Portal Temporarily Inactive</span>
                 </div>
               )}
-            </div>
+            </motion.div>
           </div>
-        </div>
+        </motion.div>
 
-        {/* School Examination Standards Overview */}
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
-          <div className="bg-white p-5 rounded-xl border border-slate-200">
-            <Clock className="w-5 h-5 text-blue-900 mb-2" />
-            <h3 className="text-xs font-bold text-slate-900 uppercase">Synchronized Timer</h3>
-            <p className="text-xs text-slate-500 mt-1">
-              Examination deadlines calculated from recorded server start timestamps.
-            </p>
-          </div>
+        {/* Interactive Animated Campus Video Showcase with Background Soundtrack */}
+        <CampusVideoShowcase schoolName={settings.schoolName} />
 
-          <div className="bg-white p-5 rounded-xl border border-slate-200">
-            <FileSpreadsheet className="w-5 h-5 text-blue-900 mb-2" />
-            <h3 className="text-xs font-bold text-slate-900 uppercase">Excel CSV Integration</h3>
-            <p className="text-xs text-slate-500 mt-1">
-              Import question banks and export graded scores directly into Microsoft Excel.
-            </p>
-          </div>
-
-          <div className="bg-white p-5 rounded-xl border border-slate-200">
-            <BarChart2 className="w-5 h-5 text-blue-900 mb-2" />
-            <h3 className="text-xs font-bold text-slate-900 uppercase">Topic Diagnostics</h3>
-            <p className="text-xs text-slate-500 mt-1">
-              Automated analytics highlight curriculum concepts requiring remedial instruction.
-            </p>
-          </div>
-
-          <div className="bg-white p-5 rounded-xl border border-slate-200">
-            <ShieldCheck className="w-5 h-5 text-blue-900 mb-2" />
-            <h3 className="text-xs font-bold text-slate-900 uppercase">Total Admin Control</h3>
-            <p className="text-xs text-slate-500 mt-1">
-              Multi-admin accounts, customizable CA weights, and WAEC grading scale.
-            </p>
-          </div>
+        {/* Animated School Examination Standards Overview */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-5">
+          {[
+            {
+              icon: Clock,
+              title: 'Synchronized Timer',
+              desc: 'Examination deadlines calculated from recorded server start timestamps.'
+            },
+            {
+              icon: FileSpreadsheet,
+              title: 'Excel CSV Integration',
+              desc: 'Import question banks and export graded scores directly into Microsoft Excel.'
+            },
+            {
+              icon: BarChart2,
+              title: 'Topic Diagnostics',
+              desc: 'Automated analytics highlight curriculum concepts requiring remedial instruction.'
+            },
+            {
+              icon: ShieldCheck,
+              title: 'Total Admin Control',
+              desc: 'Multi-admin accounts, customizable CA weights, and WAEC grading scale.'
+            }
+          ].map((item, idx) => {
+            const Icon = item.icon;
+            return (
+              <motion.div
+                key={item.title}
+                initial={{ opacity: 0, y: 14 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.08 * idx, duration: 0.35 }}
+                whileHover={{ y: -4 }}
+                onClick={() => soundscape.playSfx('spark')}
+                className="bg-white p-5 rounded-xl border border-slate-200 hover:border-blue-300 hover:shadow-sm transition-all cursor-pointer"
+              >
+                <Icon className="w-5 h-5 text-blue-900 mb-2.5" />
+                <h3 className="text-xs font-bold text-slate-900 uppercase">{item.title}</h3>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">{item.desc}</p>
+              </motion.div>
+            );
+          })}
         </div>
       </div>
     </div>

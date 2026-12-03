@@ -46,11 +46,13 @@ import {
   SchoolSettings,
   ExamAttempt,
   generateStudentAccessCode,
+  deriveDeterministicStudentAccessCode,
   StaffMember,
   generateStaffUniqueId,
   StudentAssessmentRecord,
   AdminUser,
   ChatMessage,
+  ChatPresence,
   LessonNote,
   StudentTermReportData,
   DEFAULT_PSYCHOMOTOR,
@@ -63,6 +65,7 @@ import {
   formatOrdinalExamLabel,
   enrichSubmissionsWithOrdinals,
   buildCanonicalCaRecordId,
+  hasTeacherEnteredSubjectScores,
   calculateGrade
 } from '../types/cbt';
 import {
@@ -80,8 +83,7 @@ const app = initializeApp(firebaseConfig);
 const isBrowserRuntime = typeof window !== 'undefined' && typeof document !== 'undefined';
 const browserTransportSettings = isBrowserRuntime
   ? {
-      experimentalForceLongPolling: true,
-      experimentalLongPollingOptions: { timeoutSeconds: 15 }
+      experimentalAutoDetectLongPolling: true
     }
   : {};
 
@@ -270,12 +272,14 @@ function writeLocalAdminsList(list: AdminUser[]) {
 
 export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
   const path = 'admins';
-  await fetchCloudSyncState(forceServer).catch(() => null);
-  const deleted = getTombstoneSet(DELETED_ADMINS_KEY);
   const mergedMap = new Map<string, AdminUser>();
 
   try {
-    const snapshot = await fetchCollectionAuthoritative(path, forceServer);
+    const [, snapshot] = await Promise.all([
+      fetchCloudSyncState(forceServer).catch(() => null),
+      fetchCollectionAuthoritative(path, forceServer)
+    ]);
+    const deleted = getTombstoneSet(DELETED_ADMINS_KEY);
     const isAuthoritative = !snapshot.metadata.fromCache;
 
     if (!isAuthoritative) {
@@ -309,6 +313,7 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
     }
   } catch (error) {
     console.warn('Firestore fetchAdmins notice (using cache):', error);
+    const deleted = getTombstoneSet(DELETED_ADMINS_KEY);
     readLocalAdminsList().forEach(a => {
       if (!deleted.has(a.id) && !pendingAdminDeletes.has(a.id)) {
         mergedMap.set(a.id, a);
@@ -911,7 +916,7 @@ async function fetchCollectionAuthoritative(
   const loadPromise = (async (): Promise<QuerySnapshot<DocumentData>> => {
     try {
       const snap = forceServer
-        ? await getDocsServerWithFallback(colRef, 5000)
+        ? await getDocsServerWithFallback(colRef, 3500)
         : await getDocs(colRef);
       collectionSnapshotCache.set(collectionPath, { snapshot: snap, fetchedAt: Date.now() });
       return snap;
@@ -1071,12 +1076,14 @@ function writeLocalStaffList(list: StaffMember[]) {
 
 export async function fetchStaffMembers(forceServer = false): Promise<StaffMember[]> {
   const path = 'teachers';
-  await fetchCloudSyncState(forceServer).catch(() => null);
-  const deleted = getTombstoneSet(DELETED_STAFF_KEY);
   const mergedMap = new Map<string, StaffMember>();
 
   try {
-    const snapshot = await fetchCollectionAuthoritative(path, forceServer);
+    const [, snapshot] = await Promise.all([
+      fetchCloudSyncState(forceServer).catch(() => null),
+      fetchCollectionAuthoritative(path, forceServer)
+    ]);
+    const deleted = getTombstoneSet(DELETED_STAFF_KEY);
     const isAuthoritative = !snapshot.metadata.fromCache;
 
     if (!isAuthoritative) {
@@ -1102,6 +1109,7 @@ export async function fetchStaffMembers(forceServer = false): Promise<StaffMembe
     }
   } catch (error) {
     console.warn('Fallback to cached staff roster:', error);
+    const deleted = getTombstoneSet(DELETED_STAFF_KEY);
     readLocalStaffList().forEach(s => {
       if (!deleted.has(s.id) && !pendingStaffDeletes.has(s.id)) mergedMap.set(s.id, s);
     });
@@ -1485,12 +1493,14 @@ function writeLocalClassesList(list: SchoolClass[]) {
 
 export async function fetchSchoolClasses(forceServer = false): Promise<SchoolClass[]> {
   const path = 'classes';
-  await fetchCloudSyncState(forceServer).catch(() => null);
-  const deleted = getTombstoneSet(DELETED_CLASSES_KEY);
   const mergedMap = new Map<string, SchoolClass>();
 
   try {
-    const snapshot = await fetchCollectionAuthoritative(path, forceServer);
+    const [, snapshot] = await Promise.all([
+      fetchCloudSyncState(forceServer).catch(() => null),
+      fetchCollectionAuthoritative(path, forceServer)
+    ]);
+    const deleted = getTombstoneSet(DELETED_CLASSES_KEY);
     const isAuthoritative = !snapshot.metadata.fromCache;
 
     if (!isAuthoritative) {
@@ -1514,6 +1524,7 @@ export async function fetchSchoolClasses(forceServer = false): Promise<SchoolCla
     }
   } catch (error) {
     console.warn('Fallback to cached school classes:', error);
+    const deleted = getTombstoneSet(DELETED_CLASSES_KEY);
     readLocalClassesList().forEach(c => {
       if (!deleted.has(c.id) && !pendingClassDeletes.has(c.id)) mergedMap.set(c.id, c);
     });
@@ -1689,12 +1700,14 @@ function writeLocalSubjectsList(list: Subject[]) {
 
 export async function fetchSubjects(forceServer = false): Promise<Subject[]> {
   const path = 'subjects';
-  await fetchCloudSyncState(forceServer).catch(() => null);
-  const deleted = getTombstoneSet(DELETED_SUBJECTS_KEY);
   const mergedMap = new Map<string, Subject>();
 
   try {
-    const snapshot = await fetchCollectionAuthoritative(path, forceServer);
+    const [, snapshot] = await Promise.all([
+      fetchCloudSyncState(forceServer).catch(() => null),
+      fetchCollectionAuthoritative(path, forceServer)
+    ]);
+    const deleted = getTombstoneSet(DELETED_SUBJECTS_KEY);
     const isAuthoritative = !snapshot.metadata.fromCache;
 
     if (!isAuthoritative) {
@@ -1718,6 +1731,7 @@ export async function fetchSubjects(forceServer = false): Promise<Subject[]> {
     }
   } catch (error) {
     console.warn('Fallback to cached subjects:', error);
+    const deleted = getTombstoneSet(DELETED_SUBJECTS_KEY);
     readLocalSubjectsList().forEach(s => {
       if (!deleted.has(s.id) && !pendingSubjectDeletes.has(s.id)) mergedMap.set(s.id, s);
     });
@@ -2117,11 +2131,12 @@ export async function fetchExaminations(
   forceServer = false
 ): Promise<Examination[]> {
   const path = 'examinations';
-  await fetchCloudSyncState(forceServer).catch(() => null);
-  const deletedIds = getDeletedExamIds();
 
   try {
-    const snapshot = await fetchCollectionAuthoritative(path, forceServer);
+    const [, snapshot] = await Promise.all([
+      fetchCloudSyncState(forceServer).catch(() => null),
+      fetchCollectionAuthoritative(path, forceServer)
+    ]);
     const isAuthoritative = !snapshot.metadata.fromCache;
     const latestDeleted = getDeletedExamIds();
     const mergedMap: Record<string, Examination> = {};
@@ -2160,13 +2175,14 @@ export async function fetchExaminations(
   }
 
   const cachedMap: Record<string, Examination> = {};
+  const fallbackDeletedIds = getDeletedExamIds();
   readLocalExaminations().forEach(e => {
-    if (!deletedIds.has(e.id) && !pendingExamDeletes.has(e.id)) {
+    if (!fallbackDeletedIds.has(e.id) && !pendingExamDeletes.has(e.id)) {
       cachedMap[e.id] = pickNewerExam(cachedMap[e.id], e);
     }
   });
   pendingExamSaves.forEach((pExam, id) => {
-    if (!deletedIds.has(id) && !pendingExamDeletes.has(id)) {
+    if (!fallbackDeletedIds.has(id) && !pendingExamDeletes.has(id)) {
       cachedMap[id] = pickNewerExam(cachedMap[id], pExam);
     }
   });
@@ -3206,9 +3222,11 @@ export function subscribeAllChatMessages(
 
 export async function sendChatMessage(message: ChatMessage): Promise<void> {
   // Sanitize undefined properties so Firestore never rejects optional fields
-  const cleanMsg = Object.fromEntries(
-    Object.entries(message).filter(([, val]) => val !== undefined)
-  ) as ChatMessage;
+  const cleanMsg = sanitizeFirestoreData({
+    ...message,
+    deliveredTo: message.deliveredTo && message.deliveredTo.length > 0 ? message.deliveredTo : [message.senderId],
+    readBy: message.readBy && message.readBy.length > 0 ? message.readBy : [message.senderId]
+  }) as ChatMessage;
 
   // 1. Immediately update local caches for instant WhatsApp-speed bubble render
   try {
@@ -3230,6 +3248,307 @@ export async function sendChatMessage(message: ChatMessage): Promise<void> {
   } catch (e) {
     console.warn('Firestore chat write error:', e);
   }
+}
+
+function patchLocalChatMessage(
+  messageId: string,
+  channelId: string,
+  updater: (msg: ChatMessage) => ChatMessage
+) {
+  try {
+    const channelList = readLocalChannelMessages(channelId).map(m =>
+      m.id === messageId ? updater(m) : m
+    );
+    writeLocalChannelMessages(channelId, channelList);
+
+    const masterRaw = localStorage.getItem('prime_cbt_all_campus_chats');
+    if (masterRaw) {
+      const masterList: ChatMessage[] = JSON.parse(masterRaw);
+      const updatedMaster = masterList.map(m =>
+        m.id === messageId ? updater(m) : m
+      );
+      localStorage.setItem('prime_cbt_all_campus_chats', JSON.stringify(updatedMaster));
+    }
+  } catch {}
+  broadcastChatSync(channelId);
+}
+
+export async function editChatMessage(
+  messageId: string,
+  channelId: string,
+  newText: string
+): Promise<void> {
+  const cleanText = newText.trim();
+  if (!cleanText) return;
+  const editedAt = new Date().toISOString();
+
+  patchLocalChatMessage(messageId, channelId, m => ({
+    ...m,
+    text: cleanText,
+    editedAt
+  }));
+
+  try {
+    await updateDoc(doc(db, 'chat_messages', messageId), {
+      text: cleanText,
+      editedAt
+    });
+  } catch (e) {
+    console.warn('Firestore chat edit error:', e);
+  }
+}
+
+export async function toggleChatReaction(
+  messageId: string,
+  channelId: string,
+  userId: string,
+  emoji: string,
+  currentReactions?: Record<string, string[]>
+): Promise<void> {
+  const nextReactions: Record<string, string[]> = {};
+  if (currentReactions) {
+    for (const [k, users] of Object.entries(currentReactions)) {
+      if (Array.isArray(users)) {
+        const filtered = users.filter(u => u !== userId);
+        if (filtered.length > 0) nextReactions[k] = filtered;
+      }
+    }
+  }
+  const alreadyHadThis = currentReactions?.[emoji]?.includes(userId);
+  if (!alreadyHadThis) {
+    nextReactions[emoji] = [...(nextReactions[emoji] || []), userId];
+  }
+
+  patchLocalChatMessage(messageId, channelId, m => ({
+    ...m,
+    reactions: nextReactions
+  }));
+
+  try {
+    await updateDoc(doc(db, 'chat_messages', messageId), {
+      reactions: nextReactions
+    });
+  } catch (e) {
+    console.warn('Firestore chat reaction error:', e);
+  }
+}
+
+export async function toggleStarChatMessage(
+  messageId: string,
+  channelId: string,
+  userId: string,
+  currentlyStarred: boolean
+): Promise<void> {
+  patchLocalChatMessage(messageId, channelId, m => {
+    const existing = m.starredBy || [];
+    const next = currentlyStarred
+      ? existing.filter(id => id !== userId)
+      : Array.from(new Set([...existing, userId]));
+    return { ...m, starredBy: next };
+  });
+
+  try {
+    await updateDoc(doc(db, 'chat_messages', messageId), {
+      starredBy: currentlyStarred ? arrayRemove(userId) : arrayUnion(userId)
+    });
+  } catch (e) {
+    console.warn('Firestore chat star error:', e);
+  }
+}
+
+export async function deleteChatMessageForMe(
+  messageId: string,
+  channelId: string,
+  userId: string
+): Promise<void> {
+  patchLocalChatMessage(messageId, channelId, m => ({
+    ...m,
+    deletedFor: Array.from(new Set([...(m.deletedFor || []), userId]))
+  }));
+
+  try {
+    await updateDoc(doc(db, 'chat_messages', messageId), {
+      deletedFor: arrayUnion(userId)
+    });
+  } catch (e) {
+    console.warn('Firestore chat delete-for-me error:', e);
+  }
+}
+
+export async function clearChatChannelForMe(
+  channelId: string,
+  msgs: ChatMessage[],
+  userId: string
+): Promise<void> {
+  const toHide = msgs.filter(m => m.channelId === channelId && !(m.deletedFor || []).includes(userId));
+  if (toHide.length === 0) return;
+
+  try {
+    const channelList = readLocalChannelMessages(channelId).map(m => ({
+      ...m,
+      deletedFor: Array.from(new Set([...(m.deletedFor || []), userId]))
+    }));
+    writeLocalChannelMessages(channelId, channelList);
+
+    const masterRaw = localStorage.getItem('prime_cbt_all_campus_chats');
+    if (masterRaw) {
+      const masterList: ChatMessage[] = JSON.parse(masterRaw);
+      const updatedMaster = masterList.map(m =>
+        m.channelId === channelId
+          ? { ...m, deletedFor: Array.from(new Set([...(m.deletedFor || []), userId])) }
+          : m
+      );
+      localStorage.setItem('prime_cbt_all_campus_chats', JSON.stringify(updatedMaster));
+    }
+  } catch {}
+  broadcastChatSync(channelId);
+
+  try {
+    const batch = writeBatch(db);
+    toHide.slice(0, 400).forEach(m => {
+      batch.update(doc(db, 'chat_messages', m.id), {
+        deletedFor: arrayUnion(userId)
+      });
+    });
+    await batch.commit();
+  } catch (e) {
+    console.warn('Firestore clear chat error:', e);
+  }
+}
+
+export async function markChatMessagesDelivered(
+  msgs: ChatMessage[],
+  userId: string
+): Promise<void> {
+  if (!userId) return;
+  const pending = msgs
+    .filter(m => m.senderId !== userId && !(m.deliveredTo || []).includes(userId))
+    .slice(0, 40);
+  if (pending.length === 0) return;
+
+  try {
+    const batch = writeBatch(db);
+    pending.forEach(m => {
+      batch.update(doc(db, 'chat_messages', m.id), {
+        deliveredTo: arrayUnion(userId)
+      });
+    });
+    await batch.commit();
+  } catch {}
+}
+
+export async function markChatMessagesRead(
+  msgs: ChatMessage[],
+  userId: string
+): Promise<void> {
+  if (!userId) return;
+  const unread = msgs
+    .filter(m => m.senderId !== userId && !(m.readBy || []).includes(userId))
+    .slice(0, 60);
+  if (unread.length === 0) return;
+
+  unread.forEach(m => {
+    patchLocalChatMessage(m.id, m.channelId, cur => ({
+      ...cur,
+      deliveredTo: Array.from(new Set([...(cur.deliveredTo || []), userId])),
+      readBy: Array.from(new Set([...(cur.readBy || []), userId]))
+    }));
+  });
+
+  try {
+    const batch = writeBatch(db);
+    unread.forEach(m => {
+      batch.update(doc(db, 'chat_messages', m.id), {
+        deliveredTo: arrayUnion(userId),
+        readBy: arrayUnion(userId)
+      });
+    });
+    await batch.commit();
+  } catch {}
+}
+
+export function toSafePresenceId(userId: string): string {
+  return (userId || 'anon').trim().replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 170) || 'anon';
+}
+
+export async function updateChatPresence(
+  presence: Omit<ChatPresence, 'id'>
+): Promise<void> {
+  const safeId = toSafePresenceId(presence.userId);
+  const payload = sanitizeFirestoreData({
+    id: safeId,
+    ...presence
+  }) as ChatPresence;
+
+  try {
+    const raw = localStorage.getItem('prime_cbt_chat_presence_cache');
+    const cache: Record<string, ChatPresence> = raw ? JSON.parse(raw) : {};
+    cache[safeId] = payload;
+    localStorage.setItem('prime_cbt_chat_presence_cache', JSON.stringify(cache));
+    const bc = new BroadcastChannel('prime_cbt_presence_channel');
+    bc.postMessage({ type: 'PRESENCE_UPDATED', presence: payload });
+    bc.close();
+  } catch {}
+
+  try {
+    await setDoc(doc(db, 'chat_presence', safeId), payload, { merge: true });
+  } catch {}
+}
+
+export function subscribeChatPresence(
+  onUpdate: (presenceMap: Record<string, ChatPresence>) => void
+): () => void {
+  const readCache = (): Record<string, ChatPresence> => {
+    try {
+      const raw = localStorage.getItem('prime_cbt_chat_presence_cache');
+      const parsed: Record<string, ChatPresence> = raw ? JSON.parse(raw) : {};
+      const byUser: Record<string, ChatPresence> = {};
+      Object.values(parsed).forEach(p => {
+        if (p && p.userId) byUser[p.userId] = p;
+      });
+      return byUser;
+    } catch {
+      return {};
+    }
+  };
+
+  onUpdate(readCache());
+
+  let unsubFirestore = () => {};
+  try {
+    unsubFirestore = onSnapshot(
+      collection(db, 'chat_presence'),
+      (snapshot) => {
+        const byUser: Record<string, ChatPresence> = {};
+        const byDocId: Record<string, ChatPresence> = {};
+        snapshot.forEach(docSnap => {
+          const data = { id: docSnap.id, ...docSnap.data() } as ChatPresence;
+          if (data.userId) {
+            byUser[data.userId] = data;
+            byDocId[docSnap.id] = data;
+          }
+        });
+        try {
+          localStorage.setItem('prime_cbt_chat_presence_cache', JSON.stringify(byDocId));
+        } catch {}
+        onUpdate(byUser);
+      },
+      () => {}
+    );
+  } catch {}
+
+  let bc: BroadcastChannel | null = null;
+  try {
+    bc = new BroadcastChannel('prime_cbt_presence_channel');
+    bc.onmessage = () => onUpdate(readCache());
+  } catch {}
+
+  return () => {
+    unsubFirestore();
+    if (bc) {
+      try { bc.close(); } catch {}
+    }
+  };
 }
 
 export async function deleteChatMessage(messageId: string, channelId: string): Promise<void> {
@@ -3259,10 +3578,9 @@ export async function deleteChatMessage(messageId: string, channelId: string): P
   broadcastChatSync(channelId);
 
   try {
-    await setDoc(
+    await updateDoc(
       doc(db, 'chat_messages', messageId),
-      { deleted: true, text: 'This message was deleted', attachmentUrl: '', attachmentName: '' },
-      { merge: true }
+      { deleted: true, text: 'This message was deleted', attachmentUrl: '', attachmentName: '' }
     );
   } catch (e) {
     console.warn('Firestore chat delete error:', e);
@@ -3455,21 +3773,21 @@ function writeLocalStudentsList(list: Student[]) {
 
 export async function fetchStudents(classGrade?: string, forceServer = false): Promise<Student[]> {
   const path = 'students';
-  await fetchCloudSyncState(forceServer).catch(() => null);
-  const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
   const mergedMap = new Map<string, Student>();
 
   try {
-    let snapshot;
-    if (classGrade) {
-      const q = query(collection(db, path), where('classGrade', '==', classGrade));
-      snapshot = forceServer
-        ? await getDocsServerWithFallback(q, 4500)
-        : await getDocs(q);
-    } else {
-      snapshot = await fetchCollectionAuthoritative(path, forceServer);
-    }
+    const queryPromise = classGrade
+      ? (forceServer
+          ? getDocsServerWithFallback(query(collection(db, path), where('classGrade', '==', classGrade)), 3500)
+          : getDocs(query(collection(db, path), where('classGrade', '==', classGrade))))
+      : fetchCollectionAuthoritative(path, forceServer);
 
+    const [, snapshot] = await Promise.all([
+      fetchCloudSyncState(forceServer).catch(() => null),
+      queryPromise
+    ]);
+
+    const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
     const isAuthoritative = !snapshot.metadata.fromCache;
 
     if (!isAuthoritative) {
@@ -3487,7 +3805,10 @@ export async function fetchStudents(classGrade?: string, forceServer = false): P
     snapshot.forEach(docSnap => {
       if (deleted.has(docSnap.id) || pendingStudentDeletes.has(docSnap.id)) return;
       const data = docSnap.data() as Student;
-      const accessCode = data.accessCode || `PRM-${docSnap.id.slice(-4).toUpperCase()}`;
+      const accessCode =
+        data.accessCode && data.accessCode.trim() !== ''
+          ? data.accessCode.trim().toUpperCase()
+          : deriveDeterministicStudentAccessCode(docSnap.id);
       const fStu: Student = { ...data, id: docSnap.id, accessCode };
       mergedMap.set(fStu.id, pickNewerStudent(mergedMap.get(fStu.id), fStu));
     });
@@ -3503,6 +3824,7 @@ export async function fetchStudents(classGrade?: string, forceServer = false): P
     }
   } catch (error) {
     console.warn('Fallback to cached students directory:', error);
+    const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
     readLocalStudentsList().forEach(s => {
       if (!deleted.has(s.id) && !pendingStudentDeletes.has(s.id)) mergedMap.set(s.id, s);
     });
@@ -3553,9 +3875,8 @@ export async function saveStudent(student: Student): Promise<Student> {
 
   try {
     const list = readLocalStudentsList();
-    const idx = list.findIndex(
-      s => s.id === cleanStudent.id || s.admissionNumber.toUpperCase() === cleanStudent.admissionNumber.toUpperCase()
-    );
+    // Always match strictly by unique document ID so students with duplicate admissionNumbers never overwrite each other
+    const idx = list.findIndex(s => s.id === cleanStudent.id);
     if (idx >= 0) {
       list[idx] = { ...list[idx], ...cleanStudent };
     } else {
@@ -3769,7 +4090,10 @@ export function subscribeStudents(callback: (students: Student[]) => void): () =
           remote.push({
             ...data,
             id: docSnap.id,
-            accessCode: data.accessCode || `PRM-${docSnap.id.slice(-4).toUpperCase()}`
+            accessCode:
+              data.accessCode && data.accessCode.trim() !== ''
+                ? data.accessCode.trim().toUpperCase()
+                : deriveDeterministicStudentAccessCode(docSnap.id)
           });
         });
         firestoreList = remote;
@@ -3884,7 +4208,11 @@ export async function authenticateStudent(
           data.firstName.trim().toLowerCase() === cleanFirst &&
           data.surname.trim().toLowerCase() === cleanSurname
         ) {
-          return { ...data, id: docSnap.id, accessCode: data.accessCode || `PRM-${docSnap.id.slice(-4).toUpperCase()}` };
+          return {
+            ...data,
+            id: docSnap.id,
+            accessCode: data.accessCode || deriveDeterministicStudentAccessCode(docSnap.id)
+          };
         }
       }
     }
@@ -4401,9 +4729,9 @@ export async function syncCbtSubmissionToReportSheet(
   const normSubjName = (submission.subject || '').trim().toLowerCase();
   const normAdm = (submission.admissionNumber || '').trim().toUpperCase();
   const existing = existingPool.find(r => {
-    const sameStudent =
-      (submission.studentId && r.studentId === submission.studentId) ||
-      (normAdm && (r.admissionNumber || '').trim().toUpperCase() === normAdm);
+    const sameStudent = submission.studentId && r.studentId
+      ? r.studentId === submission.studentId
+      : Boolean(normAdm && (r.admissionNumber || '').trim().toUpperCase() === normAdm);
     const sameSubject =
       (resolvedSubjectId && r.subjectId === resolvedSubjectId) ||
       (normSubjName && (r.subjectName || '').trim().toLowerCase() === normSubjName);
@@ -4783,12 +5111,11 @@ export async function reconcileExamTargetComponentInBroadsheet(
 
 export async function fetchSubmissions(examId?: string, studentId?: string, forceServer = false): Promise<Submission[]> {
   const path = 'submissions';
-  await fetchCloudSyncState(forceServer).catch(() => null);
-  const deleted = getTombstoneSet(DELETED_SUBMISSIONS_KEY);
   const mergedMap = new Map<string, Submission>();
 
   const matches = (s: Submission) => {
-    if (s.id && (deleted.has(s.id) || pendingSubmissionDeletes.has(s.id))) return false;
+    const delSet = getTombstoneSet(DELETED_SUBMISSIONS_KEY);
+    if (s.id && (delSet.has(s.id) || pendingSubmissionDeletes.has(s.id))) return false;
     if (examId && s.examId !== examId) return false;
     if (studentId && s.studentId !== studentId) return false;
     return true;
@@ -4812,9 +5139,11 @@ export async function fetchSubmissions(examId?: string, studentId?: string, forc
       q = collection(db, path);
     }
 
-    const snapshot = forceServer
-      ? await getDocsServerWithFallback(q, 4500)
-      : await getDocs(q);
+    const [, snapshot] = await Promise.all([
+      fetchCloudSyncState(forceServer).catch(() => null),
+      forceServer ? getDocsServerWithFallback(q, 3500) : getDocs(q)
+    ]);
+    const deleted = getTombstoneSet(DELETED_SUBMISSIONS_KEY);
 
     const isAuthoritative = !snapshot.metadata.fromCache;
     if (!isAuthoritative) {
@@ -4846,6 +5175,7 @@ export async function fetchSubmissions(examId?: string, studentId?: string, forc
     }
   } catch (error) {
     console.warn('Submissions fetch fallback to local cache:', error);
+    const deleted = getTombstoneSet(DELETED_SUBMISSIONS_KEY);
     allLocal.forEach(s => {
       if (matches(s)) mergedMap.set(s.id || `${s.studentId}_${s.examId}_${s.submittedAt}`, s);
     });
@@ -5196,14 +5526,18 @@ function normalizeCleanCaRecord(record: StudentAssessmentRecord): StudentAssessm
       ? record.secondCaScore
       : (record.projectScore ?? 0);
 
-  return sanitizeFirestoreData<StudentAssessmentRecord>({
+  const normalizedBase = {
     ...record,
     id: canonicalId,
     firstCaScore: firstCa,
     secondCaScore: secondCa,
     testScore: firstCa,
     projectScore: secondCa,
-    explicitlySaved: true,
+  };
+
+  return sanitizeFirestoreData<StudentAssessmentRecord>({
+    ...normalizedBase,
+    explicitlySaved: hasTeacherEnteredSubjectScores(normalizedBase),
     teacherComment: record.teacherComment ?? '',
     teacherSignature: record.teacherSignature ?? 'Signed',
     updatedAt: record.updatedAt || new Date().toISOString()
@@ -5447,11 +5781,11 @@ export async function fetchAssessmentRecords(
   forceServer = false
 ): Promise<StudentAssessmentRecord[]> {
   const path = 'caRecords';
-  if (pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-    // Replay any queued local edits in background/fast race so server and local converge immediately
-    await flushDirtyCaRecords().catch(() => null);
-  }
-  await fetchCloudSyncState(forceServer).catch(() => null);
+  const flushTask =
+    pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ? flushDirtyCaRecords().catch(() => null)
+      : Promise.resolve(null);
+  const syncStateTask = fetchCloudSyncState(forceServer).catch(() => null);
 
   const deleted = getTombstoneSet(DELETED_CA_RECORDS_KEY);
   const mergedMap: Record<string, StudentAssessmentRecord> = {};
@@ -5509,7 +5843,11 @@ export async function fetchAssessmentRecords(
       queries.push(colRef);
     }
 
-    const { docs, isAuthoritative } = await executeSingleFieldCaQueries(queries, forceServer);
+    const [, , { docs, isAuthoritative }] = await Promise.all([
+      flushTask,
+      syncStateTask,
+      executeSingleFieldCaQueries(queries, forceServer)
+    ]);
 
     if (!isAuthoritative) {
       allLocal.forEach(r => {
@@ -5654,6 +5992,10 @@ export function subscribeStudentAssessmentRecords(
   const cleanAdm = (admissionNumber || '').trim();
   const normAdm = cleanAdm.toUpperCase();
   const isStudentMatch = (r: Partial<StudentAssessmentRecord>) => {
+    // Strict studentId ownership: if a record carries a studentId, never match a different student sharing an admissionNumber
+    if (studentId && r.studentId) {
+      return r.studentId === studentId;
+    }
     if (studentId && r.studentId === studentId) return true;
     const rAdm = (r.admissionNumber || '').trim().toUpperCase();
     return Boolean(normAdm && rAdm && rAdm === normAdm);
@@ -5782,17 +6124,22 @@ export async function fetchStudentAllAssessmentRecords(
   admissionNumber: string
 ): Promise<StudentAssessmentRecord[]> {
   const path = 'caRecords';
-  if (pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-    await flushDirtyCaRecords().catch(() => null);
-  }
-  await fetchCloudSyncState(false).catch(() => null);
+  const flushTask =
+    pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ? flushDirtyCaRecords().catch(() => null)
+      : Promise.resolve(null);
+  const syncTask = fetchCloudSyncState(false).catch(() => null);
   const deleted = getTombstoneSet(DELETED_CA_RECORDS_KEY);
   const cleanAdm = (admissionNumber || '').trim();
   const normAdm = cleanAdm.toUpperCase();
 
-  const isStudentMatch = (r: Partial<StudentAssessmentRecord>) =>
-    (studentId && r.studentId === studentId) ||
-    Boolean(normAdm && r.admissionNumber && r.admissionNumber.trim().toUpperCase() === normAdm);
+  const isStudentMatch = (r: Partial<StudentAssessmentRecord>) => {
+    if (studentId && r.studentId) {
+      return r.studentId === studentId;
+    }
+    const rAdm = (r.admissionNumber || '').trim().toUpperCase();
+    return Boolean(normAdm && rAdm && rAdm === normAdm);
+  };
 
   const allLocal = readLocalCaRecords();
   const mergedMap: Record<string, StudentAssessmentRecord> = {};
@@ -5813,7 +6160,11 @@ export async function fetchStudentAllAssessmentRecords(
       queries.push(colRef);
     }
 
-    const { docs, isAuthoritative } = await executeSingleFieldCaQueries(queries, false);
+    const [, , { docs, isAuthoritative }] = await Promise.all([
+      flushTask,
+      syncTask,
+      executeSingleFieldCaQueries(queries, false)
+    ]);
 
     if (!isAuthoritative) {
       allLocal.forEach(lr => {
@@ -5872,9 +6223,8 @@ export async function updateStudentProfile(
   let mergedStudent: Student = { id: studentId, ...cleanUpdates } as Student;
   try {
     const list = readLocalStudentsList();
-    const idx = list.findIndex(
-      s => s.id === studentId || (cleanUpdates.admissionNumber && s.admissionNumber === cleanUpdates.admissionNumber)
-    );
+    // Always match strictly by unique studentId so duplicate admissionNumbers never cross-contaminate
+    const idx = list.findIndex(s => s.id === studentId);
     if (idx >= 0) {
       mergedStudent = { ...list[idx], ...cleanUpdates, id: studentId };
       list[idx] = mergedStudent;
@@ -5896,6 +6246,7 @@ export async function updateStudentProfile(
   } catch {}
 
   pendingStudentSaves.set(studentId, mergedStudent);
+  invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { student: mergedStudent, studentId });
 
   const writePromise = setDoc(doc(db, 'students', studentId), cleanUpdates, { merge: true }).then(() => {
@@ -5909,7 +6260,7 @@ export async function updateStudentProfile(
   return mergedStudent;
 }
 
-// Comprehensive Student Authentication (Passcode, Admission No, or Connected Email + Password)
+// Targeted Fast Student Authentication (Passcode, Admission No, ID, or Connected Email + Password)
 export async function authenticateStudentWithCredentials(
   identifier: string,
   password?: string
@@ -5919,44 +6270,179 @@ export async function authenticateStudentWithCredentials(
     return { success: false, error: 'Please enter your unique Passcode, Admission Number, or Connected Email.' };
   }
 
+  const cleanUpper = cleanId.toUpperCase();
+  const cleanLower = cleanId.toLowerCase();
+  const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
+  const candidateMap = new Map<string, Student>();
+
+  const collectStudent = (docId: string, rawData: Student) => {
+    if (!docId || deleted.has(docId) || pendingStudentDeletes.has(docId)) return;
+    const accessCode =
+      rawData.accessCode && rawData.accessCode.trim() !== ''
+        ? rawData.accessCode.trim().toUpperCase()
+        : deriveDeterministicStudentAccessCode(docId);
+    const normalized: Student = { ...rawData, id: docId, accessCode };
+    candidateMap.set(docId, pickNewerStudent(candidateMap.get(docId), normalized));
+  };
+
+  // Seed from local cache & pending saves first so matching is fast even on slow links
+  readLocalStudentsList().forEach(s => collectStudent(s.id, s));
+  pendingStudentSaves.forEach((ps, id) => collectStudent(id, ps));
+
+  const isEmailInput = cleanId.includes('@');
+  const studentsCol = collection(db, 'students');
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+
+  // Run fast targeted single-field Firestore queries in parallel instead of scanning the entire collection
   try {
-    const allStudents = await fetchStudents();
-    const cleanUpper = cleanId.toUpperCase();
-    const cleanLower = cleanId.toLowerCase();
+    const targetedPromises: Array<Promise<void>> = [];
 
-    // 1. Match by Email
-    const byEmail = allStudents.find(s => s.email && s.email.toLowerCase() === cleanLower);
-    if (byEmail) {
-      if (byEmail.password) {
-        if (!password || password.trim() !== byEmail.password) {
-          return { success: false, error: 'Incorrect personal security password. Please re-enter your password.' };
-        }
-      }
-      return { success: true, student: byEmail };
+    if (isEmailInput) {
+      const emailVariants = Array.from(new Set([cleanId, cleanLower]));
+      emailVariants.forEach(em => {
+        const qEmail = query(studentsCol, where('email', '==', em));
+        targetedPromises.push(
+          (isOnline ? getDocsServerWithFallback(qEmail, 2500) : getDocs(qEmail))
+            .then(snap => snap.forEach(d => collectStudent(d.id, d.data() as Student)))
+            .catch(() => {})
+        );
+      });
+    } else {
+      const qCode = query(studentsCol, where('accessCode', '==', cleanUpper));
+      targetedPromises.push(
+        (isOnline ? getDocsServerWithFallback(qCode, 2500) : getDocs(qCode))
+          .then(snap => snap.forEach(d => collectStudent(d.id, d.data() as Student)))
+          .catch(() => {})
+      );
+
+      const admVariants = Array.from(new Set([cleanId, cleanUpper]));
+      admVariants.forEach(adm => {
+        const qAdm = query(studentsCol, where('admissionNumber', '==', adm));
+        targetedPromises.push(
+          (isOnline ? getDocsServerWithFallback(qAdm, 2500) : getDocs(qAdm))
+            .then(snap => snap.forEach(d => collectStudent(d.id, d.data() as Student)))
+            .catch(() => {})
+        );
+      });
+
+      const directRef = doc(db, 'students', cleanId);
+      targetedPromises.push(
+        (isOnline ? getDocServerWithFallback(directRef, 2000) : getDoc(directRef))
+          .then(d => {
+            if (d.exists()) collectStudent(d.id, d.data() as Student);
+          })
+          .catch(() => {})
+      );
     }
 
-    // 2. Match by Passcode or Admission Number
-    const byCode = allStudents.find(
-      s => (s.accessCode && s.accessCode.toUpperCase() === cleanUpper) || s.admissionNumber.toUpperCase() === cleanUpper
-    );
-    if (byCode) {
-      if (byCode.password && password && password.trim() !== byCode.password) {
-        return { success: false, error: 'Invalid password. You have set a personal password for this account.' };
-      }
-      return { success: true, student: byCode };
-    }
+    await Promise.all(targetedPromises);
   } catch (err) {
-    console.warn('Student authentication check fallback:', err);
+    console.warn('Targeted student authentication lookup warning:', err);
   }
 
-  const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
-  const fallback = readLocalStudentsList().find(
-    s => !deleted.has(s.id) &&
-         ((s.accessCode && s.accessCode.toUpperCase() === cleanId.toUpperCase()) ||
-          s.admissionNumber.toUpperCase() === cleanId.toUpperCase())
+  const pickBestMatch = (pool: Student[]): { student?: Student; ambiguousAdmission?: Student[] } => {
+    const activePool = pool.filter(s => s.status === 'active');
+
+    // 1. Exact Connected Email (when email input or exact email match)
+    const emailMatches = activePool.filter(s => s.email && s.email.trim().toLowerCase() === cleanLower);
+    if (emailMatches.length === 1) return { student: emailMatches[0] };
+    if (emailMatches.length > 1) {
+      const exactPw = password ? emailMatches.find(s => s.password === password.trim()) : undefined;
+      if (exactPw) return { student: exactPw };
+      return { student: emailMatches[0] };
+    }
+
+    // 2. Exact Unique Student Passcode (PRM-...) — strictly highest priority over admissionNumber
+    const codeMatch = activePool.find(s => s.accessCode && s.accessCode.trim().toUpperCase() === cleanUpper);
+    if (codeMatch) return { student: codeMatch };
+
+    // 3. Exact Document ID
+    const idMatch = activePool.find(s => s.id.trim().toUpperCase() === cleanUpper);
+    if (idMatch) return { student: idMatch };
+
+    // 4. Exact Admission Number (guard against duplicate admissionNumbers across different students)
+    const admMatches = activePool.filter(s => (s.admissionNumber || '').trim().toUpperCase() === cleanUpper);
+    if (admMatches.length === 1) return { student: admMatches[0] };
+    if (admMatches.length > 1) return { ambiguousAdmission: admMatches };
+
+    return {};
+  };
+
+  let resolution = pickBestMatch(Array.from(candidateMap.values()));
+
+  // Fallback full roster fetch ONLY if targeted query found nothing (e.g., email stored with mixed case)
+  if (!resolution.student && !resolution.ambiguousAdmission) {
+    try {
+      const fullRoster = await fetchStudents(undefined, isOnline);
+      fullRoster.forEach(s => collectStudent(s.id, s));
+      resolution = pickBestMatch(Array.from(candidateMap.values()));
+    } catch {}
+  }
+
+  if (resolution.ambiguousAdmission && resolution.ambiguousAdmission.length > 1) {
+    const namesPreview = resolution.ambiguousAdmission
+      .slice(0, 3)
+      .map(s => `${s.fullName} (${s.accessCode})`)
+      .join(', ');
+    return {
+      success: false,
+      error: `Admission Number "${cleanUpper}" is shared by multiple student records (${namesPreview}). Please sign in using your unique Student Passcode (PRM-...) or Connected Email to open the right profile.`
+    };
+  }
+
+  const matched = resolution.student;
+  if (matched) {
+    // Validate personal password if required (or if email login mode provided password)
+    if (isEmailInput) {
+      if (matched.password && (!password || password.trim() !== matched.password)) {
+        return { success: false, error: 'Incorrect personal security password. Please re-enter your password.' };
+      }
+    } else if (matched.password && password && password.trim() !== matched.password) {
+      return { success: false, error: 'Invalid password. You have set a personal password for this account.' };
+    }
+
+    // Authoritatively refresh the exact matched student document by ID before returning
+    let finalStudent = matched;
+    if (isOnline) {
+      try {
+        const freshSnap = await getDocServerWithFallback(doc(db, 'students', matched.id), 1800);
+        if (freshSnap.exists()) {
+          const d = freshSnap.data() as Student;
+          finalStudent = pickNewerStudent(matched, {
+            ...d,
+            id: freshSnap.id,
+            accessCode:
+              d.accessCode && d.accessCode.trim() !== ''
+                ? d.accessCode.trim().toUpperCase()
+                : matched.accessCode
+          });
+        }
+      } catch {}
+    }
+
+    if (finalStudent.status !== 'active') {
+      return {
+        success: false,
+        error: `Access Suspended: The student profile for ${finalStudent.fullName} is currently inactive.`
+      };
+    }
+
+    return { success: true, student: finalStudent };
+  }
+
+  // Check if a suspended/graduated profile matched to give a clear message
+  const inactiveMatch = Array.from(candidateMap.values()).find(
+    s =>
+      s.status !== 'active' &&
+      ((s.accessCode && s.accessCode.toUpperCase() === cleanUpper) ||
+        s.admissionNumber.toUpperCase() === cleanUpper ||
+        (s.email && s.email.toLowerCase() === cleanLower))
   );
-  if (fallback) {
-    return { success: true, student: fallback };
+  if (inactiveMatch) {
+    return {
+      success: false,
+      error: `Student account for "${inactiveMatch.fullName}" is currently marked as ${inactiveMatch.status}. Contact school administration.`
+    };
   }
 
   return {
