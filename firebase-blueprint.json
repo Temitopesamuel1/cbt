@@ -29,6 +29,9 @@
         "enableAntiCheat": { "type": "boolean" },
         "maxTabSwitches": { "type": "number" },
         "requireFullscreen": { "type": "boolean" },
+        "requireHallPin": { "type": "boolean" },
+        "hallAccessPin": { "type": "string", "maxLength": 24 },
+        "enforceSingleDevice": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -36,11 +39,12 @@
     },
     "Question": {
       "title": "Question",
-      "description": "Examination multiple choice objective question with curriculum topic tracking and optional diagrams",
+      "description": "Examination multiple choice or theory question with curriculum topic tracking and optional diagrams",
       "type": "object",
       "properties": {
         "examId": { "type": "string", "maxLength": 128 },
         "questionNumber": { "type": "number" },
+        "questionType": { "type": "string", "enum": ["mcq", "theory"] },
         "text": { "type": "string", "maxLength": 4000 },
         "imageUrl": { "type": "string" },
         "optionA": { "type": "string", "maxLength": 800 },
@@ -52,6 +56,8 @@
         "optionCImage": { "type": "string" },
         "optionDImage": { "type": "string" },
         "correctOption": { "type": "string", "enum": ["A", "B", "C", "D"] },
+        "maxMarks": { "type": "number" },
+        "markingScheme": { "type": "string", "maxLength": 2500 },
         "subject": { "type": "string", "maxLength": 100 },
         "topic": { "type": "string", "maxLength": 120 },
         "explanation": { "type": "string", "maxLength": 2000 }
@@ -85,6 +91,11 @@
         "resultWithheld": { "type": "boolean" },
         "withheldSubjectIds": { "type": "array" },
         "withheldReason": { "type": "string", "maxLength": 300 },
+        "parentName": { "type": "string", "maxLength": 140 },
+        "parentPhone": { "type": "string", "maxLength": 40 },
+        "parentEmail": { "type": "string", "maxLength": 120 },
+        "parentPin": { "type": "string", "maxLength": 160 },
+        "sessionRevokedBefore": { "type": "string", "format": "date-time" },
         "registeredAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -132,12 +143,15 @@
         "endTime": { "type": "string", "format": "date-time" },
         "status": { "type": "string", "enum": ["in_progress", "submitted", "timed_out", "retake_granted"] },
         "savedAnswers": { "type": "object" },
+        "savedTheoryAnswers": { "type": "object" },
         "flaggedQuestions": { "type": "object" },
         "tabSwitchCount": { "type": "number" },
         "currentQuestionIndex": { "type": "number" },
         "answeredCount": { "type": "number" },
         "totalQuestions": { "type": "number" },
         "lastWarning": { "type": "string", "maxLength": 300 },
+        "activeDeviceSessionId": { "type": "string", "maxLength": 120 },
+        "deviceLockLabel": { "type": "string", "maxLength": 120 },
         "lastHeartbeatAt": { "type": "string", "format": "date-time" },
         "retakeGrantedAt": { "type": "string", "format": "date-time" }
       },
@@ -163,6 +177,14 @@
         "percentage": { "type": "number" },
         "timeSpentSeconds": { "type": "number" },
         "answers": { "type": "object" },
+        "theoryAnswers": { "type": "object" },
+        "gradingStatus": { "type": "string", "enum": ["auto_graded", "pending_theory", "fully_graded"] },
+        "objectiveScore": { "type": "number" },
+        "objectiveMax": { "type": "number" },
+        "theoryScore": { "type": "number" },
+        "theoryMax": { "type": "number" },
+        "gradedBy": { "type": "string", "maxLength": 140 },
+        "gradedAt": { "type": "string", "format": "date-time" },
         "submittedAt": { "type": "string", "format": "date-time" },
         "attemptNumber": { "type": "number" },
         "sittingLabel": { "type": "string", "maxLength": 40 },
@@ -343,6 +365,7 @@
         "password": { "type": "string", "maxLength": 120 },
         "avatarUrl": { "type": "string" },
         "bio": { "type": "string", "maxLength": 500 },
+        "sessionRevokedBefore": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -356,11 +379,12 @@
         "email": { "type": "string", "maxLength": 120 },
         "fullName": { "type": "string", "maxLength": 140 },
         "role": { "type": "string", "enum": ["super_admin", "admin", "vice_principal", "examination_officer"] },
-        "passcode": { "type": "string", "maxLength": 100 },
+        "passcode": { "type": "string", "maxLength": 160 },
         "status": { "type": "string", "enum": ["active", "suspended"] },
         "isMainSuperAdmin": { "type": "boolean" },
         "assignedPermissions": { "type": "array" },
         "phoneNumber": { "type": "string", "maxLength": 30 },
+        "sessionRevokedBefore": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "lastLoginAt": { "type": "string", "format": "date-time" }
@@ -417,6 +441,104 @@
         "typingAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "userName", "role", "isOnline", "lastSeen"]
+    },
+    "SecurityAuditLog": {
+      "title": "SecurityAuditLog",
+      "description": "Institutional audit log for authentication, exam proctoring violations, and admin actions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 180 },
+        "actorId": { "type": "string", "maxLength": 140 },
+        "actorName": { "type": "string", "maxLength": 140 },
+        "actorRole": { "type": "string", "enum": ["super_admin", "admin", "teacher", "student", "parent", "anonymous"] },
+        "action": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "enum": ["auth", "exam_security", "grade_change", "admin_policy", "system"] },
+        "severity": { "type": "string", "enum": ["info", "warning", "critical"] },
+        "targetLabel": { "type": "string", "maxLength": 160 },
+        "details": { "type": "string", "maxLength": 600 },
+        "deviceSummary": { "type": "string", "maxLength": 120 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorId", "actorName", "actorRole", "action", "category", "severity", "details", "timestamp"]
+    },
+    "ResultVerificationRecord": {
+      "title": "ResultVerificationRecord",
+      "description": "Tamper-proof QR authenticity record issued for printed term report slips",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 180 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 140 },
+        "admissionNumber": { "type": "string", "maxLength": 60 },
+        "classGrade": { "type": "string", "maxLength": 50 },
+        "academicSession": { "type": "string", "maxLength": 20 },
+        "term": { "type": "string", "maxLength": 20 },
+        "subjectCount": { "type": "number" },
+        "grandTotal": { "type": "number" },
+        "averagePct": { "type": "number" },
+        "digest": { "type": "string", "maxLength": 60 },
+        "withheld": { "type": "boolean" },
+        "issuedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentName", "admissionNumber", "academicSession", "term", "digest", "issuedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Daily class attendance register per date and cohort",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 180 },
+        "date": { "type": "string", "maxLength": 20 },
+        "classGrade": { "type": "string", "maxLength": 50 },
+        "academicSession": { "type": "string", "maxLength": 30 },
+        "term": { "type": "string", "maxLength": 30 },
+        "markedBy": { "type": "string", "maxLength": 140 },
+        "entries": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["date", "classGrade", "academicSession", "term", "markedBy", "entries"]
+    },
+    "ClassTimetable": {
+      "title": "ClassTimetable",
+      "description": "Weekly Monday-Friday lesson schedule per class cohort",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 180 },
+        "classGrade": { "type": "string", "maxLength": 50 },
+        "academicSession": { "type": "string", "maxLength": 30 },
+        "term": { "type": "string", "maxLength": 30 },
+        "slots": { "type": "array" },
+        "updatedBy": { "type": "string", "maxLength": 140 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["classGrade", "academicSession", "term", "slots"]
+    },
+    "FeeRecord": {
+      "title": "FeeRecord",
+      "description": "Bursary school fees ledger, partial payments, and official receipt history per student and term",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 180 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 140 },
+        "admissionNumber": { "type": "string", "maxLength": 60 },
+        "classGrade": { "type": "string", "maxLength": 50 },
+        "academicSession": { "type": "string", "maxLength": 30 },
+        "term": { "type": "string", "maxLength": 30 },
+        "tuitionAmount": { "type": "number" },
+        "otherFeesAmount": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "totalBilled": { "type": "number" },
+        "amountPaid": { "type": "number" },
+        "balance": { "type": "number" },
+        "status": { "type": "string", "enum": ["paid", "partial", "unpaid", "waived"] },
+        "autoWithholdIfOwing": { "type": "boolean" },
+        "paymentHistory": { "type": "array" },
+        "updatedBy": { "type": "string", "maxLength": 140 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["studentId", "studentName", "admissionNumber", "academicSession", "term", "totalBilled", "amountPaid", "balance", "status"]
     }
   },
   "firestore": {
@@ -483,6 +605,26 @@
     "/settings/syncState": {
       "schema": "CloudSyncState",
       "description": "Authoritative cross-device deletion tombstones and sync markers"
+    },
+    "/security_audit_logs/{logId}": {
+      "schema": "SecurityAuditLog",
+      "description": "Authentication, anti-cheat, and administrative audit events"
+    },
+    "/result_verifications/{verificationId}": {
+      "schema": "ResultVerificationRecord",
+      "description": "Cryptographic verification snapshots for QR-stamped official report slips"
+    },
+    "/attendance_records/{recordId}": {
+      "schema": "AttendanceRecord",
+      "description": "Daily digital attendance register entries per class cohort"
+    },
+    "/class_timetables/{timetableId}": {
+      "schema": "ClassTimetable",
+      "description": "Weekly Monday-Friday class lesson timetables"
+    },
+    "/fee_records/{feeId}": {
+      "schema": "FeeRecord",
+      "description": "Student bursary fee ledgers, receipts, and clearance records"
     }
   }
 }

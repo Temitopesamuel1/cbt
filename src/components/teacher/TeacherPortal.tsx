@@ -41,6 +41,11 @@ import {
   Activity,
   Image as ImageIcon,
   ListOrdered,
+  KeyRound,
+  RefreshCw,
+  Award,
+  ClipboardCheck,
+  CalendarDays,
   X
 } from 'lucide-react';
 import { StudentBatchUploadModal } from './StudentBatchUploadModal';
@@ -52,6 +57,9 @@ import { BatchResultSlipsModal } from '../common/BatchResultSlipsModal';
 import { CampusChatModal } from '../common/CampusChatModal';
 import { StudentTimerResetModal } from '../common/StudentTimerResetModal';
 import { LiveExamMonitorView } from '../common/LiveExamMonitorView';
+import { TheoryMarkingQueueModal } from '../common/TheoryMarkingQueueModal';
+import { AttendanceRegisterManager } from '../common/AttendanceRegisterManager';
+import { ClassTimetableManager } from '../common/ClassTimetableManager';
 import { FormattedAcademicText } from '../common/FormattedAcademicText';
 import { compressImageFile } from '../../services/imageUtils';
 import {
@@ -64,6 +72,7 @@ import {
   SchoolSettings,
   calculateGrade,
   generateStudentAccessCode,
+  generateHallAccessPin,
   StaffMember,
   checkExamTimeWindow,
   enrichSubmissionsWithOrdinals,
@@ -150,6 +159,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     if (route.includes('/assessment-sheet') || route.includes('/assessment') || route.includes('/gradebook')) return 'assessment-sheet';
     if (route.includes('/lesson-notes') || route.includes('/notes') || route.includes('/scheme')) return 'lesson-notes';
     if (route.includes('/live-monitor')) return 'live-monitor';
+    if (route.includes('/attendance')) return 'attendance';
+    if (route.includes('/timetable')) return 'timetable';
     if (route.includes('/profile') || route.includes('/security') || route.includes('/credentials')) return 'profile';
     if (route.includes('/examinations')) return 'examinations';
     if (route.includes('/questions')) return 'questions';
@@ -321,6 +332,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const [showAddClassModal, setShowAddClassModal] = useState(false);
   const [showAddSubjectModal, setShowAddSubjectModal] = useState(false);
   const [viewingSubmission, setViewingSubmission] = useState<Submission | null>(null);
+  const [showTheoryMarkingModal, setShowTheoryMarkingModal] = useState(false);
+  const [theoryInitialSubmission, setTheoryInitialSubmission] = useState<Submission | null>(null);
 
   // Forms
   const [examForm, setExamForm] = useState<Partial<Examination>>({
@@ -343,11 +356,15 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     resultVisibility: 'immediate',
     enableAntiCheat: false,
     maxTabSwitches: 3,
-    requireFullscreen: false
+    requireFullscreen: false,
+    requireHallPin: false,
+    hallAccessPin: '',
+    enforceSingleDevice: true
   });
 
   const [questionForm, setQuestionForm] = useState<Partial<Question>>({
     questionNumber: 1,
+    questionType: 'mcq',
     text: '',
     imageUrl: '',
     optionA: '',
@@ -355,6 +372,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     optionC: '',
     optionD: '',
     correctOption: 'A',
+    maxMarks: 10,
+    markingScheme: '',
     subject: '',
     topic: 'General Concepts',
     explanation: ''
@@ -510,7 +529,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       resultVisibility: 'immediate',
       enableAntiCheat: false,
       maxTabSwitches: 3,
-      requireFullscreen: false
+      requireFullscreen: false,
+      requireHallPin: false,
+      hallAccessPin: generateHallAccessPin(),
+      enforceSingleDevice: true
     });
     setShowCreateExamModal(true);
   };
@@ -538,7 +560,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       resultVisibility: exam.resultVisibility || 'immediate',
       enableAntiCheat: Boolean(exam.enableAntiCheat),
       maxTabSwitches: exam.maxTabSwitches ?? 3,
-      requireFullscreen: Boolean(exam.requireFullscreen)
+      requireFullscreen: Boolean(exam.requireFullscreen),
+      requireHallPin: Boolean(exam.requireHallPin),
+      hallAccessPin: exam.hallAccessPin || '',
+      enforceSingleDevice: exam.enforceSingleDevice !== false
     });
     setShowCreateExamModal(true);
   };
@@ -593,6 +618,11 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         enableAntiCheat: Boolean(examForm.enableAntiCheat),
         maxTabSwitches: Math.max(1, Number(examForm.maxTabSwitches) || 3),
         requireFullscreen: Boolean(examForm.requireFullscreen),
+        requireHallPin: Boolean(examForm.requireHallPin),
+        hallAccessPin: examForm.requireHallPin
+          ? (examForm.hallAccessPin || '').trim().toUpperCase() || generateHallAccessPin()
+          : (examForm.hallAccessPin || '').trim().toUpperCase(),
+        enforceSingleDevice: examForm.enforceSingleDevice !== false,
         createdAt: existingExam?.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString()
       };
@@ -641,7 +671,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         resultVisibility: 'immediate',
         enableAntiCheat: false,
         maxTabSwitches: 3,
-        requireFullscreen: false
+        requireFullscreen: false,
+        requireHallPin: false,
+        hallAccessPin: '',
+        enforceSingleDevice: true
       });
     } catch (err) {
       console.error('Failed to save examination:', err);
@@ -804,18 +837,22 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     const targetExam = exams.find(e => e.id === selectedExamId);
     const qId = editingQuestionId || `q-${Date.now()}`;
     const qNumber = Number(questionForm.questionNumber) || questions.length + 1;
+    const qType: 'mcq' | 'theory' = questionForm.questionType === 'theory' ? 'theory' : 'mcq';
 
     const newQ: Question = {
       id: qId,
       examId: selectedExamId,
       questionNumber: qNumber,
+      questionType: qType,
       text: questionForm.text || '',
       imageUrl: questionForm.imageUrl?.trim() || '',
-      optionA: questionForm.optionA || '',
-      optionB: questionForm.optionB || '',
-      optionC: questionForm.optionC || '',
-      optionD: questionForm.optionD || '',
-      correctOption: (questionForm.correctOption as 'A' | 'B' | 'C' | 'D') || 'A',
+      optionA: qType === 'theory' ? '' : (questionForm.optionA || ''),
+      optionB: qType === 'theory' ? '' : (questionForm.optionB || ''),
+      optionC: qType === 'theory' ? '' : (questionForm.optionC || ''),
+      optionD: qType === 'theory' ? '' : (questionForm.optionD || ''),
+      correctOption: qType === 'theory' ? 'A' : ((questionForm.correctOption as 'A' | 'B' | 'C' | 'D') || 'A'),
+      maxMarks: qType === 'theory' ? Math.max(1, Number(questionForm.maxMarks) || 10) : 1,
+      markingScheme: qType === 'theory' ? (questionForm.markingScheme || '').trim() : '',
       subject: targetExam?.subjectName || 'General',
       topic: questionForm.topic || 'General Concepts',
       explanation: questionForm.explanation || ''
@@ -831,6 +868,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     setEditingQuestionId(null);
     setQuestionForm({
       questionNumber: updatedQs.length + 1,
+      questionType: 'mcq',
       text: '',
       imageUrl: '',
       optionA: '',
@@ -838,6 +876,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       optionC: '',
       optionD: '',
       correctOption: 'A',
+      maxMarks: 10,
+      markingScheme: '',
       subject: targetExam?.subjectName || '',
       topic: 'General Concepts',
       explanation: ''
@@ -1439,6 +1479,26 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 Topic Analytics
               </button>
 
+              <button
+                onClick={() => handleTabChange('attendance')}
+                className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                  activeTab === 'attendance' ? 'bg-emerald-700 text-white font-bold' : 'text-emerald-900 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200'
+                }`}
+              >
+                <ClipboardCheck className="w-3.5 h-3.5" />
+                <span>Attendance</span>
+              </button>
+
+              <button
+                onClick={() => handleTabChange('timetable')}
+                className={`px-3 py-1.5 rounded-lg transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+                  activeTab === 'timetable' ? 'bg-blue-900 text-white font-bold' : 'text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200'
+                }`}
+              >
+                <CalendarDays className="w-3.5 h-3.5" />
+                <span>Timetable</span>
+              </button>
+
               {/* Faculty Profile & Security Tab */}
               <button
                 onClick={() => handleTabChange('profile')}
@@ -1940,6 +2000,18 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                               Draft · Unpublished (Hidden from Candidates)
                             </span>
                           )}
+                          {exam.requireHallPin && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-900 border border-amber-300 font-mono">
+                              <KeyRound className="w-2.5 h-2.5 text-amber-700" />
+                              PIN: {exam.hallAccessPin || 'REQUIRED'}
+                            </span>
+                          )}
+                          {exam.enforceSingleDevice && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                              <Lock className="w-2.5 h-2.5 text-emerald-700" />
+                              1-Device Lock
+                            </span>
+                          )}
                         </div>
 
                         <h3 className="text-sm font-bold text-slate-900 mb-1">{exam.title}</h3>
@@ -2122,6 +2194,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                     setEditingQuestionId(null);
                     setQuestionForm({
                       questionNumber: questions.length + 1,
+                      questionType: 'mcq',
                       text: '',
                       imageUrl: '',
                       optionA: '',
@@ -2129,6 +2202,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                       optionC: '',
                       optionD: '',
                       correctOption: 'A',
+                      maxMarks: 10,
+                      markingScheme: '',
                       subject: selectedExam?.subjectName || '',
                       topic: 'General Concepts',
                       explanation: ''
@@ -2210,6 +2285,11 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">
+                          {q.questionType === 'theory' && (
+                            <span className="text-[10px] font-bold text-indigo-900 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200 mr-1">
+                              Theory · {q.maxMarks || 10} Marks
+                            </span>
+                          )}
                           {q.topic && (
                             <span className="text-[10px] font-semibold text-slate-600 bg-slate-100 px-2 py-0.5 rounded border border-slate-200 mr-2">
                               {q.topic}
@@ -2218,7 +2298,13 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                           <button
                             onClick={() => {
                               setEditingQuestionId(q.id);
-                              setQuestionForm({ ...q, imageUrl: q.imageUrl || '' });
+                              setQuestionForm({
+                                ...q,
+                                questionType: q.questionType || 'mcq',
+                                maxMarks: q.maxMarks ?? 10,
+                                markingScheme: q.markingScheme || '',
+                                imageUrl: q.imageUrl || ''
+                              });
                               setShowAddQuestionModal(true);
                             }}
                             className="p-1.5 text-slate-500 hover:text-blue-900 hover:bg-blue-50 rounded"
@@ -2234,20 +2320,34 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs pl-8 mt-2">
-                        <div className={`p-2 rounded border ${q.correctOption === 'A' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
-                          A. <FormattedAcademicText text={q.optionA} />
+                      {q.questionType === 'theory' ? (
+                        <div className="pl-8 mt-2 p-2.5 rounded-lg bg-indigo-50/70 border border-indigo-200 text-xs text-indigo-950 space-y-1">
+                          <div className="font-bold text-[11px] flex items-center gap-1.5">
+                            <FileText className="w-3.5 h-3.5 text-indigo-700" />
+                            <span>Open Essay / Theory Response ({q.maxMarks || 10} Marks)</span>
+                          </div>
+                          {q.markingScheme && (
+                            <div className="text-[11px] text-indigo-800">
+                              <strong>Marking Guide:</strong> {q.markingScheme}
+                            </div>
+                          )}
                         </div>
-                        <div className={`p-2 rounded border ${q.correctOption === 'B' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
-                          B. <FormattedAcademicText text={q.optionB} />
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs pl-8 mt-2">
+                          <div className={`p-2 rounded border ${q.correctOption === 'A' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
+                            A. <FormattedAcademicText text={q.optionA} />
+                          </div>
+                          <div className={`p-2 rounded border ${q.correctOption === 'B' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
+                            B. <FormattedAcademicText text={q.optionB} />
+                          </div>
+                          <div className={`p-2 rounded border ${q.correctOption === 'C' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
+                            C. <FormattedAcademicText text={q.optionC} />
+                          </div>
+                          <div className={`p-2 rounded border ${q.correctOption === 'D' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
+                            D. <FormattedAcademicText text={q.optionD} />
+                          </div>
                         </div>
-                        <div className={`p-2 rounded border ${q.correctOption === 'C' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
-                          C. <FormattedAcademicText text={q.optionC} />
-                        </div>
-                        <div className={`p-2 rounded border ${q.correctOption === 'D' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
-                          D. <FormattedAcademicText text={q.optionD} />
-                        </div>
-                      </div>
+                      )}
 
                       {q.explanation && (
                         <div className="mt-2 pl-8 text-[11px] text-slate-500">
@@ -2536,6 +2636,32 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {(() => {
+                  const pendingTheoryCount = authorizedSubmissions.filter(s => s.gradingStatus === 'pending_theory').length;
+                  const totalTheoryCount = authorizedSubmissions.filter(
+                    s => s.gradingStatus === 'pending_theory' || (s.theoryMax && s.theoryMax > 0) || (s.detailedResults || []).some(d => d.questionType === 'theory')
+                  ).length;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTheoryInitialSubmission(null);
+                        setShowTheoryMarkingModal(true);
+                      }}
+                      className={`px-3.5 py-2 font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer ${
+                        pendingTheoryCount > 0
+                          ? 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                          : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200'
+                      }`}
+                    >
+                      <Award className="w-3.5 h-3.5" />
+                      <span>
+                        Grade Theory Queue ({pendingTheoryCount} Pending{totalTheoryCount > pendingTheoryCount ? ` · ${totalTheoryCount} Total` : ''})
+                      </span>
+                    </button>
+                  );
+                })()}
+
                 <button
                   type="button"
                   onClick={() => handleTabChange('assessment-sheet')}
@@ -2684,6 +2810,16 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                               <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-black text-[10px]">
                                 {sub.sittingLabel || '1st Exam'}
                               </span>
+                              {sub.gradingStatus === 'pending_theory' && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-300 font-bold text-[10px]">
+                                  Pending Theory
+                                </span>
+                              )}
+                              {sub.gradingStatus === 'fully_graded' && (
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-900 border border-indigo-200 font-bold text-[10px]">
+                                  MCQ + Theory
+                                </span>
+                              )}
                               <span className="text-[10px] text-slate-500 truncate max-w-[160px]">{sub.examTitle}</span>
                             </div>
                           </td>
@@ -2702,12 +2838,32 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                             {mins}m {secs}s
                           </td>
                           <td className="py-3 px-4 text-center">
-                            <button
-                              onClick={() => setViewingSubmission(sub)}
-                              className="px-2.5 py-1 text-[11px] font-semibold text-blue-900 bg-blue-50 hover:bg-blue-100 rounded border border-blue-200 transition-colors"
-                            >
-                              Inspect Sheet
-                            </button>
+                            <div className="flex items-center justify-center gap-1.5">
+                              {(sub.gradingStatus === 'pending_theory' ||
+                                (sub.theoryMax && sub.theoryMax > 0) ||
+                                (sub.detailedResults || []).some(d => d.questionType === 'theory')) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTheoryInitialSubmission(sub);
+                                    setShowTheoryMarkingModal(true);
+                                  }}
+                                  className={`px-2 py-1 text-[11px] font-bold rounded border transition-colors cursor-pointer ${
+                                    sub.gradingStatus === 'pending_theory'
+                                      ? 'bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-600'
+                                      : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border-indigo-200'
+                                  }`}
+                                >
+                                  {sub.gradingStatus === 'pending_theory' ? 'Mark Theory' : 'Edit Theory'}
+                                </button>
+                              )}
+                              <button
+                                onClick={() => setViewingSubmission(sub)}
+                                className="px-2.5 py-1 text-[11px] font-semibold text-blue-900 bg-blue-50 hover:bg-blue-100 rounded border border-blue-200 transition-colors cursor-pointer"
+                              >
+                                Inspect Sheet
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -2948,6 +3104,30 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           <LiveExamMonitorView
             exams={authorizedExams}
             students={authorizedStudents}
+            showNotification={showToast}
+          />
+        )}
+
+        {/* SUBROUTE 14: DIGITAL ATTENDANCE REGISTER */}
+        {activeTab === 'attendance' && (
+          <AttendanceRegisterManager
+            classes={authorizedClasses.length > 0 ? authorizedClasses : classes}
+            students={authorizedStudents.length > 0 ? authorizedStudents : students}
+            currentUserName={activeStaff?.fullName || teacherEmail}
+            academicSession={settings.academicSession}
+            currentTerm={(settings.currentTerm as '1st Term' | '2nd Term' | '3rd Term') || '1st Term'}
+            showNotification={showToast}
+          />
+        )}
+
+        {/* SUBROUTE 15: WEEKLY CLASS TIMETABLE */}
+        {activeTab === 'timetable' && (
+          <ClassTimetableManager
+            classes={authorizedClasses.length > 0 ? authorizedClasses : classes}
+            subjects={authorizedSubjects.length > 0 ? authorizedSubjects : subjects}
+            currentUserName={activeStaff?.fullName || teacherEmail}
+            academicSession={settings.academicSession}
+            currentTerm={(settings.currentTerm as '1st Term' | '2nd Term' | '3rd Term') || '1st Term'}
             showNotification={showToast}
           />
         )}
@@ -3253,6 +3433,63 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 )}
               </div>
 
+              {/* Hall Invigilator PIN & Single-Device Exam Lock */}
+              <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-amber-950">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(examForm.requireHallPin)}
+                      onChange={(e) =>
+                        setExamForm({
+                          ...examForm,
+                          requireHallPin: e.target.checked,
+                          hallAccessPin:
+                            e.target.checked && !examForm.hallAccessPin
+                              ? generateHallAccessPin()
+                              : examForm.hallAccessPin
+                        })
+                      }
+                      className="rounded text-amber-700"
+                    />
+                    <KeyRound className="w-3.5 h-3.5 text-amber-700" />
+                    <span>Require Hall Invigilator Access PIN</span>
+                  </label>
+
+                  <label className="flex items-center gap-2 cursor-pointer text-xs font-bold text-emerald-950">
+                    <input
+                      type="checkbox"
+                      checked={examForm.enforceSingleDevice !== false}
+                      onChange={(e) => setExamForm({ ...examForm, enforceSingleDevice: e.target.checked })}
+                      className="rounded text-emerald-700"
+                    />
+                    <Lock className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>Single-Device Session Lock</span>
+                  </label>
+                </div>
+
+                {examForm.requireHallPin && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <input
+                      type="text"
+                      maxLength={12}
+                      value={examForm.hallAccessPin || ''}
+                      onChange={(e) => setExamForm({ ...examForm, hallAccessPin: e.target.value.toUpperCase() })}
+                      placeholder="e.g. 483920"
+                      className="flex-1 px-3 py-1.5 text-xs font-mono font-black tracking-widest bg-white border border-amber-300 rounded-lg uppercase"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setExamForm({ ...examForm, hallAccessPin: generateHallAccessPin() })}
+                      className="px-3 py-1.5 text-[11px] font-bold bg-amber-200 hover:bg-amber-300 text-amber-950 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Generate PIN</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
                 <button
                   type="button"
@@ -3290,11 +3527,50 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           <div className="bg-white rounded-2xl max-w-xl w-full shadow-2xl border border-slate-200 overflow-hidden my-8">
             <div className="bg-slate-900 text-white px-6 py-4 flex items-center justify-between">
               <h3 className="font-bold text-sm">
-                {editingQuestionId ? 'Edit Question' : 'Add Multiple-Choice Question'}
+                {editingQuestionId
+                  ? 'Edit Examination Question'
+                  : questionForm.questionType === 'theory'
+                  ? 'Add Theory / Essay Question'
+                  : 'Add Multiple-Choice Question'}
               </h3>
               <button onClick={() => setShowAddQuestionModal(false)} className="text-slate-400 hover:text-white">✕</button>
             </div>
-            <form onSubmit={handleSaveQuestion} className="p-6 space-y-3 text-xs">
+            <form onSubmit={handleSaveQuestion} className="p-6 space-y-3 text-xs max-h-[82vh] overflow-y-auto">
+              {/* Question Type Switcher */}
+              <div className="p-2.5 rounded-xl bg-indigo-50/70 border border-indigo-200 flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-indigo-950">Question Format:</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setQuestionForm({ ...questionForm, questionType: 'mcq' })}
+                    className={`px-3 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                      questionForm.questionType !== 'theory'
+                        ? 'bg-blue-900 text-white shadow-xs'
+                        : 'bg-white text-slate-700 border border-slate-300'
+                    }`}
+                  >
+                    Objective (A–D)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setQuestionForm({
+                        ...questionForm,
+                        questionType: 'theory',
+                        maxMarks: questionForm.maxMarks || 10
+                      })
+                    }
+                    className={`px-3 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                      questionForm.questionType === 'theory'
+                        ? 'bg-indigo-700 text-white shadow-xs'
+                        : 'bg-white text-slate-700 border border-slate-300'
+                    }`}
+                  >
+                    Theory / Essay
+                  </button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-4 gap-3">
                 <div>
                   <label className="block font-bold text-slate-700 mb-1">Question #</label>
@@ -3317,19 +3593,33 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                     className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs"
                   />
                 </div>
-                <div>
-                  <label className="block font-bold text-slate-700 mb-1">Key</label>
-                  <select
-                    value={questionForm.correctOption}
-                    onChange={(e) => setQuestionForm({ ...questionForm, correctOption: e.target.value as any })}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-bold text-emerald-800 bg-emerald-50"
-                  >
-                    <option value="A">A</option>
-                    <option value="B">B</option>
-                    <option value="C">C</option>
-                    <option value="D">D</option>
-                  </select>
-                </div>
+                {questionForm.questionType === 'theory' ? (
+                  <div>
+                    <label className="block font-bold text-indigo-900 mb-1">Max Marks</label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="100"
+                      value={questionForm.maxMarks ?? 10}
+                      onChange={(e) => setQuestionForm({ ...questionForm, maxMarks: Math.max(1, Number(e.target.value) || 10) })}
+                      className="w-full px-3 py-2 border border-indigo-300 rounded-lg text-xs font-mono font-bold text-indigo-900 bg-indigo-50"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">Key</label>
+                    <select
+                      value={questionForm.correctOption}
+                      onChange={(e) => setQuestionForm({ ...questionForm, correctOption: e.target.value as any })}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-xs font-bold text-emerald-800 bg-emerald-50"
+                    >
+                      <option value="A">A</option>
+                      <option value="B">B</option>
+                      <option value="C">C</option>
+                      <option value="D">D</option>
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -3418,48 +3708,63 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 )}
               </div>
 
-              <div className="space-y-2">
-                <div>
-                  <label className="block font-semibold text-slate-600 mb-0.5">Option A</label>
-                  <input
-                    type="text"
-                    required
-                    value={questionForm.optionA}
-                    onChange={(e) => setQuestionForm({ ...questionForm, optionA: e.target.value })}
-                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
+              {questionForm.questionType === 'theory' ? (
+                <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
+                  <label className="block font-bold text-indigo-950">
+                    Marking Scheme / Expected Key Points (Optional Guide for Graders)
+                  </label>
+                  <textarea
+                    rows={3}
+                    placeholder="Outline the expected definitions, formulas, or key points (e.g., 2 marks per stated law, 4 marks for worked example)..."
+                    value={questionForm.markingScheme || ''}
+                    onChange={(e) => setQuestionForm({ ...questionForm, markingScheme: e.target.value })}
+                    className="w-full px-3 py-2 bg-white border border-indigo-200 rounded-lg text-xs"
                   />
                 </div>
-                <div>
-                  <label className="block font-semibold text-slate-600 mb-0.5">Option B</label>
-                  <input
-                    type="text"
-                    required
-                    value={questionForm.optionB}
-                    onChange={(e) => setQuestionForm({ ...questionForm, optionB: e.target.value })}
-                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
-                  />
+              ) : (
+                <div className="space-y-2">
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-0.5">Option A</label>
+                    <input
+                      type="text"
+                      required
+                      value={questionForm.optionA}
+                      onChange={(e) => setQuestionForm({ ...questionForm, optionA: e.target.value })}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-0.5">Option B</label>
+                    <input
+                      type="text"
+                      required
+                      value={questionForm.optionB}
+                      onChange={(e) => setQuestionForm({ ...questionForm, optionB: e.target.value })}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-0.5">Option C</label>
+                    <input
+                      type="text"
+                      required
+                      value={questionForm.optionC}
+                      onChange={(e) => setQuestionForm({ ...questionForm, optionC: e.target.value })}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-600 mb-0.5">Option D</label>
+                    <input
+                      type="text"
+                      required
+                      value={questionForm.optionD}
+                      onChange={(e) => setQuestionForm({ ...questionForm, optionD: e.target.value })}
+                      className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block font-semibold text-slate-600 mb-0.5">Option C</label>
-                  <input
-                    type="text"
-                    required
-                    value={questionForm.optionC}
-                    onChange={(e) => setQuestionForm({ ...questionForm, optionC: e.target.value })}
-                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-600 mb-0.5">Option D</label>
-                  <input
-                    type="text"
-                    required
-                    value={questionForm.optionD}
-                    onChange={(e) => setQuestionForm({ ...questionForm, optionD: e.target.value })}
-                    className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs"
-                  />
-                </div>
-              </div>
+              )}
 
               <div>
                 <label className="block font-bold text-slate-700 mb-1">Academic Explanation (Optional)</label>
@@ -4188,6 +4493,22 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           exam={timerResetModalExam}
           students={students}
           onTimerRestarted={loadAllData}
+        />
+      )}
+
+      {/* THEORY / ESSAY MARKING QUEUE MODAL */}
+      {showTheoryMarkingModal && (
+        <TheoryMarkingQueueModal
+          isOpen={showTheoryMarkingModal}
+          onClose={() => {
+            setShowTheoryMarkingModal(false);
+            setTheoryInitialSubmission(null);
+          }}
+          submissions={authorizedSubmissions}
+          initialSubmission={theoryInitialSubmission}
+          graderName={activeStaff?.fullName || teacherEmail}
+          onGraded={() => loadAllData()}
+          showNotification={showToast}
         />
       )}
 

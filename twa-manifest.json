@@ -1,0 +1,61 @@
+{
+  "packageId": "com.honeysworld.cbtportal",
+  "host": "ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app",
+  "name": "Honey's World High School CBT Portal",
+  "launcherName": "HWHS CBT",
+  "display": "standalone",
+  "themeColor": "#0F172A",
+  "themeColorDark": "#0F172A",
+  "navigationColor": "#0F172A",
+  "navigationColorDark": "#0F172A",
+  "navigationDividerColor": "#1E293B",
+  "navigationDividerColorDark": "#1E293B",
+  "backgroundColor": "#FFFFFF",
+  "enableNotifications": true,
+  "startUrl": "/",
+  "iconUrl": "https://ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app/pwa-512x512.png",
+  "maskableIconUrl": "https://ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app/pwa-maskable-512x512.png",
+  "monochromeIconUrl": "https://ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app/pwa-192x192.png",
+  "splashScreenFadeOutDuration": 300,
+  "signingKey": {
+    "path": "./android.keystore",
+    "alias": "hwhs-release-key"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [
+    {
+      "name": "Student Portal",
+      "shortName": "Students",
+      "url": "https://ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app/student/login",
+      "chosenIconUrl": "https://ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app/pwa-192x192.png"
+    },
+    {
+      "name": "Staff & Teacher Portal",
+      "shortName": "Teachers",
+      "url": "https://ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app/teacher/login",
+      "chosenIconUrl": "https://ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app/pwa-192x192.png"
+    }
+  ],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {
+    "locationDelegation": {
+      "enabled": false
+    },
+    "playBilling": {
+      "enabled": false
+    }
+  },
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "fullScopeUrl": "https://ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app/",
+  "minSdkVersion": 21,
+  "orientation": "default",
+  "fingerprints": []
+}

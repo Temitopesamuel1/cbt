@@ -24,6 +24,7 @@ import {
   getDocsFromServer,
   query,
   where,
+  limit,
   deleteDoc,
   updateDoc,
   onSnapshot,
@@ -66,8 +67,23 @@ import {
   enrichSubmissionsWithOrdinals,
   buildCanonicalCaRecordId,
   hasTeacherEnteredSubjectScores,
-  calculateGrade
+  calculateGrade,
+  SecurityAuditLog,
+  ResultVerificationRecord,
+  AttendanceRecord,
+  ClassTimetable,
+  FeeRecord,
+  FeePaymentEntry
 } from '../types/cbt';
+import {
+  hashSecret,
+  verifySecret,
+  isHashedSecret,
+  checkLoginRateLimit,
+  recordFailedLoginAttempt,
+  clearLoginRateLimit,
+  getDeviceSummary
+} from '../utils/security';
 import {
   DEFAULT_SCHOOL_CLASSES,
   DEFAULT_SUBJECTS,
@@ -173,11 +189,14 @@ export async function testConnection(): Promise<boolean> {
     return false;
   }
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await Promise.race([
+      getDocFromServer(doc(db, 'test', 'connection')),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('connection timeout')), 5000))
+    ]);
     return true;
   } catch (error) {
     const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('client is offline') || msg.includes('unavailable') || msg.includes('respond')) {
+    if (msg.includes('client is offline') || msg.includes('unavailable') || msg.includes('respond') || msg.includes('timeout')) {
       console.warn('Firebase client operating with cached persistence while reconnecting.');
       return false;
     }
@@ -341,12 +360,15 @@ export async function saveAdmin(admin: AdminUser): Promise<AdminUser> {
   pendingAdminDeletes.delete(adminId);
   removeTombstone(DELETED_ADMINS_KEY, adminId);
 
+  const rawPasscode = (admin.passcode || 'admin2025').trim();
+  const hashedPasscode = rawPasscode ? await hashSecret(rawPasscode) : '';
+
   const dataToSave = sanitizeFirestoreData<AdminUser>({
     ...admin,
     id: adminId,
     email: cleanEmail,
     phoneNumber: admin.phoneNumber || '',
-    passcode: admin.passcode || 'admin2025',
+    passcode: hashedPasscode,
     updatedAt: new Date().toISOString()
   });
 
@@ -499,7 +521,7 @@ export function subscribeAdmins(callback: (admins: AdminUser[]) => void): () => 
 export async function verifyAdminLogin(
   email: string,
   passcode: string
-): Promise<{ success: boolean; admin?: AdminUser; error?: string }> {
+): Promise<{ success: boolean; admin?: AdminUser; error?: string; lockedSeconds?: number }> {
   const cleanEmail = email.trim().toLowerCase();
   const cleanPasscode = passcode.trim();
 
@@ -508,6 +530,16 @@ export async function verifyAdminLogin(
   }
   if (!cleanPasscode) {
     return { success: false, error: 'Please enter your administrative Security Key / Password.' };
+  }
+
+  const rateKey = `admin:${cleanEmail}`;
+  const limitStatus = checkLoginRateLimit(rateKey);
+  if (!limitStatus.allowed) {
+    return {
+      success: false,
+      lockedSeconds: limitStatus.remainingSeconds,
+      error: `Too many failed administrator sign-in attempts. Security lockout active for ${limitStatus.remainingSeconds} seconds.`
+    };
   }
 
   // Fetch all admins
@@ -526,35 +558,177 @@ export async function verifyAdminLogin(
   const matched = admins.find(a => a.email.toLowerCase() === cleanEmail);
 
   if (!matched) {
+    const attempt = recordFailedLoginAttempt(rateKey);
+    void recordSecurityAuditLog({
+      actorId: cleanEmail,
+      actorName: cleanEmail,
+      actorRole: 'anonymous',
+      action: 'Admin Login Rejected',
+      category: 'auth',
+      severity: attempt.locked ? 'critical' : 'warning',
+      targetLabel: cleanEmail,
+      details: `Unrecognized administrator email "${cleanEmail}" attempted console sign-in.`
+    });
     return {
       success: false,
+      lockedSeconds: attempt.locked ? attempt.remainingSeconds : undefined,
       error: `Access Denied: "${cleanEmail}" is not recognized as an authorized Administrator. Only administrators configured by the Chief Super Admin (fathertemitope@gmail.com) may access this console.`
     };
   }
 
   if (matched.status === 'suspended') {
+    void recordSecurityAuditLog({
+      actorId: matched.id,
+      actorName: matched.fullName,
+      actorRole: matched.role === 'super_admin' ? 'super_admin' : 'admin',
+      action: 'Suspended Admin Blocked',
+      category: 'auth',
+      severity: 'warning',
+      targetLabel: matched.email,
+      details: `Suspended administrator ${matched.fullName} (${cleanEmail}) attempted login.`
+    });
     return {
       success: false,
       error: `Access Suspended: The administrator account for "${matched.fullName}" (${cleanEmail}) has been suspended. Please contact the Chief Super Administrator.`
     };
   }
 
-  // Check password
-  if (matched.passcode && matched.passcode !== cleanPasscode) {
-    return {
-      success: false,
-      error: 'Invalid Administrative Security Key / Password. Please check your credentials.'
-    };
+  // Check hashed or legacy password
+  if (matched.passcode) {
+    const check = await verifySecret(cleanPasscode, matched.passcode);
+    if (!check.valid) {
+      const attempt = recordFailedLoginAttempt(rateKey);
+      void recordSecurityAuditLog({
+        actorId: matched.id,
+        actorName: matched.fullName,
+        actorRole: matched.role === 'super_admin' ? 'super_admin' : 'admin',
+        action: 'Invalid Admin Security Key',
+        category: 'auth',
+        severity: attempt.locked ? 'critical' : 'warning',
+        targetLabel: matched.email,
+        details: `Invalid passcode attempt #${attempt.failures} for administrator ${matched.email}.`
+      });
+      return {
+        success: false,
+        lockedSeconds: attempt.locked ? attempt.remainingSeconds : undefined,
+        error: attempt.locked
+          ? `Too many invalid attempts. Account sign-in temporarily locked for ${attempt.remainingSeconds} seconds.`
+          : 'Invalid Administrative Security Key / Password. Please check your credentials.'
+      };
+    }
   }
 
-  // Update last login
+  clearLoginRateLimit(rateKey);
+
+  // Update last login and transparently migrate legacy plaintext passcode to salted hash
+  const upgradedPasscode =
+    matched.passcode && !isHashedSecret(matched.passcode)
+      ? await hashSecret(cleanPasscode)
+      : matched.passcode;
+
   const updatedAdmin: AdminUser = {
     ...matched,
+    passcode: upgradedPasscode,
     lastLoginAt: new Date().toISOString()
   };
   saveAdmin(updatedAdmin).catch(() => {});
 
+  void recordSecurityAuditLog({
+    actorId: updatedAdmin.id,
+    actorName: updatedAdmin.fullName,
+    actorRole: updatedAdmin.role === 'super_admin' ? 'super_admin' : 'admin',
+    action: 'Admin Signed In',
+    category: 'auth',
+    severity: 'info',
+    targetLabel: updatedAdmin.email,
+    details: `${updatedAdmin.fullName} authenticated via Security Key.`
+  });
+
   return { success: true, admin: updatedAdmin };
+}
+
+export async function signInAdminWithGoogle(): Promise<{
+  success: boolean;
+  admin?: AdminUser;
+  error?: string;
+}> {
+  try {
+    googleProvider.setCustomParameters({ prompt: 'select_account' });
+    const cred = await signInWithPopup(auth, googleProvider);
+    const email = (cred.user.email || '').trim().toLowerCase();
+    if (!email || !cred.user.emailVerified) {
+      await fbSignOut(auth).catch(() => {});
+      return {
+        success: false,
+        error: 'Google account email must be verified before entering the Administration Console.'
+      };
+    }
+
+    let admins: AdminUser[] = [];
+    try {
+      admins = await fetchAdmins();
+    } catch {
+      admins = DEFAULT_ADMINS;
+    }
+    if (!admins.some(a => a.email.toLowerCase() === 'fathertemitope@gmail.com')) {
+      admins = [...DEFAULT_ADMINS, ...admins];
+    }
+
+    const matched = admins.find(a => a.email.toLowerCase() === email);
+    if (!matched) {
+      await fbSignOut(auth).catch(() => {});
+      void recordSecurityAuditLog({
+        actorId: email,
+        actorName: cred.user.displayName || email,
+        actorRole: 'anonymous',
+        action: 'Unauthorized Google Admin Attempt',
+        category: 'auth',
+        severity: 'warning',
+        targetLabel: email,
+        details: `Google account "${email}" is not registered on the institutional admin list.`
+      });
+      return {
+        success: false,
+        error: `Google account "${email}" is not authorized as an Administrator.`
+      };
+    }
+
+    if (matched.status === 'suspended') {
+      await fbSignOut(auth).catch(() => {});
+      return {
+        success: false,
+        error: `Administrator account "${matched.fullName}" is currently suspended.`
+      };
+    }
+
+    clearLoginRateLimit(`admin:${email}`);
+    const updatedAdmin: AdminUser = {
+      ...matched,
+      lastLoginAt: new Date().toISOString()
+    };
+    saveAdmin(updatedAdmin).catch(() => {});
+
+    void recordSecurityAuditLog({
+      actorId: updatedAdmin.id,
+      actorName: updatedAdmin.fullName,
+      actorRole: updatedAdmin.role === 'super_admin' ? 'super_admin' : 'admin',
+      action: 'Admin Google OAuth Sign-In',
+      category: 'auth',
+      severity: 'info',
+      targetLabel: updatedAdmin.email,
+      details: `${updatedAdmin.fullName} signed in using verified Google Workspace authentication.`
+    });
+
+    return { success: true, admin: updatedAdmin };
+  } catch (err: any) {
+    if (err?.code === 'auth/popup-closed-by-user') {
+      return { success: false, error: 'Google sign-in popup was closed before completion.' };
+    }
+    return {
+      success: false,
+      error: err?.message || 'Google sign-in could not complete. Verify popup permissions and retry.'
+    };
+  }
 }
 
 // =========================================================================
@@ -1135,9 +1309,15 @@ export async function saveStaffMember(staff: StaffMember): Promise<StaffMember> 
       ? staff.uniqueId.trim().toUpperCase()
       : generateStaffUniqueId();
 
+  const hashedPassword =
+    staff.password && staff.password.trim() !== ''
+      ? await hashSecret(staff.password.trim())
+      : staff.password;
+
   const cleanStaff = sanitizeFirestoreData<StaffMember>({
     ...staff,
     uniqueId: normalizedUniqueId,
+    password: hashedPassword,
     assignedSubjectIds: Array.isArray(staff.assignedSubjectIds) ? staff.assignedSubjectIds : [],
     assignedSubjectNames: Array.isArray(staff.assignedSubjectNames) ? staff.assignedSubjectNames : [],
     assignedClasses: Array.isArray(staff.assignedClasses) ? staff.assignedClasses : [],
@@ -1360,7 +1540,27 @@ export async function authenticateStaffWithCredentials(
     }
   }
 
+  const rateKey = `teacher:${cleanLower}`;
+  const rateState = checkLoginRateLimit(rateKey);
+  if (!rateState.allowed) {
+    return {
+      success: false,
+      error: `Too many failed faculty login attempts. Please wait ${rateState.remainingSeconds} seconds before retrying.`
+    };
+  }
+
   if (!matchedStaff) {
+    const attempt = recordFailedLoginAttempt(rateKey);
+    void recordSecurityAuditLog({
+      actorId: cleanLower,
+      actorName: trimmed,
+      actorRole: 'anonymous',
+      action: 'Teacher Login Not Found',
+      category: 'auth',
+      severity: attempt.locked ? 'critical' : 'warning',
+      targetLabel: trimmed,
+      details: `Unmatched staff login attempt for "${trimmed}".`
+    });
     return {
       success: false,
       error: `Access Denied: Staff ID or Email "${trimmed}" was not found in the faculty database. Please verify your credentials with the Administrator.`
@@ -1374,7 +1574,7 @@ export async function authenticateStaffWithCredentials(
     };
   }
 
-  // Password verification:
+  // Password verification (supports salted hash + auto-upgrades legacy plaintext):
   if (matchedStaff.password && matchedStaff.password.trim().length > 0) {
     if (!providedPassword || providedPassword.trim().length === 0) {
       return {
@@ -1383,15 +1583,57 @@ export async function authenticateStaffWithCredentials(
         error: 'Please enter your account password to verify your login.'
       };
     }
-    if (matchedStaff.password !== providedPassword.trim()) {
+    const check = await verifySecret(providedPassword.trim(), matchedStaff.password);
+    if (!check.valid) {
+      const attempt = recordFailedLoginAttempt(rateKey);
+      void recordSecurityAuditLog({
+        actorId: matchedStaff.uniqueId || matchedStaff.id,
+        actorName: matchedStaff.fullName,
+        actorRole: 'teacher',
+        action: 'Teacher Password Mismatch',
+        category: 'auth',
+        severity: attempt.locked ? 'critical' : 'warning',
+        targetLabel: matchedStaff.uniqueId,
+        details: `Failed password attempt #${attempt.failures} on faculty account ${matchedStaff.fullName}.`
+      });
       return {
         success: false,
         requiresPassword: true,
-        error: 'Incorrect security password. Please re-enter your password.'
+        error: attempt.locked
+          ? `Too many incorrect attempts. Sign-in temporarily locked for ${attempt.remainingSeconds} seconds.`
+          : 'Incorrect security password. Please re-enter your password.'
       };
     }
+    clearLoginRateLimit(rateKey);
+    if (check.needsMigration) {
+      const migrated = await hashSecret(providedPassword.trim());
+      updateTeacherProfile(matchedStaff.id, { password: migrated }).catch(() => {});
+      matchedStaff = { ...matchedStaff, password: migrated };
+    }
+    void recordSecurityAuditLog({
+      actorId: matchedStaff.uniqueId || matchedStaff.id,
+      actorName: matchedStaff.fullName,
+      actorRole: 'teacher',
+      action: 'Teacher Signed In',
+      category: 'auth',
+      severity: 'info',
+      targetLabel: matchedStaff.uniqueId,
+      details: `${matchedStaff.fullName} signed in with Staff ID/Email and Password.`
+    });
     return { success: true, staff: matchedStaff };
   }
+
+  clearLoginRateLimit(rateKey);
+  void recordSecurityAuditLog({
+    actorId: matchedStaff.uniqueId || matchedStaff.id,
+    actorName: matchedStaff.fullName,
+    actorRole: 'teacher',
+    action: 'Teacher First-Time Sign-In',
+    category: 'auth',
+    severity: 'info',
+    targetLabel: matchedStaff.uniqueId,
+    details: `${matchedStaff.fullName} signed in with Staff ID (${matchedStaff.uniqueId}); custom password not yet set.`
+  });
 
   // Teacher has no password set yet (first-time login)
   return {
@@ -1399,6 +1641,70 @@ export async function authenticateStaffWithCredentials(
     staff: matchedStaff,
     isFirstTime: true
   };
+}
+
+export async function signInTeacherWithGoogle(): Promise<StaffAuthResult> {
+  try {
+    googleProvider.setCustomParameters({ prompt: 'select_account' });
+    const cred = await signInWithPopup(auth, googleProvider);
+    const email = (cred.user.email || '').trim().toLowerCase();
+    if (!email || !cred.user.emailVerified) {
+      await fbSignOut(auth).catch(() => {});
+      return {
+        success: false,
+        error: 'Verified Google email address is required to access the Faculty Portal.'
+      };
+    }
+
+    const qEmail = query(collection(db, 'teachers'), where('email', '==', email));
+    const snap = await getDocsServerWithFallback(qEmail, 3000).catch(() => getDocs(qEmail));
+    let matched: StaffMember | null = null;
+    if (!snap.empty) {
+      const d = snap.docs[0];
+      matched = { ...(d.data() as StaffMember), id: d.id };
+    } else {
+      const staff = await fetchStaffMembers();
+      matched = staff.find(s => s.email.trim().toLowerCase() === email) || null;
+    }
+
+    if (!matched) {
+      await fbSignOut(auth).catch(() => {});
+      return {
+        success: false,
+        error: `Google account "${email}" is not linked to any active Faculty Staff profile.`
+      };
+    }
+
+    if (matched.status !== 'active') {
+      await fbSignOut(auth).catch(() => {});
+      return {
+        success: false,
+        error: `Faculty account "${matched.fullName}" is currently marked as ${matched.status}.`
+      };
+    }
+
+    clearLoginRateLimit(`teacher:${email}`);
+    void recordSecurityAuditLog({
+      actorId: matched.uniqueId || matched.id,
+      actorName: matched.fullName,
+      actorRole: 'teacher',
+      action: 'Teacher Google OAuth Sign-In',
+      category: 'auth',
+      severity: 'info',
+      targetLabel: matched.uniqueId,
+      details: `${matched.fullName} authenticated via Google Sign-In.`
+    });
+
+    return { success: true, staff: matched };
+  } catch (err: any) {
+    if (err?.code === 'auth/popup-closed-by-user') {
+      return { success: false, error: 'Google sign-in popup closed.' };
+    }
+    return {
+      success: false,
+      error: err?.message || 'Google Faculty Sign-In failed.'
+    };
+  }
 }
 
 // Legacy helper for direct ID lookup
@@ -1410,8 +1716,12 @@ export async function authenticateStaffByUniqueId(rawUniqueId: string): Promise<
 // Update teacher profile & password with immediate local + cross-tab + Firestore sync
 export async function updateTeacherProfile(staffId: string, updates: Partial<StaffMember>): Promise<StaffMember> {
   const path = `teachers/${staffId}`;
+  const nextUpdates: Partial<StaffMember> = { ...updates };
+  if (typeof nextUpdates.password === 'string' && nextUpdates.password.trim() !== '') {
+    nextUpdates.password = await hashSecret(nextUpdates.password.trim());
+  }
   const cleanUpdates = sanitizeFirestoreData<Partial<StaffMember>>({
-    ...updates,
+    ...nextUpdates,
     updatedAt: new Date().toISOString()
   });
 
@@ -3854,13 +4164,27 @@ export async function saveStudent(student: Student): Promise<Student> {
       ? student.accessCode.trim().toUpperCase()
       : generateStudentAccessCode();
 
+  const hashedStudentPassword =
+    student.password && student.password.trim() !== ''
+      ? await hashSecret(student.password.trim())
+      : '';
+
+  const hashedParentPin =
+    student.parentPin && student.parentPin.trim() !== ''
+      ? await hashSecret(student.parentPin.trim())
+      : '';
+
   const cleanStudent = sanitizeFirestoreData<Student>({
     ...student,
     accessCode,
     email: student.email ?? '',
-    password: student.password ?? '',
+    password: hashedStudentPassword,
     passportUrl: student.passportUrl ?? '',
     phoneNumber: student.phoneNumber ?? '',
+    parentName: student.parentName ?? '',
+    parentPhone: student.parentPhone ?? '',
+    parentEmail: (student.parentEmail ?? '').trim().toLowerCase(),
+    parentPin: hashedParentPin,
     withheldReason: student.withheldReason ?? '',
     bio: student.bio ?? '',
     department: student.department ?? '',
@@ -4244,11 +4568,11 @@ export async function ensureInitialSchoolData(): Promise<void> {
     }
 
     const [examSnap, staffSnap, classSnap, subjectSnap, studentSnap] = await Promise.all([
-      fetchCollectionAuthoritative('examinations', true),
-      fetchCollectionAuthoritative('teachers', true),
-      fetchCollectionAuthoritative('classes', true),
-      fetchCollectionAuthoritative('subjects', true),
-      fetchCollectionAuthoritative('students', true)
+      getDocs(query(collection(db, 'examinations'), limit(1))),
+      getDocs(query(collection(db, 'teachers'), limit(1))),
+      getDocs(query(collection(db, 'classes'), limit(1))),
+      getDocs(query(collection(db, 'subjects'), limit(1))),
+      getDocs(query(collection(db, 'students'), limit(1)))
     ]);
 
     const alreadyProvisioned =
@@ -4355,6 +4679,7 @@ export async function updateExamAttemptProgress(
   answers: Record<string, 'A' | 'B' | 'C' | 'D'>,
   flagged?: Record<string, boolean>,
   meta?: {
+    savedTheoryAnswers?: Record<string, string>;
     tabSwitchCount?: number;
     currentQuestionIndex?: number;
     answeredCount?: number;
@@ -4363,12 +4688,15 @@ export async function updateExamAttemptProgress(
     examTitle?: string;
     subjectName?: string;
     classGrade?: string;
+    activeDeviceSessionId?: string;
+    deviceLockLabel?: string;
   }
 ): Promise<void> {
   const now = new Date().toISOString();
   const payload = sanitizeFirestoreData({
     savedAnswers: answers,
     flaggedQuestions: flagged || {},
+    ...(meta?.savedTheoryAnswers !== undefined ? { savedTheoryAnswers: meta.savedTheoryAnswers } : {}),
     answeredCount: meta?.answeredCount ?? Object.keys(answers || {}).length,
     ...(meta?.tabSwitchCount !== undefined ? { tabSwitchCount: meta.tabSwitchCount } : {}),
     ...(meta?.currentQuestionIndex !== undefined ? { currentQuestionIndex: meta.currentQuestionIndex } : {}),
@@ -4377,6 +4705,8 @@ export async function updateExamAttemptProgress(
     ...(meta?.examTitle ? { examTitle: meta.examTitle } : {}),
     ...(meta?.subjectName ? { subjectName: meta.subjectName } : {}),
     ...(meta?.classGrade ? { classGrade: meta.classGrade } : {}),
+    ...(meta?.activeDeviceSessionId !== undefined ? { activeDeviceSessionId: meta.activeDeviceSessionId } : {}),
+    ...(meta?.deviceLockLabel !== undefined ? { deviceLockLabel: meta.deviceLockLabel } : {}),
     lastHeartbeatAt: now
   });
 
@@ -4484,6 +4814,29 @@ export async function forceSubmitExamAttempt(attemptId: string, reason = 'Force-
       bc.close();
     } catch {}
   }
+}
+
+export async function releaseExamDeviceLock(attemptId: string, actorName = 'Invigilator'): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const patch: Partial<ExamAttempt> = {
+    activeDeviceSessionId: '',
+    deviceLockLabel: '',
+    lastWarning: `Device lock released by ${actorName} (${new Date(nowIso).toLocaleTimeString()})`,
+    lastHeartbeatAt: nowIso
+  };
+  try {
+    const local = localStorage.getItem(`prime_cbt_attempt_${attemptId}`);
+    if (local) {
+      const parsed = JSON.parse(local);
+      localStorage.setItem(`prime_cbt_attempt_${attemptId}`, JSON.stringify({ ...parsed, ...patch }));
+    }
+  } catch {}
+
+  await commitFirestoreFast(
+    setDoc(doc(db, 'attempts', attemptId), sanitizeFirestoreData(patch), { merge: true }),
+    OperationType.WRITE,
+    `attempts/${attemptId}`
+  );
 }
 
 // In-memory submission cache + compact localStorage writer (prevents 5MB quota overflow & slow JSON serialization)
@@ -4702,6 +5055,12 @@ export async function syncCbtSubmissionToReportSheet(
 
   const targetComponent: CbtTargetComponent = resolveExamTargetComponent(resolvedExam, submission);
   const componentMax = getTargetComponentMax(targetComponent, caWeights);
+
+  // If theory/essay sections are still awaiting teacher marking, withhold broadsheet sync until graded
+  if (submission.gradingStatus === 'pending_theory') {
+    return { scaledExamScore: 0, examMax: componentMax, targetCaComponent: targetComponent };
+  }
+
   const scaledScore = Math.min(
     componentMax,
     Math.max(0, Math.round(((submission.percentage || 0) / 100) * componentMax))
@@ -6215,8 +6574,19 @@ export async function updateStudentProfile(
   pendingStudentDeletes.delete(studentId);
   removeTombstone(DELETED_STUDENTS_KEY, studentId);
 
+  const nextUpdates: Partial<Student> = { ...updates };
+  if (typeof nextUpdates.password === 'string' && nextUpdates.password.trim() !== '') {
+    nextUpdates.password = await hashSecret(nextUpdates.password.trim());
+  }
+  if (typeof nextUpdates.parentPin === 'string' && nextUpdates.parentPin.trim() !== '') {
+    nextUpdates.parentPin = await hashSecret(nextUpdates.parentPin.trim());
+  }
+  if (typeof nextUpdates.parentEmail === 'string') {
+    nextUpdates.parentEmail = nextUpdates.parentEmail.trim().toLowerCase();
+  }
+
   const cleanUpdates = sanitizeFirestoreData<Partial<Student>>({
-    ...updates,
+    ...nextUpdates,
     updatedAt: new Date().toISOString()
   });
 
@@ -6390,15 +6760,58 @@ export async function authenticateStudentWithCredentials(
     };
   }
 
+  const stuRateKey = `student:${cleanLower}`;
+  const stuRate = checkLoginRateLimit(stuRateKey);
+  if (!stuRate.allowed) {
+    return {
+      success: false,
+      error: `Too many failed student login attempts. Please wait ${stuRate.remainingSeconds} seconds before trying again.`
+    };
+  }
+
   const matched = resolution.student;
   if (matched) {
-    // Validate personal password if required (or if email login mode provided password)
+    // Validate personal password (supports salted hash + automatic legacy migration)
+    let needsHashUpgrade = false;
     if (isEmailInput) {
-      if (matched.password && (!password || password.trim() !== matched.password)) {
-        return { success: false, error: 'Incorrect personal security password. Please re-enter your password.' };
+      if (matched.password && matched.password.trim() !== '') {
+        if (!password || !password.trim()) {
+          return { success: false, error: 'Please enter your personal security password.' };
+        }
+        const check = await verifySecret(password.trim(), matched.password);
+        if (!check.valid) {
+          const attempt = recordFailedLoginAttempt(stuRateKey);
+          void recordSecurityAuditLog({
+            actorId: matched.id,
+            actorName: matched.fullName,
+            actorRole: 'student',
+            action: 'Student Password Failed',
+            category: 'auth',
+            severity: attempt.locked ? 'critical' : 'warning',
+            targetLabel: matched.admissionNumber,
+            details: `Failed email login attempt #${attempt.failures} for ${matched.fullName}.`
+          });
+          return {
+            success: false,
+            error: attempt.locked
+              ? `Too many wrong passwords. Sign-in locked for ${attempt.remainingSeconds} seconds.`
+              : 'Incorrect personal security password. Please re-enter your password.'
+          };
+        }
+        needsHashUpgrade = check.needsMigration;
       }
-    } else if (matched.password && password && password.trim() !== matched.password) {
-      return { success: false, error: 'Invalid password. You have set a personal password for this account.' };
+    } else if (matched.password && password && password.trim() !== '') {
+      const check = await verifySecret(password.trim(), matched.password);
+      if (!check.valid) {
+        const attempt = recordFailedLoginAttempt(stuRateKey);
+        return {
+          success: false,
+          error: attempt.locked
+            ? `Too many invalid attempts. Wait ${attempt.remainingSeconds} seconds.`
+            : 'Invalid password. You have set a personal password for this account.'
+        };
+      }
+      needsHashUpgrade = check.needsMigration;
     }
 
     // Authoritatively refresh the exact matched student document by ID before returning
@@ -6426,6 +6839,23 @@ export async function authenticateStudentWithCredentials(
         error: `Access Suspended: The student profile for ${finalStudent.fullName} is currently inactive.`
       };
     }
+
+    clearLoginRateLimit(stuRateKey);
+
+    if (needsHashUpgrade && password) {
+      updateStudentProfile(finalStudent.id, { password: password.trim() }).catch(() => {});
+    }
+
+    void recordSecurityAuditLog({
+      actorId: finalStudent.id,
+      actorName: finalStudent.fullName,
+      actorRole: 'student',
+      action: 'Student Signed In',
+      category: 'auth',
+      severity: 'info',
+      targetLabel: `${finalStudent.classGrade} · ${finalStudent.admissionNumber}`,
+      details: `${finalStudent.fullName} authenticated via ${isEmailInput ? 'Connected Email' : 'Passcode/Admission ID'}.`
+    });
 
     return { success: true, student: finalStudent };
   }
@@ -6775,4 +7205,1077 @@ export async function fetchClassTermReports(
 
   return Object.values(mergedMap);
 }
+
+// =========================================================================
+// Security Audit Logs, Passkey Unlock, Session Revocation & QR Verification
+// =========================================================================
+const LOCAL_AUDIT_LOGS_KEY = 'hwhs_security_audit_logs_v1';
+
+export async function recordSecurityAuditLog(
+  entry: Omit<SecurityAuditLog, 'id' | 'timestamp' | 'deviceSummary'> & {
+    deviceSummary?: string;
+  }
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const id = `audit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const payload = sanitizeFirestoreData<SecurityAuditLog>({
+    id,
+    actorId: (entry.actorId || 'system').slice(0, 140),
+    actorName: (entry.actorName || 'System').slice(0, 140),
+    actorRole: entry.actorRole,
+    action: (entry.action || 'Event').slice(0, 120),
+    category: entry.category,
+    severity: entry.severity,
+    targetLabel: entry.targetLabel ? entry.targetLabel.slice(0, 160) : '',
+    details: (entry.details || '').slice(0, 600),
+    deviceSummary: (entry.deviceSummary || getDeviceSummary()).slice(0, 120),
+    timestamp: nowIso
+  });
+
+  try {
+    const raw = localStorage.getItem(LOCAL_AUDIT_LOGS_KEY);
+    const list: SecurityAuditLog[] = raw ? JSON.parse(raw) : [];
+    const next = [payload, ...list].slice(0, 120);
+    localStorage.setItem(LOCAL_AUDIT_LOGS_KEY, JSON.stringify(next));
+    window.dispatchEvent(new CustomEvent('auditLogsUpdated'));
+  } catch {}
+
+  try {
+    await commitFirestoreFast(
+      setDoc(doc(db, 'security_audit_logs', id), payload),
+      OperationType.CREATE,
+      `security_audit_logs/${id}`,
+      2500
+    );
+  } catch {}
+}
+
+export async function fetchSecurityAuditLogs(): Promise<SecurityAuditLog[]> {
+  let localLogs: SecurityAuditLog[] = [];
+  try {
+    const raw = localStorage.getItem(LOCAL_AUDIT_LOGS_KEY);
+    if (raw) localLogs = JSON.parse(raw);
+  } catch {}
+
+  try {
+    const snap = await getDocsServerWithFallback(collection(db, 'security_audit_logs'), 3500);
+    const map = new Map<string, SecurityAuditLog>();
+    localLogs.forEach(l => map.set(l.id, l));
+    snap.forEach(d => {
+      map.set(d.id, { id: d.id, ...d.data() } as SecurityAuditLog);
+    });
+    const sorted = Array.from(map.values())
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+      .slice(0, 150);
+    try {
+      localStorage.setItem(LOCAL_AUDIT_LOGS_KEY, JSON.stringify(sorted));
+    } catch {}
+    return sorted;
+  } catch {
+    return localLogs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  }
+}
+
+export function subscribeSecurityAuditLogs(callback: (logs: SecurityAuditLog[]) => void): () => void {
+  const emitLocal = () => {
+    try {
+      const raw = localStorage.getItem(LOCAL_AUDIT_LOGS_KEY);
+      if (raw) {
+        const list = (JSON.parse(raw) as SecurityAuditLog[]).sort(
+          (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+        );
+        callback(list);
+      }
+    } catch {}
+  };
+  emitLocal();
+
+  let unsub: (() => void) | null = null;
+  try {
+    unsub = onSnapshot(
+      collection(db, 'security_audit_logs'),
+      snap => {
+        const map = new Map<string, SecurityAuditLog>();
+        snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as SecurityAuditLog));
+        try {
+          const raw = localStorage.getItem(LOCAL_AUDIT_LOGS_KEY);
+          if (raw) {
+            (JSON.parse(raw) as SecurityAuditLog[]).forEach(l => {
+              if (!map.has(l.id)) map.set(l.id, l);
+            });
+          }
+        } catch {}
+        const sorted = Array.from(map.values())
+          .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+          .slice(0, 150);
+        try {
+          localStorage.setItem(LOCAL_AUDIT_LOGS_KEY, JSON.stringify(sorted));
+        } catch {}
+        callback(sorted);
+      },
+      () => {}
+    );
+  } catch {}
+
+  const onLocal = () => emitLocal();
+  window.addEventListener('auditLogsUpdated', onLocal);
+  return () => {
+    if (unsub) unsub();
+    window.removeEventListener('auditLogsUpdated', onLocal);
+  };
+}
+
+export async function revokeUserSessions(
+  targetType: 'admin' | 'teacher' | 'student',
+  userId: string,
+  actorEmail: string,
+  targetLabel?: string
+): Promise<string> {
+  const revokedAt = new Date().toISOString();
+  if (targetType === 'admin') {
+    await commitFirestoreFast(
+      setDoc(doc(db, 'admins', userId), { sessionRevokedBefore: revokedAt, updatedAt: revokedAt }, { merge: true }),
+      OperationType.UPDATE,
+      `admins/${userId}`
+    );
+  } else if (targetType === 'teacher') {
+    await updateTeacherProfile(userId, { sessionRevokedBefore: revokedAt });
+  } else {
+    await updateStudentProfile(userId, { sessionRevokedBefore: revokedAt });
+  }
+
+  await recordSecurityAuditLog({
+    actorId: actorEmail,
+    actorName: actorEmail,
+    actorRole: 'super_admin',
+    action: 'Remote Sessions Revoked',
+    category: 'admin_policy',
+    severity: 'warning',
+    targetLabel: targetLabel || userId,
+    details: `Active browser sessions revoked for ${targetType} (${targetLabel || userId}). Users must re-authenticate.`
+  });
+  return revokedAt;
+}
+
+export async function authenticateByVerifiedPasskey(
+  portal: 'admin' | 'teacher' | 'student' | 'parent',
+  userId: string
+): Promise<{
+  success: boolean;
+  admin?: AdminUser;
+  staff?: StaffMember;
+  student?: Student;
+  error?: string;
+}> {
+  try {
+    if (portal === 'admin') {
+      const admins = await fetchAdmins();
+      const matched = admins.find(a => a.id === userId || a.email.toLowerCase() === userId.toLowerCase());
+      if (!matched || matched.status !== 'active') {
+        return { success: false, error: 'Administrator account is unavailable or suspended.' };
+      }
+      void recordSecurityAuditLog({
+        actorId: matched.id,
+        actorName: matched.fullName,
+        actorRole: matched.role === 'super_admin' ? 'super_admin' : 'admin',
+        action: 'Admin Biometric Passkey Sign-In',
+        category: 'auth',
+        severity: 'info',
+        targetLabel: matched.email,
+        details: `${matched.fullName} unlocked console with device biometric passkey.`
+      });
+      return { success: true, admin: matched };
+    }
+
+    if (portal === 'teacher') {
+      const snap = await getDocServerWithFallback(doc(db, 'teachers', userId), 2500);
+      const staffList = snap.exists()
+        ? [{ id: snap.id, ...snap.data() } as StaffMember]
+        : await fetchStaffMembers();
+      const matched = staffList.find(s => s.id === userId);
+      if (!matched || matched.status !== 'active') {
+        return { success: false, error: 'Faculty account is unavailable or suspended.' };
+      }
+      void recordSecurityAuditLog({
+        actorId: matched.uniqueId || matched.id,
+        actorName: matched.fullName,
+        actorRole: 'teacher',
+        action: 'Teacher Biometric Passkey Sign-In',
+        category: 'auth',
+        severity: 'info',
+        targetLabel: matched.uniqueId,
+        details: `${matched.fullName} unlocked faculty portal with device biometric passkey.`
+      });
+      return { success: true, staff: matched };
+    }
+
+    const stuSnap = await getDocServerWithFallback(doc(db, 'students', userId), 2500);
+    const students = stuSnap.exists()
+      ? [{ id: stuSnap.id, ...stuSnap.data() } as Student]
+      : await fetchStudents();
+    const matched = students.find(s => s.id === userId);
+    if (!matched || matched.status === 'suspended') {
+      return {
+        success: false,
+        error: portal === 'parent' ? 'Ward profile is unavailable or suspended.' : 'Student account is unavailable or inactive.'
+      };
+    }
+    void recordSecurityAuditLog({
+      actorId: matched.id,
+      actorName: portal === 'parent' ? matched.parentName || `Guardian (${matched.fullName})` : matched.fullName,
+      actorRole: portal === 'parent' ? 'parent' : 'student',
+      action: portal === 'parent' ? 'Parent Biometric Passkey Sign-In' : 'Student Biometric Passkey Sign-In',
+      category: 'auth',
+      severity: 'info',
+      targetLabel: matched.admissionNumber,
+      details:
+        portal === 'parent'
+          ? `Guardian unlocked ward monitor for ${matched.fullName} with device biometric passkey.`
+          : `${matched.fullName} signed in using device biometric passkey.`
+    });
+    return { success: true, student: matched };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Passkey session lookup failed.' };
+  }
+}
+
+export async function publishResultVerificationRecord(record: ResultVerificationRecord): Promise<void> {
+  const payload = sanitizeFirestoreData<ResultVerificationRecord>({
+    ...record,
+    updatedAt: new Date().toISOString()
+  });
+  try {
+    localStorage.setItem(`hwhs_res_ver_${payload.id}`, JSON.stringify(payload));
+  } catch {}
+  await commitFirestoreFast(
+    setDoc(doc(db, 'result_verifications', payload.id), payload, { merge: true }),
+    OperationType.WRITE,
+    `result_verifications/${payload.id}`,
+    2500
+  );
+}
+
+export async function fetchResultVerificationRecord(
+  verificationId: string
+): Promise<ResultVerificationRecord | null> {
+  try {
+    const snap = await getDocServerWithFallback(doc(db, 'result_verifications', verificationId), 3500);
+    if (snap.exists()) {
+      return { id: snap.id, ...snap.data() } as ResultVerificationRecord;
+    }
+  } catch {}
+  try {
+    const raw = localStorage.getItem(`hwhs_res_ver_${verificationId}`);
+    return raw ? (JSON.parse(raw) as ResultVerificationRecord) : null;
+  } catch {
+    return null;
+  }
+}
+
+// =========================================================================
+// Feature #3: Theory / Essay Marking Queue Grading Service
+// =========================================================================
+export async function gradeSubmissionTheoryScores(
+  submissionId: string,
+  grades: Record<string, { score: number; feedback?: string }>,
+  graderName: string
+): Promise<Submission | null> {
+  let existing: Submission | null = await fetchSubmissionById(submissionId);
+  if (!existing) {
+    existing = readLocalSubmissionsList().find(s => s.id === submissionId) || null;
+  }
+  if (!existing) return null;
+
+  const nowIso = new Date().toISOString();
+  let objectiveScore = existing.objectiveScore ?? 0;
+  let objectiveMax = existing.objectiveMax ?? 0;
+  let theoryScore = 0;
+  let theoryMax = 0;
+
+  // Fallback recompute objective breakdown if missing on older submission shape
+  const hasBreakdown = existing.objectiveMax !== undefined;
+  if (!hasBreakdown && Array.isArray(existing.detailedResults)) {
+    objectiveScore = 0;
+    objectiveMax = 0;
+  }
+
+  const nextDetails = (existing.detailedResults || []).map((item, idx) => {
+    const itemKey = item.questionId || `q_${item.questionNumber || idx + 1}`;
+    const isTheory = item.questionType === 'theory';
+    if (!isTheory) {
+      if (!hasBreakdown) {
+        objectiveMax += 1;
+        if (item.isCorrect) objectiveScore += 1;
+      }
+      return item;
+    }
+
+    const qMax = Math.max(1, Number(item.maxMarks) || 10);
+    theoryMax += qMax;
+    const entry = grades[itemKey] || grades[String(item.questionNumber)];
+    const awarded = entry
+      ? Math.min(qMax, Math.max(0, Number(entry.score) || 0))
+      : Math.min(qMax, Math.max(0, Number(item.awardedMarks) || 0));
+    const feedback = entry?.feedback !== undefined ? entry.feedback.trim() : item.teacherFeedback || '';
+
+    theoryScore += awarded;
+    return {
+      ...item,
+      awardedMarks: awarded,
+      teacherFeedback: feedback,
+      isCorrect: awarded >= Math.ceil(qMax * 0.5)
+    };
+  });
+
+  const finalObjMax = Math.max(0, objectiveMax);
+  const finalObjScore = Math.max(0, objectiveScore);
+  const combinedTotal = Math.max(1, finalObjMax + theoryMax);
+  const combinedScore = Math.min(combinedTotal, Math.max(0, finalObjScore + theoryScore));
+  const combinedPercentage = Math.min(100, Math.max(0, Math.round((combinedScore / combinedTotal) * 100)));
+
+  const updated: Submission = sanitizeFirestoreData<Submission>({
+    ...existing,
+    id: submissionId,
+    detailedResults: nextDetails,
+    objectiveScore: finalObjScore,
+    objectiveMax: finalObjMax,
+    theoryScore,
+    theoryMax,
+    score: combinedScore,
+    totalQuestions: combinedTotal,
+    percentage: combinedPercentage,
+    gradingStatus: 'fully_graded',
+    gradedBy: graderName,
+    gradedAt: nowIso
+  });
+
+  pendingSubmissionSaves.set(submissionId, updated);
+  const localList = readLocalSubmissionsList();
+  const idx = localList.findIndex(s => s.id === submissionId);
+  if (idx >= 0) {
+    localList[idx] = updated;
+  } else {
+    localList.unshift(updated);
+  }
+  writeLocalSubmissionsList(localList);
+  broadcastExamSync('SUBMISSIONS_UPDATED', { submissionId, examId: updated.examId });
+
+  await commitFirestoreFast(
+    setDoc(doc(db, 'submissions', submissionId), updated, { merge: true }),
+    OperationType.UPDATE,
+    `submissions/${submissionId}`,
+    3500
+  ).finally(() => {
+    pendingSubmissionSaves.delete(submissionId);
+  });
+
+  try {
+    await syncCbtSubmissionToReportSheet(updated);
+  } catch (err) {
+    console.warn('Broadsheet re-sync after theory grading warning:', err);
+  }
+
+  void recordSecurityAuditLog({
+    actorId: graderName,
+    actorName: graderName,
+    actorRole: 'teacher',
+    action: 'Theory / Essay CBT Script Graded',
+    category: 'grade_change',
+    severity: 'info',
+    targetLabel: `${updated.studentName} (${updated.subject})`,
+    details: `Theory marks (${theoryScore}/${theoryMax}) combined with MCQ (${finalObjScore}/${finalObjMax}) -> ${combinedPercentage}% synced to CA broadsheet.`
+  });
+
+  return updated;
+}
+
+// =========================================================================
+// Feature #4A: Digital Attendance Register Services
+// =========================================================================
+const LOCAL_ATTENDANCE_KEY = 'hwhs_attendance_records_v1';
+
+export function buildAttendanceRecordId(
+  date: string,
+  classGrade: string,
+  academicSession: string,
+  term: string
+): string {
+  const clean = (s: string) =>
+    (s || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9]/g, '_')
+      .replace(/_+/g, '_')
+      .slice(0, 40);
+  return `att_${clean(date)}_${clean(classGrade)}_${clean(academicSession)}_${clean(term)}`;
+}
+
+function readLocalAttendanceRecords(): AttendanceRecord[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_ATTENDANCE_KEY);
+    return raw ? (JSON.parse(raw) as AttendanceRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalAttendanceRecords(list: AttendanceRecord[]) {
+  try {
+    localStorage.setItem(LOCAL_ATTENDANCE_KEY, JSON.stringify(list));
+    window.dispatchEvent(new CustomEvent('attendanceUpdated'));
+  } catch {}
+}
+
+export async function fetchAttendanceRecords(
+  classGrade?: string,
+  academicSession?: string,
+  term?: string
+): Promise<AttendanceRecord[]> {
+  const map = new Map<string, AttendanceRecord>();
+  readLocalAttendanceRecords().forEach(r => map.set(r.id, r));
+
+  try {
+    const snap = await getDocsServerWithFallback(collection(db, 'attendance_records'), 3500);
+    snap.forEach(d => {
+      const rec = { id: d.id, ...d.data() } as AttendanceRecord;
+      map.set(d.id, rec);
+    });
+    writeLocalAttendanceRecords(Array.from(map.values()));
+  } catch {}
+
+  return Array.from(map.values())
+    .filter(r => {
+      if (classGrade && r.classGrade.trim().toUpperCase() !== classGrade.trim().toUpperCase()) return false;
+      if (academicSession && r.academicSession !== academicSession) return false;
+      if (term && r.term !== term) return false;
+      return true;
+    })
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+}
+
+export async function saveAttendanceRecord(record: AttendanceRecord): Promise<AttendanceRecord> {
+  const clean = sanitizeFirestoreData<AttendanceRecord>({
+    ...record,
+    id: record.id || buildAttendanceRecordId(record.date, record.classGrade, record.academicSession, record.term),
+    updatedAt: new Date().toISOString()
+  });
+
+  const local = readLocalAttendanceRecords();
+  const idx = local.findIndex(r => r.id === clean.id);
+  if (idx >= 0) local[idx] = clean;
+  else local.unshift(clean);
+  writeLocalAttendanceRecords(local);
+  broadcastEntitySync('attendanceUpdated', 'ATTENDANCE_UPDATED', { recordId: clean.id });
+
+  await commitFirestoreFast(
+    setDoc(doc(db, 'attendance_records', clean.id), clean, { merge: true }),
+    OperationType.WRITE,
+    `attendance_records/${clean.id}`,
+    3000
+  );
+  return clean;
+}
+
+export function subscribeAttendanceRecords(callback: (records: AttendanceRecord[]) => void): () => void {
+  callback(readLocalAttendanceRecords().sort((a, b) => (b.date || '').localeCompare(a.date || '')));
+  let unsub: (() => void) | null = null;
+  try {
+    unsub = onSnapshot(
+      collection(db, 'attendance_records'),
+      snap => {
+        const map = new Map<string, AttendanceRecord>();
+        snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as AttendanceRecord));
+        const list = Array.from(map.values()).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+        writeLocalAttendanceRecords(list);
+        callback(list);
+      },
+      () => {}
+    );
+  } catch {}
+
+  const onLocal = () =>
+    callback(readLocalAttendanceRecords().sort((a, b) => (b.date || '').localeCompare(a.date || '')));
+  window.addEventListener('attendanceUpdated', onLocal);
+  return () => {
+    if (unsub) unsub();
+    window.removeEventListener('attendanceUpdated', onLocal);
+  };
+}
+
+// =========================================================================
+// Feature #4B: Weekly Class Timetable Services
+// =========================================================================
+const LOCAL_TIMETABLES_KEY = 'hwhs_class_timetables_v1';
+
+export function buildTimetableId(classGrade: string, academicSession: string, term: string): string {
+  const clean = (s: string) =>
+    (s || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9]/g, '_')
+      .replace(/_+/g, '_')
+      .slice(0, 40);
+  return `tt_${clean(classGrade)}_${clean(academicSession)}_${clean(term)}`;
+}
+
+function readLocalTimetables(): ClassTimetable[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_TIMETABLES_KEY);
+    return raw ? (JSON.parse(raw) as ClassTimetable[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalTimetables(list: ClassTimetable[]) {
+  try {
+    localStorage.setItem(LOCAL_TIMETABLES_KEY, JSON.stringify(list));
+    window.dispatchEvent(new CustomEvent('timetablesUpdated'));
+  } catch {}
+}
+
+export async function fetchClassTimetables(
+  classGrade?: string,
+  academicSession?: string,
+  term?: string
+): Promise<ClassTimetable[]> {
+  const map = new Map<string, ClassTimetable>();
+  readLocalTimetables().forEach(t => map.set(t.id, t));
+  try {
+    const snap = await getDocsServerWithFallback(collection(db, 'class_timetables'), 3500);
+    snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as ClassTimetable));
+    writeLocalTimetables(Array.from(map.values()));
+  } catch {}
+
+  return Array.from(map.values()).filter(t => {
+    if (classGrade && t.classGrade.trim().toUpperCase() !== classGrade.trim().toUpperCase()) return false;
+    if (academicSession && t.academicSession !== academicSession) return false;
+    if (term && t.term !== term) return false;
+    return true;
+  });
+}
+
+export async function saveClassTimetable(timetable: ClassTimetable): Promise<ClassTimetable> {
+  const clean = sanitizeFirestoreData<ClassTimetable>({
+    ...timetable,
+    id: timetable.id || buildTimetableId(timetable.classGrade, timetable.academicSession, timetable.term),
+    updatedAt: new Date().toISOString()
+  });
+
+  const local = readLocalTimetables();
+  const idx = local.findIndex(t => t.id === clean.id);
+  if (idx >= 0) local[idx] = clean;
+  else local.push(clean);
+  writeLocalTimetables(local);
+  broadcastEntitySync('timetablesUpdated', 'TIMETABLES_UPDATED', { timetableId: clean.id });
+
+  await commitFirestoreFast(
+    setDoc(doc(db, 'class_timetables', clean.id), clean, { merge: true }),
+    OperationType.WRITE,
+    `class_timetables/${clean.id}`,
+    3000
+  );
+  return clean;
+}
+
+export function subscribeClassTimetables(callback: (timetables: ClassTimetable[]) => void): () => void {
+  callback(readLocalTimetables());
+  let unsub: (() => void) | null = null;
+  try {
+    unsub = onSnapshot(
+      collection(db, 'class_timetables'),
+      snap => {
+        const list: ClassTimetable[] = [];
+        snap.forEach(d => list.push({ id: d.id, ...d.data() } as ClassTimetable));
+        writeLocalTimetables(list);
+        callback(list);
+      },
+      () => {}
+    );
+  } catch {}
+  const onLocal = () => callback(readLocalTimetables());
+  window.addEventListener('timetablesUpdated', onLocal);
+  return () => {
+    if (unsub) unsub();
+    window.removeEventListener('timetablesUpdated', onLocal);
+  };
+}
+
+// =========================================================================
+// Feature #5: Bursary & School Fees Ledger Services
+// =========================================================================
+const LOCAL_FEES_KEY = 'hwhs_fee_records_v1';
+
+export function buildFeeRecordId(studentId: string, academicSession: string, term: string): string {
+  const clean = (s: string) =>
+    (s || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9]/g, '_')
+      .replace(/_+/g, '_')
+      .slice(0, 42);
+  return `fee_${clean(studentId)}_${clean(academicSession)}_${clean(term)}`;
+}
+
+function readLocalFeeRecords(): FeeRecord[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_FEES_KEY);
+    return raw ? (JSON.parse(raw) as FeeRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalFeeRecords(list: FeeRecord[]) {
+  try {
+    localStorage.setItem(LOCAL_FEES_KEY, JSON.stringify(list));
+    window.dispatchEvent(new CustomEvent('feeRecordsUpdated'));
+  } catch {}
+}
+
+export async function fetchFeeRecords(academicSession?: string, term?: string): Promise<FeeRecord[]> {
+  const map = new Map<string, FeeRecord>();
+  readLocalFeeRecords().forEach(r => map.set(r.id, r));
+  try {
+    const snap = await getDocsServerWithFallback(collection(db, 'fee_records'), 3500);
+    snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as FeeRecord));
+    writeLocalFeeRecords(Array.from(map.values()));
+  } catch {}
+
+  return Array.from(map.values())
+    .filter(r => {
+      if (academicSession && r.academicSession !== academicSession) return false;
+      if (term && r.term !== term) return false;
+      return true;
+    })
+    .sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
+}
+
+export async function saveFeeRecord(record: FeeRecord): Promise<FeeRecord> {
+  const tuition = Math.max(0, Number(record.tuitionAmount) || 0);
+  const other = Math.max(0, Number(record.otherFeesAmount) || 0);
+  const discount = Math.max(0, Number(record.discountAmount) || 0);
+  const totalBilled = Math.max(0, tuition + other - discount);
+  const history = Array.isArray(record.paymentHistory) ? record.paymentHistory : [];
+  const amountPaid =
+    history.length > 0
+      ? history.reduce((sum, p) => sum + Math.max(0, Number(p.amount) || 0), 0)
+      : Math.max(0, Number(record.amountPaid) || 0);
+  const balance = Math.max(0, totalBilled - amountPaid);
+  const status: FeeRecord['status'] =
+    record.status === 'waived' || (totalBilled === 0 && discount > 0)
+      ? 'waived'
+      : balance <= 0
+      ? 'paid'
+      : amountPaid > 0
+      ? 'partial'
+      : 'unpaid';
+
+  const clean = sanitizeFirestoreData<FeeRecord>({
+    ...record,
+    id: record.id || buildFeeRecordId(record.studentId, record.academicSession, record.term),
+    tuitionAmount: tuition,
+    otherFeesAmount: other,
+    discountAmount: discount,
+    totalBilled,
+    amountPaid,
+    balance,
+    status,
+    paymentHistory: history,
+    updatedAt: new Date().toISOString()
+  });
+
+  const local = readLocalFeeRecords();
+  const idx = local.findIndex(r => r.id === clean.id);
+  if (idx >= 0) local[idx] = clean;
+  else local.push(clean);
+  writeLocalFeeRecords(local);
+  broadcastEntitySync('feeRecordsUpdated', 'FEE_RECORDS_UPDATED', { feeId: clean.id });
+
+  await commitFirestoreFast(
+    setDoc(doc(db, 'fee_records', clean.id), clean, { merge: true }),
+    OperationType.WRITE,
+    `fee_records/${clean.id}`,
+    3000
+  );
+
+  // Sync optional bursary result-withhold rule automatically onto Student profile
+  if (clean.autoWithholdIfOwing !== undefined) {
+    try {
+      const shouldWithhold = Boolean(clean.autoWithholdIfOwing && clean.balance > 0 && clean.status !== 'waived');
+      await updateStudentProfile(clean.studentId, {
+        resultWithheld: shouldWithhold,
+        withheldReason: shouldWithhold ? 'Pending bursary fees clearance' : ''
+      });
+    } catch {}
+  }
+
+  return clean;
+}
+
+export async function recordFeePayment(
+  feeRecord: FeeRecord,
+  paymentInput: Omit<FeePaymentEntry, 'id' | 'receiptNumber' | 'paidAt' | 'recordedBy'>,
+  actorName: string
+): Promise<FeeRecord> {
+  const receiptSuffix = Math.random().toString(36).slice(2, 6).toUpperCase();
+  const datePart = new Date().toISOString().slice(2, 10).replace(/-/g, '');
+  const entry: FeePaymentEntry = {
+    id: `pay_${Date.now()}_${receiptSuffix.toLowerCase()}`,
+    receiptNumber: `HWHS-RCP-${datePart}-${receiptSuffix}`,
+    amount: Math.max(0, Number(paymentInput.amount) || 0),
+    method: paymentInput.method,
+    reference: (paymentInput.reference || '').trim(),
+    note: (paymentInput.note || '').trim(),
+    recordedBy: actorName,
+    paidAt: new Date().toISOString()
+  };
+
+  const nextHistory = [...(feeRecord.paymentHistory || []), entry];
+  const saved = await saveFeeRecord({
+    ...feeRecord,
+    paymentHistory: nextHistory,
+    updatedBy: actorName
+  });
+
+  void recordSecurityAuditLog({
+    actorId: actorName,
+    actorName,
+    actorRole: 'admin',
+    action: 'Bursary Fee Payment Recorded',
+    category: 'admin_policy',
+    severity: 'info',
+    targetLabel: `${saved.studentName} (${saved.admissionNumber})`,
+    details: `Recorded NGN ${entry.amount.toLocaleString()} (${entry.method}) · Receipt ${entry.receiptNumber}. Remaining balance: NGN ${saved.balance.toLocaleString()}.`
+  });
+
+  return saved;
+}
+
+export async function deleteFeeRecord(feeId: string): Promise<void> {
+  const next = readLocalFeeRecords().filter(r => r.id !== feeId);
+  writeLocalFeeRecords(next);
+  broadcastEntitySync('feeRecordsUpdated', 'FEE_RECORDS_UPDATED', { feeId, deleted: true });
+  try {
+    await commitFirestoreFast(deleteDoc(doc(db, 'fee_records', feeId)), OperationType.DELETE, `fee_records/${feeId}`);
+  } catch {}
+}
+
+export function subscribeFeeRecords(callback: (records: FeeRecord[]) => void): () => void {
+  callback(readLocalFeeRecords().sort((a, b) => (a.studentName || '').localeCompare(b.studentName || '')));
+  let unsub: (() => void) | null = null;
+  try {
+    unsub = onSnapshot(
+      collection(db, 'fee_records'),
+      snap => {
+        const list: FeeRecord[] = [];
+        snap.forEach(d => list.push({ id: d.id, ...d.data() } as FeeRecord));
+        list.sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
+        writeLocalFeeRecords(list);
+        callback(list);
+      },
+      () => {}
+    );
+  } catch {}
+  const onLocal = () =>
+    callback(readLocalFeeRecords().sort((a, b) => (a.studentName || '').localeCompare(b.studentName || '')));
+  window.addEventListener('feeRecordsUpdated', onLocal);
+  return () => {
+    if (unsub) unsub();
+    window.removeEventListener('feeRecordsUpdated', onLocal);
+  };
+}
+
+// =========================================================================
+// Feature #6: Parent / Guardian Portal Authentication Services
+// =========================================================================
+const normalizePhoneDigits = (raw?: string): string => (raw || '').replace(/\D+/g, '');
+
+export async function authenticateParentWithCredentials(
+  studentIdentifier: string,
+  guardianCredential: string
+): Promise<{ success: boolean; ward?: Student; wards?: Student[]; error?: string }> {
+  const cleanId = studentIdentifier.trim();
+  const cleanCred = guardianCredential.trim();
+  if (!cleanId) {
+    return { success: false, error: "Please enter your child's Admission Number or Student Passcode." };
+  }
+  if (!cleanCred) {
+    return { success: false, error: 'Please enter your Guardian PIN or Registered Guardian Phone Number.' };
+  }
+
+  const rateKey = `parent:${cleanId.toLowerCase()}`;
+  const rate = checkLoginRateLimit(rateKey);
+  if (!rate.allowed) {
+    return {
+      success: false,
+      error: `Too many failed Guardian login attempts. Please wait ${rate.remainingSeconds} seconds.`
+    };
+  }
+
+  const cleanUpper = cleanId.toUpperCase();
+  const cleanLower = cleanId.toLowerCase();
+  const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
+  const candidateMap = new Map<string, Student>();
+
+  const collect = (docId: string, rawData: Student) => {
+    if (!docId || deleted.has(docId) || pendingStudentDeletes.has(docId)) return;
+    const accessCode =
+      rawData.accessCode && rawData.accessCode.trim() !== ''
+        ? rawData.accessCode.trim().toUpperCase()
+        : deriveDeterministicStudentAccessCode(docId);
+    candidateMap.set(docId, pickNewerStudent(candidateMap.get(docId), { ...rawData, id: docId, accessCode }));
+  };
+
+  readLocalStudentsList().forEach(s => collect(s.id, s));
+  pendingStudentSaves.forEach((ps, id) => collect(id, ps));
+
+  const studentsCol = collection(db, 'students');
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+
+  try {
+    const targeted: Array<Promise<void>> = [];
+    const qCode = query(studentsCol, where('accessCode', '==', cleanUpper));
+    targeted.push(
+      (isOnline ? getDocsServerWithFallback(qCode, 2500) : getDocs(qCode))
+        .then(snap => snap.forEach(d => collect(d.id, d.data() as Student)))
+        .catch(() => {})
+    );
+
+    Array.from(new Set([cleanId, cleanUpper])).forEach(adm => {
+      const qAdm = query(studentsCol, where('admissionNumber', '==', adm));
+      targeted.push(
+        (isOnline ? getDocsServerWithFallback(qAdm, 2500) : getDocs(qAdm))
+          .then(snap => snap.forEach(d => collect(d.id, d.data() as Student)))
+          .catch(() => {})
+      );
+    });
+
+    if (cleanId.includes('@')) {
+      Array.from(new Set([cleanId, cleanLower])).forEach(em => {
+        const qEm = query(studentsCol, where('parentEmail', '==', em));
+        targeted.push(
+          (isOnline ? getDocsServerWithFallback(qEm, 2500) : getDocs(qEm))
+            .then(snap => snap.forEach(d => collect(d.id, d.data() as Student)))
+            .catch(() => {})
+        );
+      });
+    }
+
+    await Promise.all(targeted);
+  } catch {}
+
+  const findMatchingWards = (pool: Student[]): Student[] => {
+    const nonSuspended = pool.filter(s => s.status !== 'suspended');
+    const byEmail = cleanId.includes('@')
+      ? nonSuspended.filter(s => (s.parentEmail || '').trim().toLowerCase() === cleanLower)
+      : [];
+    if (byEmail.length > 0) return byEmail;
+
+    const byCode = nonSuspended.filter(s => (s.accessCode || '').trim().toUpperCase() === cleanUpper);
+    if (byCode.length > 0) return byCode;
+
+    const byAdm = nonSuspended.filter(s => (s.admissionNumber || '').trim().toUpperCase() === cleanUpper);
+    if (byAdm.length > 0) return byAdm;
+
+    return nonSuspended.filter(s => s.id.trim().toUpperCase() === cleanUpper);
+  };
+
+  let matchedList = findMatchingWards(Array.from(candidateMap.values()));
+  if (matchedList.length === 0) {
+    try {
+      const fullRoster = await fetchStudents(undefined, isOnline);
+      fullRoster.forEach(s => collect(s.id, s));
+      matchedList = findMatchingWards(Array.from(candidateMap.values()));
+    } catch {}
+  }
+
+  if (matchedList.length === 0) {
+    const suspendedMatch = Array.from(candidateMap.values()).find(
+      s =>
+        s.status === 'suspended' &&
+        ((s.admissionNumber || '').trim().toUpperCase() === cleanUpper ||
+          (s.accessCode || '').trim().toUpperCase() === cleanUpper)
+    );
+    if (suspendedMatch) {
+      return {
+        success: false,
+        error: `Student profile for ${suspendedMatch.fullName} is currently suspended. Please contact school administration.`
+      };
+    }
+    return {
+      success: false,
+      error: `No student record found matching "${cleanId}". Verify the Admission Number or Student Passcode.`
+    };
+  }
+
+  const verifyCredentialForWard = async (
+    ward: Student
+  ): Promise<{ ok: boolean; needsPinHashUpgrade: boolean }> => {
+    if (ward.parentPin && ward.parentPin.trim() !== '') {
+      const pinCheck = await verifySecret(cleanCred, ward.parentPin);
+      if (pinCheck.valid) {
+        return { ok: true, needsPinHashUpgrade: pinCheck.needsMigration };
+      }
+      return { ok: false, needsPinHashUpgrade: false };
+    }
+
+    // Fallback when admin/student hasn't set a dedicated Guardian PIN yet:
+    // accept registered Guardian/Parent Phone Number or (if looked up by Admission Number) Student Passcode
+    const credDigits = normalizePhoneDigits(cleanCred);
+    const parentDigits = normalizePhoneDigits(ward.parentPhone);
+    const altDigits = normalizePhoneDigits(ward.phoneNumber);
+    const phoneMatches = (storedDigits: string) => {
+      if (credDigits.length < 7 || storedDigits.length < 7) return false;
+      const tailCred = credDigits.slice(-10);
+      const tailStored = storedDigits.slice(-10);
+      return tailCred === tailStored || storedDigits.endsWith(credDigits) || credDigits.endsWith(storedDigits);
+    };
+    if (phoneMatches(parentDigits) || phoneMatches(altDigits)) {
+      return { ok: true, needsPinHashUpgrade: false };
+    }
+
+    if (
+      !cleanId.includes('@') &&
+      ward.accessCode &&
+      cleanUpper !== ward.accessCode.trim().toUpperCase() &&
+      cleanCred.toUpperCase() === ward.accessCode.trim().toUpperCase()
+    ) {
+      return { ok: true, needsPinHashUpgrade: false };
+    }
+
+    return { ok: false, needsPinHashUpgrade: false };
+  };
+
+  let verifiedWard: Student | null = null;
+  let needsUpgrade = false;
+  for (const w of matchedList) {
+    const res = await verifyCredentialForWard(w);
+    if (res.ok) {
+      verifiedWard = w;
+      needsUpgrade = res.needsPinHashUpgrade;
+      break;
+    }
+  }
+
+  if (!verifiedWard) {
+    const attempt = recordFailedLoginAttempt(rateKey);
+    const primary = matchedList[0];
+    void recordSecurityAuditLog({
+      actorId: primary.id,
+      actorName: primary.parentName || `Guardian (${primary.fullName})`,
+      actorRole: 'parent',
+      action: 'Parent Login Failed',
+      category: 'auth',
+      severity: attempt.locked ? 'critical' : 'warning',
+      targetLabel: primary.admissionNumber,
+      details: `Failed Guardian verification attempt #${attempt.failures} for ward ${primary.fullName}.`
+    });
+    const hasConfiguredPin = matchedList.some(w => Boolean(w.parentPin && w.parentPin.trim()));
+    return {
+      success: false,
+      error: attempt.locked
+        ? `Too many invalid Guardian attempts. Locked for ${attempt.remainingSeconds} seconds.`
+        : hasConfiguredPin
+        ? 'Incorrect Guardian PIN. Please verify the PIN configured on your ward profile.'
+        : 'Verification failed. Enter the Guardian PIN, registered Parent Phone Number, or Student Passcode.'
+    };
+  }
+
+  clearLoginRateLimit(rateKey);
+  if (needsUpgrade) {
+    updateStudentProfile(verifiedWard.id, { parentPin: cleanCred }).catch(() => {});
+  }
+
+  // If guardian signed in with parentEmail and has multiple linked wards, include them all
+  const siblingWards =
+    verifiedWard.parentEmail && verifiedWard.parentEmail.trim() !== ''
+      ? Array.from(candidateMap.values()).filter(
+          s =>
+            s.status !== 'suspended' &&
+            (s.parentEmail || '').trim().toLowerCase() === verifiedWard!.parentEmail!.trim().toLowerCase()
+        )
+      : [verifiedWard];
+
+  const finalWards = siblingWards.length > 0 ? siblingWards : [verifiedWard];
+
+  void recordSecurityAuditLog({
+    actorId: verifiedWard.id,
+    actorName: verifiedWard.parentName || `Guardian (${verifiedWard.fullName})`,
+    actorRole: 'parent',
+    action: 'Parent / Guardian Signed In',
+    category: 'auth',
+    severity: 'info',
+    targetLabel: `${verifiedWard.fullName} (${verifiedWard.admissionNumber})`,
+    details: `Guardian accessed Parent Portal for ${verifiedWard.fullName} (${verifiedWard.classGrade}).`
+  });
+
+  return { success: true, ward: verifiedWard, wards: finalWards };
+}
+
+export async function signInParentWithGoogle(): Promise<{
+  success: boolean;
+  ward?: Student;
+  wards?: Student[];
+  error?: string;
+}> {
+  try {
+    googleProvider.setCustomParameters({ prompt: 'select_account' });
+    const cred = await signInWithPopup(auth, googleProvider);
+    const email = (cred.user.email || '').trim().toLowerCase();
+    if (!email || !cred.user.emailVerified) {
+      await fbSignOut(auth).catch(() => {});
+      return {
+        success: false,
+        error: 'A verified Google email address is required for Parent Portal sign-in.'
+      };
+    }
+
+    const matchedMap = new Map<string, Student>();
+    try {
+      const qParent = query(collection(db, 'students'), where('parentEmail', '==', email));
+      const snap = await getDocsServerWithFallback(qParent, 3000).catch(() => getDocs(qParent));
+      snap.forEach(d => matchedMap.set(d.id, { ...(d.data() as Student), id: d.id }));
+    } catch {}
+
+    if (matchedMap.size === 0) {
+      const allStudents = await fetchStudents(undefined, true).catch(() => fetchStudents());
+      allStudents.forEach(s => {
+        if ((s.parentEmail || '').trim().toLowerCase() === email) {
+          matchedMap.set(s.id, s);
+        }
+      });
+    }
+
+    const wards = Array.from(matchedMap.values()).filter(s => s.status !== 'suspended');
+    if (wards.length === 0) {
+      await fbSignOut(auth).catch(() => {});
+      return {
+        success: false,
+        error: `Google account "${email}" is not linked as a Parent/Guardian email on any active student record yet.`
+      };
+    }
+
+    const primary = wards[0];
+    void recordSecurityAuditLog({
+      actorId: email,
+      actorName: primary.parentName || cred.user.displayName || 'Parent / Guardian',
+      actorRole: 'parent',
+      action: 'Parent Google OAuth Sign-In',
+      category: 'auth',
+      severity: 'info',
+      targetLabel: wards.map(w => w.admissionNumber).join(', '),
+      details: `Verified Parent Google Sign-In (${email}) linked to ${wards.length} ward(s).`
+    });
+
+    return { success: true, ward: primary, wards };
+  } catch (err: any) {
+    if (err?.code === 'auth/popup-closed-by-user') {
+      return { success: false, error: 'Google sign-in popup closed.' };
+    }
+    return {
+      success: false,
+      error: err?.message || 'Parent Google Sign-In failed.'
+    };
+  }
+}
+
+
 

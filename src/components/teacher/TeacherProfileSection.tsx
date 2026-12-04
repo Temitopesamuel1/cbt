@@ -17,11 +17,21 @@ import {
   Sparkles,
   School,
   FileText,
-  Check
+  Check,
+  Fingerprint,
+  Trash2
 } from 'lucide-react';
 import { StaffMember } from '../../types/cbt';
 import { updateTeacherProfile } from '../../services/firebase';
 import { compressImageFile } from '../../services/imageUtils';
+import {
+  verifySecret,
+  isPasskeySupported,
+  getStoredDevicePasskey,
+  registerDevicePasskey,
+  clearStoredDevicePasskey,
+  StoredDevicePasskey
+} from '../../utils/security';
 
 interface TeacherProfileSectionProps {
   teacherStaff?: StaffMember | null;
@@ -85,6 +95,11 @@ export const TeacherProfileSection: React.FC<TeacherProfileSectionProps> = ({
   const [isSavingProfile, setIsSavingProfile] = useState(false);
   const [isSavingPassword, setIsSavingPassword] = useState(false);
   const [profileMessage, setProfileMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+  const [devicePasskey, setDevicePasskey] = useState<StoredDevicePasskey | null>(() =>
+    getStoredDevicePasskey('teacher')
+  );
+  const [passkeyMsg, setPasskeyMsg] = useState<string | null>(null);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
 
   const handleImageFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -163,7 +178,8 @@ export const TeacherProfileSection: React.FC<TeacherProfileSectionProps> = ({
         setPasswordError('Please provide your current security password.');
         return;
       }
-      if (currentPassword.trim() !== teacherStaff.password) {
+      const check = await verifySecret(currentPassword.trim(), teacherStaff.password);
+      if (!check.valid) {
         setPasswordError('The current password you entered is incorrect.');
         return;
       }
@@ -187,7 +203,7 @@ export const TeacherProfileSection: React.FC<TeacherProfileSectionProps> = ({
       };
 
       const updated = await updateTeacherProfile(teacherStaff.id, updates);
-      const combined = { ...teacherStaff, ...updated, ...updates };
+      const combined = { ...teacherStaff, ...updated };
 
       try {
         sessionStorage.setItem('prime_edutech_active_teacher', JSON.stringify(combined));
@@ -602,6 +618,70 @@ export const TeacherProfileSection: React.FC<TeacherProfileSectionProps> = ({
               </button>
             </div>
           </form>
+
+          {isPasskeySupported() && (
+            <div className="pt-4 border-t border-slate-100 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-black text-slate-900 flex items-center gap-1.5">
+                  <Fingerprint className="w-4 h-4 text-emerald-700" />
+                  <span>Biometric Quick-Unlock</span>
+                </span>
+                {devicePasskey?.userId === teacherStaff.id && (
+                  <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                    Active
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                {devicePasskey?.userId === teacherStaff.id
+                  ? 'Fingerprint / Face ID quick unlock is registered for this browser.'
+                  : 'Bind Fingerprint, Face ID, or device PIN for instant faculty portal sign-in.'}
+              </p>
+              {passkeyMsg && (
+                <p className="text-[11px] font-bold text-blue-800">{passkeyMsg}</p>
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={passkeyBusy}
+                  onClick={async () => {
+                    setPasskeyBusy(true);
+                    setPasskeyMsg(null);
+                    const res = await registerDevicePasskey({
+                      portal: 'teacher',
+                      userId: teacherStaff.id,
+                      identifier: teacherStaff.uniqueId,
+                      displayName: teacherStaff.fullName
+                    });
+                    setPasskeyBusy(false);
+                    if (res.success) {
+                      setDevicePasskey(getStoredDevicePasskey('teacher'));
+                      setPasskeyMsg('Faculty biometric passkey enabled on this device!');
+                    } else {
+                      setPasskeyMsg(res.error || 'Passkey registration failed.');
+                    }
+                  }}
+                  className="flex-1 py-2 px-3 bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs rounded-xl cursor-pointer disabled:opacity-50"
+                >
+                  {devicePasskey?.userId === teacherStaff.id ? 'Re-register Passkey' : 'Enable Fingerprint / Face ID'}
+                </button>
+                {devicePasskey?.userId === teacherStaff.id && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearStoredDevicePasskey('teacher');
+                      setDevicePasskey(null);
+                      setPasskeyMsg('Biometric passkey removed from this browser.');
+                    }}
+                    className="p-2 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-xl cursor-pointer"
+                    title="Remove Biometric Passkey"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>

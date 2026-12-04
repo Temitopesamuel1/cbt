@@ -16,6 +16,7 @@ import {
 import { Submission, Examination, SchoolClass, SchoolSettings, enrichSubmissionsWithOrdinals } from '../../types/cbt';
 import { deleteSubmission, restartStudentExamTimer } from '../../services/firebase';
 import { StudentResultView } from '../student/StudentResultView';
+import { TheoryMarkingQueueModal } from '../common/TheoryMarkingQueueModal';
 
 interface AdminSubmissionsTabProps {
   submissions: Submission[];
@@ -24,6 +25,7 @@ interface AdminSubmissionsTabProps {
   onSubmissionsUpdated: () => void;
   showNotification: (text: string, type?: 'success' | 'error') => void;
   schoolSettings?: SchoolSettings;
+  graderName?: string;
 }
 
 export const AdminSubmissionsTab: React.FC<AdminSubmissionsTabProps> = ({
@@ -32,13 +34,16 @@ export const AdminSubmissionsTab: React.FC<AdminSubmissionsTabProps> = ({
   classes,
   onSubmissionsUpdated,
   showNotification,
-  schoolSettings
+  schoolSettings,
+  graderName = 'Academic Administration'
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedExamFilter, setSelectedExamFilter] = useState('All');
   const [selectedClassFilter, setSelectedClassFilter] = useState('All');
   const [viewingSlipSubmission, setViewingSlipSubmission] = useState<Submission | null>(null);
   const [pendingActionSubmission, setPendingActionSubmission] = useState<Submission | null>(null);
+  const [showTheoryQueueModal, setShowTheoryQueueModal] = useState(false);
+  const [theoryQueueInitialSub, setTheoryQueueInitialSub] = useState<Submission | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
   const [showAllRows, setShowAllRows] = useState(false);
@@ -47,6 +52,22 @@ export const AdminSubmissionsTab: React.FC<AdminSubmissionsTabProps> = ({
   const enrichedSubmissions = useMemo(
     () => enrichSubmissionsWithOrdinals(submissions),
     [submissions]
+  );
+
+  const pendingTheoryCount = useMemo(
+    () => enrichedSubmissions.filter(s => s.gradingStatus === 'pending_theory').length,
+    [enrichedSubmissions]
+  );
+
+  const totalTheoryCapableCount = useMemo(
+    () =>
+      enrichedSubmissions.filter(
+        s =>
+          s.gradingStatus === 'pending_theory' ||
+          (s.theoryMax && s.theoryMax > 0) ||
+          (s.detailedResults || []).some(d => d.questionType === 'theory')
+      ).length,
+    [enrichedSubmissions]
   );
 
   const filtered = useMemo(() => {
@@ -153,13 +174,34 @@ export const AdminSubmissionsTab: React.FC<AdminSubmissionsTabProps> = ({
           </p>
         </div>
 
-        <button
-          onClick={handleExportCsv}
-          className="px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Export Submissions CSV</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setTheoryQueueInitialSub(null);
+              setShowTheoryQueueModal(true);
+            }}
+            className={`px-3.5 py-2.5 font-bold text-xs rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer ${
+              pendingTheoryCount > 0
+                ? 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm'
+                : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200'
+            }`}
+            title="Open the Theory / Essay Marking Workbench"
+          >
+            <Award className="w-3.5 h-3.5" />
+            <span>
+              Grade Theory Queue ({pendingTheoryCount} Pending{totalTheoryCapableCount > pendingTheoryCount ? ` · ${totalTheoryCapableCount} Total` : ''})
+            </span>
+          </button>
+
+          <button
+            onClick={handleExportCsv}
+            className="px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export Submissions CSV</span>
+          </button>
+        </div>
       </div>
 
       {/* Filters */}
@@ -238,6 +280,17 @@ export const AdminSubmissionsTab: React.FC<AdminSubmissionsTabProps> = ({
                       <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-black text-[10px] uppercase">
                         {sub.sittingLabel || '1st Exam'}
                       </span>
+                      {sub.gradingStatus === 'pending_theory' && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-300 font-bold text-[10px] inline-flex items-center gap-1">
+                          <Clock className="w-2.5 h-2.5 text-amber-700" />
+                          Pending Theory
+                        </span>
+                      )}
+                      {sub.gradingStatus === 'fully_graded' && (
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-900 border border-indigo-200 font-bold text-[10px]">
+                          MCQ + Theory
+                        </span>
+                      )}
                       <span className="font-semibold text-slate-900">{sub.examTitle}</span>
                     </div>
                     <div className="text-[10px] text-blue-900 mt-0.5">{sub.subject}</div>
@@ -275,7 +328,27 @@ export const AdminSubmissionsTab: React.FC<AdminSubmissionsTabProps> = ({
                   </td>
 
                   <td className="py-3 px-4 text-right">
-                    <div className="flex items-center justify-end gap-1.5">
+                    <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                      {(sub.gradingStatus === 'pending_theory' ||
+                        (sub.theoryMax && sub.theoryMax > 0) ||
+                        (sub.detailedResults || []).some(d => d.questionType === 'theory')) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTheoryQueueInitialSub(sub);
+                            setShowTheoryQueueModal(true);
+                          }}
+                          className={`px-2.5 py-1 text-xs font-bold rounded-lg flex items-center gap-1 cursor-pointer transition-colors ${
+                            sub.gradingStatus === 'pending_theory'
+                              ? 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs'
+                              : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200'
+                          }`}
+                          title="Mark or review Theory / Essay answers"
+                        >
+                          <Award className="w-3 h-3" />
+                          <span>{sub.gradingStatus === 'pending_theory' ? 'Mark Theory' : 'Edit Theory'}</span>
+                        </button>
+                      )}
                       <button
                         onClick={() => setViewingSlipSubmission(sub)}
                         className="px-2.5 py-1 text-xs font-bold text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg flex items-center gap-1 cursor-pointer transition-colors shadow-2xs"
@@ -432,6 +505,21 @@ export const AdminSubmissionsTab: React.FC<AdminSubmissionsTabProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {/* Theory / Essay Marking Queue Modal */}
+      {showTheoryQueueModal && (
+        <TheoryMarkingQueueModal
+          isOpen={showTheoryQueueModal}
+          onClose={() => {
+            setShowTheoryQueueModal(false);
+            setTheoryQueueInitialSub(null);
+          }}
+          submissions={enrichedSubmissions}
+          initialSubmission={theoryQueueInitialSub}
+          graderName={graderName}
+          onGraded={() => onSubmissionsUpdated()}
+          showNotification={showNotification}
+        />
       )}
     </div>
   );

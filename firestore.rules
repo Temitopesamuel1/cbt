@@ -50,18 +50,19 @@ service cloud.firestore {
       return data.keys().hasOnly([
           'id', 'email', 'fullName', 'role', 'passcode', 'status',
           'isMainSuperAdmin', 'phoneNumber', 'assignedPermissions',
-          'createdAt', 'lastLoginAt', 'updatedAt'
+          'sessionRevokedBefore', 'createdAt', 'lastLoginAt', 'updatedAt'
         ])
         && data.keys().hasAll(['email', 'fullName', 'role', 'status'])
         && optStr(data, 'id', 180)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
         && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 140
         && data.role in ['super_admin', 'admin', 'vice_principal', 'examination_officer']
-        && optStr(data, 'passcode', 100)
+        && optStr(data, 'passcode', 160)
         && data.status in ['active', 'suspended']
         && optBool(data, 'isMainSuperAdmin')
         && optStr(data, 'phoneNumber', 30)
         && optList(data, 'assignedPermissions', 50)
+        && optStr(data, 'sessionRevokedBefore', 60)
         && optStr(data, 'createdAt', 60)
         && optStr(data, 'lastLoginAt', 60)
         && optStr(data, 'updatedAt', 60);
@@ -72,7 +73,7 @@ service cloud.firestore {
           'id', 'uniqueId', 'fullName', 'email', 'assignedSubjectIds',
           'assignedSubjectNames', 'assignedClasses', 'role', 'status',
           'createdAt', 'password', 'qualification', 'courseOfStudy',
-          'phoneNumber', 'avatarUrl', 'bio', 'updatedAt'
+          'phoneNumber', 'avatarUrl', 'bio', 'sessionRevokedBefore', 'updatedAt'
         ])
         && data.keys().hasAll(['uniqueId', 'fullName', 'email', 'status'])
         && optStr(data, 'id', 180)
@@ -85,12 +86,13 @@ service cloud.firestore {
         && (!('role' in data) || data.role in ['teacher', 'hod'])
         && data.status in ['active', 'suspended']
         && optStr(data, 'createdAt', 60)
-        && optStr(data, 'password', 120)
+        && optStr(data, 'password', 160)
         && optStr(data, 'qualification', 120)
         && optStr(data, 'courseOfStudy', 120)
         && optStr(data, 'phoneNumber', 30)
         && optStr(data, 'avatarUrl', 400000)
         && optStr(data, 'bio', 600)
+        && optStr(data, 'sessionRevokedBefore', 60)
         && optStr(data, 'updatedAt', 60);
     }
 
@@ -184,7 +186,9 @@ service cloud.firestore {
           'classGrade', 'classId', 'academicSession', 'status', 'registeredAt',
           'accessCode', 'gender', 'passportUrl', 'email', 'password',
           'phoneNumber', 'dateOfBirth', 'stateOfOrigin', 'department', 'bio',
-          'cgpa', 'resultWithheld', 'withheldSubjectIds', 'withheldReason', 'updatedAt'
+          'cgpa', 'resultWithheld', 'withheldSubjectIds', 'withheldReason',
+          'parentName', 'parentPhone', 'parentEmail', 'parentPin',
+          'sessionRevokedBefore', 'updatedAt'
         ])
         && data.keys().hasAll(['admissionNumber', 'firstName', 'surname', 'classGrade', 'status'])
         && optStr(data, 'id', 180)
@@ -201,7 +205,7 @@ service cloud.firestore {
         && optStr(data, 'gender', 20)
         && optStr(data, 'passportUrl', 400000)
         && optStr(data, 'email', 120)
-        && optStr(data, 'password', 120)
+        && optStr(data, 'password', 160)
         && optStr(data, 'phoneNumber', 30)
         && optStr(data, 'dateOfBirth', 30)
         && optStr(data, 'stateOfOrigin', 60)
@@ -211,6 +215,11 @@ service cloud.firestore {
         && optBool(data, 'resultWithheld')
         && optList(data, 'withheldSubjectIds', 100)
         && optStr(data, 'withheldReason', 300)
+        && optStr(data, 'parentName', 140)
+        && optStr(data, 'parentPhone', 40)
+        && optStr(data, 'parentEmail', 120)
+        && optStr(data, 'parentPin', 160)
+        && optStr(data, 'sessionRevokedBefore', 60)
         && optStr(data, 'updatedAt', 60);
     }
 
@@ -221,7 +230,8 @@ service cloud.firestore {
           'totalMarks', 'passingScore', 'instructions', 'teacherId', 'teacherName',
           'status', 'shuffleQuestions', 'shuffleOptions', 'resultVisibility',
           'startDate', 'endDate', 'enableAntiCheat', 'maxTabSwitches',
-          'requireFullscreen', 'createdAt', 'updatedAt'
+          'requireFullscreen', 'requireHallPin', 'hallAccessPin', 'enforceSingleDevice',
+          'createdAt', 'updatedAt'
         ])
         && data.keys().hasAll(['title', 'subjectName', 'classGrade', 'durationMinutes', 'totalQuestions', 'teacherId', 'status'])
         && optStr(data, 'id', 180)
@@ -249,21 +259,25 @@ service cloud.firestore {
         && optBool(data, 'enableAntiCheat')
         && optNum(data, 'maxTabSwitches')
         && optBool(data, 'requireFullscreen')
+        && optBool(data, 'requireHallPin')
+        && optStr(data, 'hallAccessPin', 24)
+        && optBool(data, 'enforceSingleDevice')
         && optStr(data, 'createdAt', 60)
         && optStr(data, 'updatedAt', 60);
     }
 
     function isValidQuestion(data) {
       return data.keys().hasOnly([
-          'id', 'examId', 'questionNumber', 'text', 'imageUrl',
+          'id', 'examId', 'questionNumber', 'questionType', 'text', 'imageUrl',
           'optionA', 'optionB', 'optionC', 'optionD',
           'optionAImage', 'optionBImage', 'optionCImage', 'optionDImage',
-          'correctOption', 'subject', 'topic', 'explanation'
+          'correctOption', 'maxMarks', 'markingScheme', 'subject', 'topic', 'explanation'
         ])
         && data.keys().hasAll(['examId', 'questionNumber', 'text', 'optionA', 'optionB', 'optionC', 'optionD', 'correctOption'])
         && optStr(data, 'id', 180)
         && data.examId is string && data.examId.size() >= 1 && data.examId.size() <= 128
         && data.questionNumber is number && data.questionNumber >= 1 && data.questionNumber <= 1000
+        && (!('questionType' in data) || data.questionType in ['mcq', 'theory'])
         && data.text is string && data.text.size() <= 5000
         && optStr(data, 'imageUrl', 400000)
         && data.optionA is string && data.optionA.size() <= 1000
@@ -275,6 +289,8 @@ service cloud.firestore {
         && optStr(data, 'optionCImage', 400000)
         && optStr(data, 'optionDImage', 400000)
         && data.correctOption in ['A', 'B', 'C', 'D']
+        && optNum(data, 'maxMarks')
+        && optStr(data, 'markingScheme', 3000)
         && optStr(data, 'subject', 100)
         && optStr(data, 'topic', 140)
         && optStr(data, 'explanation', 2500);
@@ -284,9 +300,10 @@ service cloud.firestore {
       return data.keys().hasOnly([
           'id', 'examId', 'examTitle', 'subjectName', 'classGrade',
           'studentId', 'studentAdmissionNumber', 'studentName',
-          'startTime', 'endTime', 'status', 'savedAnswers', 'flaggedQuestions',
+          'startTime', 'endTime', 'status', 'savedAnswers', 'savedTheoryAnswers', 'flaggedQuestions',
           'tabSwitchCount', 'currentQuestionIndex', 'answeredCount',
-          'totalQuestions', 'lastWarning', 'lastHeartbeatAt', 'retakeGrantedAt'
+          'totalQuestions', 'lastWarning', 'activeDeviceSessionId', 'deviceLockLabel',
+          'lastHeartbeatAt', 'retakeGrantedAt'
         ])
         && data.keys().hasAll(['examId', 'studentId', 'startTime', 'endTime', 'status'])
         && optStr(data, 'id', 180)
@@ -301,12 +318,15 @@ service cloud.firestore {
         && data.endTime is string && data.endTime.size() <= 60
         && data.status in ['in_progress', 'submitted', 'timed_out', 'retake_granted']
         && optMap(data, 'savedAnswers')
+        && optMap(data, 'savedTheoryAnswers')
         && optMap(data, 'flaggedQuestions')
         && optNum(data, 'tabSwitchCount')
         && optNum(data, 'currentQuestionIndex')
         && optNum(data, 'answeredCount')
         && optNum(data, 'totalQuestions')
         && optStr(data, 'lastWarning', 300)
+        && optStr(data, 'activeDeviceSessionId', 120)
+        && optStr(data, 'deviceLockLabel', 120)
         && optStr(data, 'lastHeartbeatAt', 60)
         && optStr(data, 'retakeGrantedAt', 60);
     }
@@ -316,6 +336,8 @@ service cloud.firestore {
           'id', 'attemptId', 'examId', 'examTitle', 'subject', 'classGrade',
           'academicSession', 'term', 'studentId', 'studentName', 'admissionNumber',
           'score', 'totalQuestions', 'percentage', 'timeSpentSeconds', 'answers',
+          'theoryAnswers', 'gradingStatus', 'objectiveScore', 'objectiveMax',
+          'theoryScore', 'theoryMax', 'gradedBy', 'gradedAt',
           'submittedAt', 'detailedResults', 'topicAnalysis', 'aiRevisionRecommendations',
           'attemptNumber', 'sittingLabel', 'targetCaComponent'
         ])
@@ -336,6 +358,14 @@ service cloud.firestore {
         && data.percentage is number && data.percentage >= 0 && data.percentage <= 100
         && optNum(data, 'timeSpentSeconds')
         && optMap(data, 'answers')
+        && optMap(data, 'theoryAnswers')
+        && (!('gradingStatus' in data) || data.gradingStatus in ['auto_graded', 'pending_theory', 'fully_graded'])
+        && optNum(data, 'objectiveScore')
+        && optNum(data, 'objectiveMax')
+        && optNum(data, 'theoryScore')
+        && optNum(data, 'theoryMax')
+        && optStr(data, 'gradedBy', 140)
+        && optStr(data, 'gradedAt', 60)
         && data.submittedAt is string && data.submittedAt.size() <= 60
         && optList(data, 'detailedResults', 500)
         && optMap(data, 'topicAnalysis')
@@ -511,6 +541,105 @@ service cloud.firestore {
         && optStr(data, 'typingAt', 60);
     }
 
+    function isValidSecurityAuditLog(data) {
+      return data.keys().hasOnly([
+          'id', 'actorId', 'actorName', 'actorRole', 'action', 'category',
+          'severity', 'targetLabel', 'details', 'deviceSummary', 'timestamp'
+        ])
+        && data.keys().hasAll(['actorId', 'actorName', 'actorRole', 'action', 'category', 'severity', 'details', 'timestamp'])
+        && optStr(data, 'id', 180)
+        && data.actorId is string && data.actorId.size() >= 1 && data.actorId.size() <= 140
+        && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 140
+        && data.actorRole in ['super_admin', 'admin', 'teacher', 'student', 'parent', 'anonymous']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 120
+        && data.category in ['auth', 'exam_security', 'grade_change', 'admin_policy', 'system']
+        && data.severity in ['info', 'warning', 'critical']
+        && optStr(data, 'targetLabel', 160)
+        && data.details is string && data.details.size() <= 600
+        && optStr(data, 'deviceSummary', 120)
+        && data.timestamp is string && data.timestamp.size() <= 60;
+    }
+
+    function isValidResultVerificationRecord(data) {
+      return data.keys().hasOnly([
+          'id', 'studentId', 'studentName', 'admissionNumber', 'classGrade',
+          'academicSession', 'term', 'subjectCount', 'grandTotal', 'averagePct',
+          'digest', 'withheld', 'issuedAt', 'updatedAt'
+        ])
+        && data.keys().hasAll(['studentId', 'studentName', 'admissionNumber', 'academicSession', 'term', 'digest', 'issuedAt'])
+        && optStr(data, 'id', 180)
+        && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 140
+        && data.admissionNumber is string && data.admissionNumber.size() >= 1 && data.admissionNumber.size() <= 60
+        && optStr(data, 'classGrade', 50)
+        && data.academicSession is string && data.academicSession.size() <= 30
+        && data.term is string && data.term.size() <= 30
+        && optNum(data, 'subjectCount')
+        && optNum(data, 'grandTotal')
+        && optNum(data, 'averagePct')
+        && data.digest is string && data.digest.size() >= 4 && data.digest.size() <= 60
+        && optBool(data, 'withheld')
+        && data.issuedAt is string && data.issuedAt.size() <= 60
+        && optStr(data, 'updatedAt', 60);
+    }
+
+    function isValidAttendanceRecord(data) {
+      return data.keys().hasOnly([
+          'id', 'date', 'classGrade', 'academicSession', 'term', 'markedBy', 'entries', 'updatedAt'
+        ])
+        && data.keys().hasAll(['date', 'classGrade', 'academicSession', 'term', 'markedBy', 'entries'])
+        && optStr(data, 'id', 180)
+        && data.date is string && data.date.size() >= 4 && data.date.size() <= 20
+        && data.classGrade is string && data.classGrade.size() >= 1 && data.classGrade.size() <= 50
+        && data.academicSession is string && data.academicSession.size() <= 30
+        && data.term is string && data.term.size() <= 30
+        && data.markedBy is string && data.markedBy.size() <= 140
+        && data.entries is map && data.entries.size() <= 400
+        && optStr(data, 'updatedAt', 60);
+    }
+
+    function isValidClassTimetable(data) {
+      return data.keys().hasOnly([
+          'id', 'classGrade', 'academicSession', 'term', 'slots', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasAll(['classGrade', 'academicSession', 'term', 'slots'])
+        && optStr(data, 'id', 180)
+        && data.classGrade is string && data.classGrade.size() >= 1 && data.classGrade.size() <= 50
+        && data.academicSession is string && data.academicSession.size() <= 30
+        && data.term is string && data.term.size() <= 30
+        && data.slots is list && data.slots.size() <= 150
+        && optStr(data, 'updatedBy', 140)
+        && optStr(data, 'updatedAt', 60);
+    }
+
+    function isValidFeeRecord(data) {
+      return data.keys().hasOnly([
+          'id', 'studentId', 'studentName', 'admissionNumber', 'classGrade',
+          'academicSession', 'term', 'tuitionAmount', 'otherFeesAmount',
+          'discountAmount', 'totalBilled', 'amountPaid', 'balance', 'status',
+          'autoWithholdIfOwing', 'paymentHistory', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasAll(['studentId', 'studentName', 'admissionNumber', 'academicSession', 'term', 'totalBilled', 'amountPaid', 'balance', 'status'])
+        && optStr(data, 'id', 180)
+        && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 140
+        && data.admissionNumber is string && data.admissionNumber.size() >= 1 && data.admissionNumber.size() <= 60
+        && optStr(data, 'classGrade', 50)
+        && data.academicSession is string && data.academicSession.size() <= 30
+        && data.term is string && data.term.size() <= 30
+        && optNum(data, 'tuitionAmount')
+        && optNum(data, 'otherFeesAmount')
+        && optNum(data, 'discountAmount')
+        && data.totalBilled is number && data.totalBilled >= 0
+        && data.amountPaid is number && data.amountPaid >= 0
+        && data.balance is number && data.balance >= 0
+        && data.status in ['paid', 'partial', 'unpaid', 'waived']
+        && optBool(data, 'autoWithholdIfOwing')
+        && optList(data, 'paymentHistory', 100)
+        && optStr(data, 'updatedBy', 140)
+        && optStr(data, 'updatedAt', 60);
+    }
+
     // =========================================================================
     // COLLECTION RULES
     // =========================================================================
@@ -634,6 +763,41 @@ service cloud.firestore {
       allow list: if true;
       allow create, update: if isValidId(presenceId) && isValidChatPresence(incoming());
       allow delete: if isValidId(presenceId);
+    }
+
+    match /security_audit_logs/{logId} {
+      allow get: if isValidId(logId);
+      allow list: if true;
+      allow create: if isValidId(logId) && isValidSecurityAuditLog(incoming());
+      allow update, delete: if false;
+    }
+
+    match /result_verifications/{verificationId} {
+      allow get: if isValidId(verificationId);
+      allow list: if true;
+      allow create, update: if isValidId(verificationId) && isValidResultVerificationRecord(incoming());
+      allow delete: if false;
+    }
+
+    match /attendance_records/{recordId} {
+      allow get: if isValidId(recordId);
+      allow list: if true;
+      allow create, update: if isValidId(recordId) && isValidAttendanceRecord(incoming());
+      allow delete: if isValidId(recordId);
+    }
+
+    match /class_timetables/{timetableId} {
+      allow get: if isValidId(timetableId);
+      allow list: if true;
+      allow create, update: if isValidId(timetableId) && isValidClassTimetable(incoming());
+      allow delete: if isValidId(timetableId);
+    }
+
+    match /fee_records/{feeId} {
+      allow get: if isValidId(feeId);
+      allow list: if true;
+      allow create, update: if isValidId(feeId) && isValidFeeRecord(incoming());
+      allow delete: if isValidId(feeId);
     }
   }
 }

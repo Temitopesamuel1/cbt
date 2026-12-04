@@ -41,6 +41,11 @@ export interface Student {
   resultWithheld?: boolean; // When true, student cannot view results across the school
   withheldSubjectIds?: string[]; // Specific subject IDs withheld from student
   withheldReason?: string; // e.g. "Pending bursary clearance"
+  parentName?: string;
+  parentPhone?: string;
+  parentEmail?: string;
+  parentPin?: string; // Salted SHA-256 Guardian Portal PIN
+  sessionRevokedBefore?: string; // ISO timestamp before which sessions must re-authenticate
   updatedAt?: string;
 }
 
@@ -70,6 +75,9 @@ export interface Examination {
   enableAntiCheat?: boolean;
   maxTabSwitches?: number;
   requireFullscreen?: boolean;
+  requireHallPin?: boolean;
+  hallAccessPin?: string;
+  enforceSingleDevice?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -78,6 +86,7 @@ export interface Question {
   id: string;
   examId: string;
   questionNumber: number;
+  questionType?: 'mcq' | 'theory';
   text: string;
   imageUrl?: string;
   optionA: string;
@@ -89,6 +98,8 @@ export interface Question {
   optionCImage?: string;
   optionDImage?: string;
   correctOption: 'A' | 'B' | 'C' | 'D';
+  maxMarks?: number;
+  markingScheme?: string;
   subject: string;
   topic: string;
   explanation?: string;
@@ -107,26 +118,36 @@ export interface ExamAttempt {
   endTime: string; // Absolute expiry timestamp in ISO
   status: 'in_progress' | 'submitted' | 'timed_out' | 'retake_granted';
   savedAnswers: Record<string, 'A' | 'B' | 'C' | 'D'>;
+  savedTheoryAnswers?: Record<string, string>;
   flaggedQuestions?: Record<string, boolean>;
   tabSwitchCount?: number;
   currentQuestionIndex?: number;
   answeredCount?: number;
   totalQuestions?: number;
   lastWarning?: string;
+  activeDeviceSessionId?: string;
+  deviceLockLabel?: string;
   lastHeartbeatAt: string;
   retakeGrantedAt?: string;
 }
 
 export interface QuestionResultDetail {
+  questionId?: string;
   questionNumber: number;
+  questionType?: 'mcq' | 'theory';
   questionText: string;
   optionA: string;
   optionB: string;
   optionC: string;
   optionD: string;
   studentAnswer?: 'A' | 'B' | 'C' | 'D';
-  correctAnswer: 'A' | 'B' | 'C' | 'D';
+  theoryAnswer?: string;
+  correctAnswer?: 'A' | 'B' | 'C' | 'D';
   isCorrect: boolean;
+  maxMarks?: number;
+  awardedMarks?: number;
+  teacherFeedback?: string;
+  markingScheme?: string;
   topic?: string;
   explanation?: string;
 }
@@ -155,6 +176,14 @@ export interface Submission {
   percentage: number;
   timeSpentSeconds: number;
   answers: Record<string, 'A' | 'B' | 'C' | 'D'>;
+  theoryAnswers?: Record<string, string>;
+  gradingStatus?: 'auto_graded' | 'pending_theory' | 'fully_graded';
+  objectiveScore?: number;
+  objectiveMax?: number;
+  theoryScore?: number;
+  theoryMax?: number;
+  gradedBy?: string;
+  gradedAt?: string;
   submittedAt: string;
   detailedResults?: QuestionResultDetail[];
   topicAnalysis?: Record<string, TopicScore>;
@@ -176,6 +205,7 @@ export interface AdminUser {
   assignedPermissions?: string[];
   createdAt: string;
   lastLoginAt?: string;
+  sessionRevokedBefore?: string;
   updatedAt?: string;
 }
 
@@ -423,6 +453,7 @@ export interface StaffMember {
   phoneNumber?: string;
   avatarUrl?: string; // Teacher photo or preset avatar URL
   bio?: string; // Professional summary / specialization
+  sessionRevokedBefore?: string; // ISO timestamp before which sessions must re-authenticate
   updatedAt?: string; // ISO timestamp for fast cross-platform sync
 }
 
@@ -907,5 +938,129 @@ export function enrichSubmissionsWithOrdinals(submissions: Submission[]): Submis
   return enrichedAsc.sort(
     (a, b) => new Date(b.submittedAt || 0).getTime() - new Date(a.submittedAt || 0).getTime()
   );
+}
+
+export interface SecurityAuditLog {
+  id: string;
+  actorId: string;
+  actorName: string;
+  actorRole: 'super_admin' | 'admin' | 'teacher' | 'student' | 'parent' | 'anonymous';
+  action: string;
+  category: 'auth' | 'exam_security' | 'grade_change' | 'admin_policy' | 'system';
+  severity: 'info' | 'warning' | 'critical';
+  targetLabel?: string;
+  details: string;
+  deviceSummary?: string;
+  timestamp: string;
+}
+
+export interface ResultVerificationRecord {
+  id: string;
+  studentId: string;
+  studentName: string;
+  admissionNumber: string;
+  classGrade: string;
+  academicSession: string;
+  term: string;
+  subjectCount: number;
+  grandTotal: number;
+  averagePct: number;
+  digest: string;
+  withheld?: boolean;
+  issuedAt: string;
+  updatedAt?: string;
+}
+
+export function generateHallAccessPin(): string {
+  const digits = '23456789';
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += digits.charAt(Math.floor(Math.random() * digits.length));
+  }
+  return out;
+}
+
+export type AttendanceStatus = 'present' | 'late' | 'absent' | 'excused';
+
+export interface StudentAttendanceEntry {
+  studentId: string;
+  studentName: string;
+  admissionNumber: string;
+  status: AttendanceStatus;
+  remark?: string;
+}
+
+export interface AttendanceRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  classGrade: string;
+  academicSession: string;
+  term: '1st Term' | '2nd Term' | '3rd Term';
+  markedBy: string;
+  entries: Record<string, StudentAttendanceEntry>;
+  updatedAt: string;
+}
+
+export type TimetableDay = 'Monday' | 'Tuesday' | 'Wednesday' | 'Thursday' | 'Friday';
+
+export interface TimetableSlot {
+  id: string;
+  day: TimetableDay;
+  periodNumber: number;
+  startTime: string;
+  endTime: string;
+  subjectName: string;
+  teacherName?: string;
+  room?: string;
+  isBreak?: boolean;
+}
+
+export interface ClassTimetable {
+  id: string;
+  classGrade: string;
+  academicSession: string;
+  term: '1st Term' | '2nd Term' | '3rd Term';
+  slots: TimetableSlot[];
+  updatedBy?: string;
+  updatedAt: string;
+}
+
+export type FeePaymentMethod =
+  | 'Cash'
+  | 'Bank Transfer'
+  | 'POS / Card'
+  | 'Online / Remita'
+  | 'Scholarship / Waiver';
+
+export interface FeePaymentEntry {
+  id: string;
+  receiptNumber: string;
+  amount: number;
+  method: FeePaymentMethod;
+  paidAt: string;
+  recordedBy: string;
+  reference?: string;
+  note?: string;
+}
+
+export interface FeeRecord {
+  id: string;
+  studentId: string;
+  studentName: string;
+  admissionNumber: string;
+  classGrade: string;
+  academicSession: string;
+  term: '1st Term' | '2nd Term' | '3rd Term';
+  tuitionAmount: number;
+  otherFeesAmount: number;
+  discountAmount?: number;
+  totalBilled: number;
+  amountPaid: number;
+  balance: number;
+  status: 'paid' | 'partial' | 'unpaid' | 'waived';
+  autoWithholdIfOwing?: boolean;
+  paymentHistory: FeePaymentEntry[];
+  updatedBy?: string;
+  updatedAt: string;
 }
 

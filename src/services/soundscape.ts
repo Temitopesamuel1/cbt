@@ -10,22 +10,29 @@ interface SoundscapeSnapshot {
 }
 
 const SFX_STORAGE_KEY = 'hws_ui_sfx_enabled';
+const MUSIC_PAUSED_STORAGE_KEY = 'hws_bg_music_paused';
 
 class CampusSoundscapeEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private musicGain: GainNode | null = null;
   private musicTimer: number | null = null;
   private step = 0;
   private musicPlaying = false;
+  private userPaused = false;
   private sfxEnabled = true;
-  private volume = 0.28;
+  private volume = 0.34;
+  private autoUnlockAttached = false;
+  private autoInitialized = false;
   private listeners = new Set<(snap: SoundscapeSnapshot) => void>();
 
   constructor() {
     if (typeof window !== 'undefined') {
       try {
-        const stored = localStorage.getItem(SFX_STORAGE_KEY);
-        if (stored === 'false') this.sfxEnabled = false;
+        const storedSfx = localStorage.getItem(SFX_STORAGE_KEY);
+        if (storedSfx === 'false') this.sfxEnabled = false;
+        const storedPaused = localStorage.getItem(MUSIC_PAUSED_STORAGE_KEY);
+        if (storedPaused === 'true') this.userPaused = true;
       } catch {}
     }
   }
@@ -42,11 +49,15 @@ class CampusSoundscapeEngine {
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this.volume;
 
+      this.musicGain = this.ctx.createGain();
+      this.musicGain.gain.value = 1;
+
       const lowPass = this.ctx.createBiquadFilter();
       lowPass.type = 'lowpass';
-      lowPass.frequency.value = 1850;
+      lowPass.frequency.value = 2100;
       lowPass.Q.value = 0.7;
 
+      this.musicGain.connect(this.masterGain);
       this.masterGain.connect(lowPass);
       lowPass.connect(this.ctx.destination);
     }
@@ -55,6 +66,48 @@ class CampusSoundscapeEngine {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  private detachAutoUnlock() {
+    if (!this.autoUnlockAttached || typeof window === 'undefined') return;
+    this.autoUnlockAttached = false;
+    const events = ['pointerdown', 'pointerup', 'mousedown', 'touchstart', 'touchend', 'click', 'keydown'];
+    events.forEach((evt) => window.removeEventListener(evt, this.handleFirstGesture, true));
+  }
+
+  private handleFirstGesture = () => {
+    if (this.userPaused || !this.musicPlaying) {
+      this.detachAutoUnlock();
+      return;
+    }
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    ctx
+      .resume()
+      .then(() => {
+        if (ctx.state === 'running' && this.musicPlaying && !this.userPaused) {
+          this.detachAutoUnlock();
+          this.scheduleBeat();
+        }
+      })
+      .catch(() => {});
+  };
+
+  private attachAutoUnlock() {
+    if (this.autoUnlockAttached || typeof window === 'undefined') return;
+    this.autoUnlockAttached = true;
+    const events = ['pointerdown', 'pointerup', 'mousedown', 'touchstart', 'touchend', 'click', 'keydown'];
+    events.forEach((evt) =>
+      window.addEventListener(evt, this.handleFirstGesture, { capture: true, passive: true })
+    );
+  }
+
+  initAutoMusic() {
+    if (this.autoInitialized || typeof window === 'undefined') return;
+    this.autoInitialized = true;
+    if (!this.userPaused) {
+      this.startMusic(false);
+    }
   }
 
   private emit() {
@@ -106,7 +159,7 @@ class CampusSoundscapeEngine {
     type: OscillatorType = 'triangle',
     delay = 0
   ) {
-    if (!this.ctx || !this.masterGain) return;
+    if (!this.ctx || !this.musicGain || this.ctx.state !== 'running') return;
     const now = this.ctx.currentTime + delay;
     const osc = this.ctx.createOscillator();
     const gain = this.ctx.createGain();
@@ -119,14 +172,20 @@ class CampusSoundscapeEngine {
     gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
 
     osc.connect(gain);
-    gain.connect(this.masterGain);
+    gain.connect(this.musicGain);
 
     osc.start(now);
     osc.stop(now + duration + 0.05);
   }
 
   private scheduleBeat() {
-    if (!this.musicPlaying) return;
+    if (!this.musicPlaying || this.userPaused) return;
+    if (!this.ctx || this.ctx.state !== 'running') {
+      // Wait cleanly for browser audio unlock without stacking buffered beats
+      this.attachAutoUnlock();
+      return;
+    }
+
     // Warm inspiring 4-bar campus progression: Cmaj9 -> Am9 -> Fmaj9 -> G6
     const chordProgression = [
       { bass: 130.81, pad: [261.63, 329.63, 392.0, 493.88], arp: [523.25, 587.33, 659.25, 783.99] },
@@ -164,21 +223,59 @@ class CampusSoundscapeEngine {
     this.step = (this.step + 1) % 32;
   }
 
-  startMusic() {
+  startMusic(explicitUserAction = true) {
+    if (explicitUserAction) {
+      this.userPaused = false;
+      try {
+        localStorage.setItem(MUSIC_PAUSED_STORAGE_KEY, 'false');
+      } catch {}
+    }
     const ctx = this.ensureContext();
     if (!ctx) return;
-    if (this.musicPlaying) return;
+
+    if (this.musicGain && ctx) {
+      this.musicGain.gain.cancelScheduledValues(ctx.currentTime);
+      this.musicGain.gain.setTargetAtTime(1, ctx.currentTime, 0.04);
+    }
 
     this.musicPlaying = true;
     this.emit();
-    this.scheduleBeat();
-    this.musicTimer = window.setInterval(() => {
+
+    if (ctx.state === 'suspended') {
+      this.attachAutoUnlock();
+      ctx
+        .resume()
+        .then(() => {
+          if (ctx.state === 'running' && this.musicPlaying && !this.userPaused) {
+            this.detachAutoUnlock();
+            this.scheduleBeat();
+          }
+        })
+        .catch(() => {});
+    } else {
       this.scheduleBeat();
-    }, 390);
+    }
+
+    if (this.musicTimer === null) {
+      this.musicTimer = window.setInterval(() => {
+        this.scheduleBeat();
+      }, 390);
+    }
   }
 
-  stopMusic() {
+  stopMusic(explicitUserAction = true) {
     this.musicPlaying = false;
+    if (explicitUserAction) {
+      this.userPaused = true;
+      try {
+        localStorage.setItem(MUSIC_PAUSED_STORAGE_KEY, 'true');
+      } catch {}
+    }
+    this.detachAutoUnlock();
+    if (this.musicGain && this.ctx) {
+      this.musicGain.gain.cancelScheduledValues(this.ctx.currentTime);
+      this.musicGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.03);
+    }
     if (this.musicTimer !== null) {
       window.clearInterval(this.musicTimer);
       this.musicTimer = null;
@@ -188,10 +285,10 @@ class CampusSoundscapeEngine {
 
   toggleMusic(): boolean {
     if (this.musicPlaying) {
-      this.stopMusic();
+      this.stopMusic(true);
       return false;
     } else {
-      this.startMusic();
+      this.startMusic(true);
       return true;
     }
   }
@@ -256,6 +353,8 @@ export function useSoundscape() {
   };
 }
 
+let lastClickSfxAt = 0;
+
 export function triggerCelebrationConfetti() {
   soundscape.playSfx('success');
   if (typeof window === 'undefined') return;
@@ -264,7 +363,32 @@ export function triggerCelebrationConfetti() {
       particleCount: 70,
       spread: 75,
       origin: { y: 0.65 },
-      colors: ['#f59e0b', '#2563eb', '#10b981', '#ffffff', '#fbbf24']
+      colors: ['#f59e0b', '#2563eb', '#10b981', '#ffffff', '#fbbf24'],
+      disableForReducedMotion: false
+    });
+  } catch {}
+}
+
+export function triggerClickCelebration(clientX?: number, clientY?: number) {
+  if (typeof window === 'undefined') return;
+  const now = Date.now();
+  if (now - lastClickSfxAt > 110) {
+    lastClickSfxAt = now;
+    soundscape.playSfx('spark');
+  }
+  const hasCoords = typeof clientX === 'number' && typeof clientY === 'number' && (clientX > 0 || clientY > 0);
+  const x = hasCoords && window.innerWidth > 0 ? Math.min(0.98, Math.max(0.02, clientX / window.innerWidth)) : 0.5;
+  const y = hasCoords && window.innerHeight > 0 ? Math.min(0.98, Math.max(0.02, clientY / window.innerHeight)) : 0.6;
+  try {
+    confetti({
+      particleCount: 28,
+      spread: 64,
+      startVelocity: 28,
+      ticks: 110,
+      scalar: 0.85,
+      origin: { x, y },
+      colors: ['#f59e0b', '#2563eb', '#10b981', '#ffffff', '#fbbf24'],
+      disableForReducedMotion: false
     });
   } catch {}
 }

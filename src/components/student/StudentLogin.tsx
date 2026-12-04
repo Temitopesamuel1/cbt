@@ -1,23 +1,26 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect } from 'react';
+import { motion } from 'motion/react';
 import {
-  GraduationCap,
   KeyRound,
-  Hash,
   AlertCircle,
   ArrowRight,
-  ShieldCheck,
-  Sparkles,
-  History,
-  X,
-  CheckCircle2,
-  Copy,
-  UserCheck,
   Mail,
   Lock,
-  School
+  Fingerprint,
+  ShieldCheck
 } from 'lucide-react';
 import { Student, SavedStudentLogin, SchoolSettings } from '../../types/cbt';
-import { authenticateStudentWithCredentials, fetchStudents } from '../../services/firebase';
+import {
+  authenticateStudentWithCredentials,
+  authenticateByVerifiedPasskey
+} from '../../services/firebase';
+import { CampusPhotoBackdrop } from '../common/CampusPhotoBackdrop';
+import { soundscape } from '../../services/soundscape';
+import {
+  getStoredDevicePasskey,
+  verifyDevicePasskey,
+  StoredDevicePasskey
+} from '../../utils/security';
 
 interface StudentLoginProps {
   onLoginSuccess: (student: Student) => void;
@@ -33,13 +36,15 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
   const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [registeredStudents, setRegisteredStudents] = useState<Student[]>([]);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [savedLogins, setSavedLogins] = useState<SavedStudentLogin[]>([]);
+  const [savedPasskey] = useState<StoredDevicePasskey | null>(() => getStoredDevicePasskey('student'));
 
-  // Load saved logins and student roster
   useEffect(() => {
     try {
-      const stored = localStorage.getItem('prime_edutech_saved_students') || localStorage.getItem('prime_cbt_saved_student_logins');
+      const stored =
+        localStorage.getItem('prime_edutech_saved_students') ||
+        localStorage.getItem('prime_cbt_saved_student_logins');
       if (stored) {
         const parsed: SavedStudentLogin[] = JSON.parse(stored);
         setSavedLogins(parsed);
@@ -47,50 +52,8 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
           setStudentCodeOrId(parsed[0].accessCode || parsed[0].admissionNumber);
         }
       }
-    } catch (e) {
-      console.warn('Error reading saved logins:', e);
-    }
-
-    const loadRoster = async () => {
-      try {
-        const students = await fetchStudents();
-        if (students && students.length > 0) {
-          setRegisteredStudents(students.filter(s => s.status === 'active'));
-        }
-      } catch (err) {
-        console.warn('Student roster fetch:', err);
-      }
-    };
-    loadRoster();
+    } catch {}
   }, []);
-
-  // Real-time matched candidate preview for passcode mode (strict priority: Passcode > ID > unique Admission No)
-  const { matchedStudentPreview, duplicateAdmissionWarning } = useMemo(() => {
-    const clean = studentCodeOrId.trim().toUpperCase();
-    if (!clean || clean.length < 3) {
-      return { matchedStudentPreview: null as Student | null, duplicateAdmissionWarning: false };
-    }
-    const byAccessCode = registeredStudents.find(
-      s => s.accessCode && s.accessCode.trim().toUpperCase() === clean
-    );
-    if (byAccessCode) {
-      return { matchedStudentPreview: byAccessCode, duplicateAdmissionWarning: false };
-    }
-    const byDocId = registeredStudents.find(s => s.id.trim().toUpperCase() === clean);
-    if (byDocId) {
-      return { matchedStudentPreview: byDocId, duplicateAdmissionWarning: false };
-    }
-    const admMatches = registeredStudents.filter(
-      s => (s.admissionNumber || '').trim().toUpperCase() === clean
-    );
-    if (admMatches.length === 1) {
-      return { matchedStudentPreview: admMatches[0], duplicateAdmissionWarning: false };
-    }
-    if (admMatches.length > 1) {
-      return { matchedStudentPreview: null, duplicateAdmissionWarning: true };
-    }
-    return { matchedStudentPreview: null, duplicateAdmissionWarning: false };
-  }, [studentCodeOrId, registeredStudents]);
 
   const saveLoginToDevice = (student: Student) => {
     try {
@@ -109,22 +72,7 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
       const updated = [newEntry, ...currentSaved].slice(0, 5);
       setSavedLogins(updated);
       localStorage.setItem('prime_edutech_saved_students', JSON.stringify(updated));
-    } catch (e) {
-      console.warn('Could not store student login:', e);
-    }
-  };
-
-  const removeSavedLogin = (admNumber: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    const updated = savedLogins.filter(s => s.admissionNumber.toUpperCase() !== admNumber.toUpperCase());
-    setSavedLogins(updated);
-    localStorage.setItem('prime_edutech_saved_students', JSON.stringify(updated));
-  };
-
-  const handleSelectSaved = (saved: SavedStudentLogin) => {
-    const code = saved.accessCode || saved.admissionNumber;
-    setStudentCodeOrId(code);
-    setError(null);
+    } catch {}
   };
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -154,32 +102,63 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
     }
 
     setLoading(true);
-
     try {
       const res = await authenticateStudentWithCredentials(identifier, password || undefined);
       if (!res.success || !res.student) {
         setError(res.error || 'Authentication failed. Please verify your credentials.');
-        setLoading(false);
         return;
       }
 
       if (rememberMe) saveLoginToDevice(res.student);
       onLoginSuccess(res.student);
-    } catch (err) {
-      console.error('Student login error:', err);
+    } catch {
       setError('Unable to authenticate at this moment. Please check network connection and retry.');
     } finally {
       setLoading(false);
     }
   };
 
+  const handlePasskeyUnlock = async () => {
+    if (!savedPasskey) return;
+    setError(null);
+    setPasskeyBusy(true);
+    try {
+      const bio = await verifyDevicePasskey('student');
+      if (!bio.success) {
+        setError(bio.error || 'Biometric verification cancelled.');
+        return;
+      }
+      const res = await authenticateByVerifiedPasskey('student', savedPasskey.userId);
+      if (res.success && res.student) {
+        onLoginSuccess(res.student);
+      } else {
+        setError(res.error || 'Student biometric profile unavailable.');
+      }
+    } finally {
+      setPasskeyBusy(false);
+    }
+  };
+
   return (
-    <div className="min-h-[calc(100vh-4rem)] bg-slate-50 py-10 px-4 sm:px-6 lg:px-8 flex items-center justify-center">
-      <div className="max-w-lg w-full space-y-6">
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 sm:p-8">
+    <div className="relative min-h-[calc(100vh-4rem)] overflow-hidden py-10 px-4 sm:px-6 lg:px-8 flex flex-col items-center justify-center">
+      {/* Large Animated Real-Human Photographic Background Underlayer */}
+      <CampusPhotoBackdrop variant="light" showSceneSwitcher />
+
+      <motion.div
+        initial={{ opacity: 0, y: 18, scale: 0.98 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
+        className="relative z-10 max-w-lg w-full space-y-4"
+      >
+        <div className="bg-white/92 backdrop-blur-md rounded-2xl border border-white/70 shadow-2xl p-6 sm:p-8">
           {/* Header */}
           <div className="text-center space-y-2 mb-6">
-            <div className="w-16 h-16 rounded-2xl bg-white p-1.5 flex items-center justify-center mx-auto shadow-md border-2 border-amber-400 overflow-hidden">
+            <motion.div
+              whileHover={{ scale: 1.07, rotate: -3 }}
+              whileTap={{ scale: 0.95 }}
+              onClick={() => soundscape.playSfx('spark')}
+              className="w-16 h-16 rounded-2xl bg-white p-1.5 flex items-center justify-center mx-auto shadow-md border-2 border-amber-400 overflow-hidden cursor-pointer animate-float-slow"
+            >
               <img
                 src={(settings?.schoolLogo || '').trim() || '/school-logo.png'}
                 alt={settings?.schoolName || 'School Logo'}
@@ -192,14 +171,28 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
                   }
                 }}
               />
-            </div>
+            </motion.div>
             <h1 className="text-2xl font-black text-slate-900 tracking-tight">
               Student Information Portal
             </h1>
-            <p className="text-xs text-slate-500 max-w-sm mx-auto">
-              Access your scheduled CBT examinations, live Continuous Assessment grades, and cumulative university transcript.
+            <p className="text-xs text-slate-600 max-w-sm mx-auto">
+              Protected portal for CBT examinations, live Continuous Assessment grades, and official transcripts.
             </p>
           </div>
+
+          {savedPasskey && (
+            <button
+              type="button"
+              onClick={handlePasskeyUnlock}
+              disabled={passkeyBusy}
+              className="w-full mb-4 py-2.5 px-4 bg-blue-50 hover:bg-blue-100 text-blue-950 font-bold text-xs rounded-xl border border-blue-200 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <Fingerprint className="w-4 h-4 text-blue-700" />
+              <span>
+                {passkeyBusy ? 'Verifying Biometrics...' : `Quick Sign-In as ${savedPasskey.displayName} (Biometrics)`}
+              </span>
+            </button>
+          )}
 
           {/* Authentication Mode Switcher */}
           <div className="grid grid-cols-2 p-1 bg-slate-100 rounded-xl mb-6">
@@ -236,7 +229,6 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
             </button>
           </div>
 
-          {/* Error Banner */}
           {error && (
             <div className="mb-6 p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-3">
               <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
@@ -247,13 +239,17 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
             </div>
           )}
 
-          {/* Form */}
           <form onSubmit={handleLogin} className="space-y-4">
             {loginMode === 'passcode' ? (
               <div className="space-y-2">
-                <label className="text-xs font-bold uppercase tracking-wider text-slate-700 block">
-                  Student Passcode or Admission No
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-bold uppercase tracking-wider text-slate-700 block">
+                    Student Passcode or Admission No
+                  </label>
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700">
+                    <ShieldCheck className="w-3 h-3" /> Privacy Locked
+                  </span>
+                </div>
                 <div className="relative">
                   <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
                   <input
@@ -268,27 +264,6 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
                     className="w-full pl-10 pr-4 py-3 rounded-xl border border-slate-300 text-sm font-mono font-bold tracking-wider focus:outline-none focus:ring-2 focus:ring-blue-900"
                   />
                 </div>
-
-                {/* Candidate preview */}
-                {matchedStudentPreview && (
-                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center gap-3 animate-fadeIn">
-                    <UserCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <div className="text-xs">
-                      <strong className="text-emerald-950 block">{matchedStudentPreview.fullName}</strong>
-                      <span className="text-emerald-700">Enrolled: {matchedStudentPreview.classGrade} ({matchedStudentPreview.admissionNumber})</span>
-                    </div>
-                  </div>
-                )}
-
-                {duplicateAdmissionWarning && (
-                  <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex items-start gap-2.5 text-xs text-amber-900 animate-fadeIn">
-                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <div>
-                      <strong className="block font-bold">Multiple Students Share This Admission Number</strong>
-                      <span>Please enter your unique <span className="font-mono font-bold">PRM-...</span> Student Passcode or sign in via Connected Email to open your exact profile.</span>
-                    </div>
-                  </div>
-                )}
               </div>
             ) : (
               <div className="space-y-3">
@@ -356,7 +331,6 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
             </button>
           </form>
 
-          {/* Teacher Portal Switch */}
           <div className="mt-6 pt-6 border-t border-slate-100 text-center">
             <span className="text-xs text-slate-500">Are you a faculty instructor? </span>
             <button
@@ -367,7 +341,7 @@ export const StudentLogin: React.FC<StudentLoginProps> = ({ onLoginSuccess, onNa
             </button>
           </div>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 };

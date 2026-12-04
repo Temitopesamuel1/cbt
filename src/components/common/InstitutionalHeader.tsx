@@ -5,7 +5,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 import { useSoundscape } from '../../services/soundscape';
 
 interface InstitutionalHeaderProps {
-  currentPortal: 'landing' | 'teacher' | 'student' | 'admin';
+  currentPortal: 'landing' | 'teacher' | 'student' | 'parent' | 'admin';
   currentRoute: string;
   onNavigate: (route: string) => void;
   userDisplayName?: string | null;
@@ -53,6 +53,7 @@ export const InstitutionalHeader: React.FC<InstitutionalHeaderProps> = ({
                 if (currentPortal === 'admin') onNavigate('/admin/dashboard');
                 else if (currentPortal === 'teacher') onNavigate('/teacher/dashboard');
                 else if (currentPortal === 'student') onNavigate('/student/dashboard');
+                else if (currentPortal === 'parent') onNavigate('/parent/dashboard');
                 else onNavigate('/');
               }
             }}
@@ -76,9 +77,19 @@ export const InstitutionalHeader: React.FC<InstitutionalHeaderProps> = ({
                 <span className={`text-[10px] uppercase font-bold tracking-widest px-1.5 py-0.5 rounded border ${
                   currentPortal === 'admin'
                     ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : currentPortal === 'parent'
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                     : 'bg-blue-950 text-blue-300 border-blue-800'
                 }`}>
-                  {currentPortal === 'admin' ? 'Admin Authority' : currentPortal === 'teacher' ? 'Staff Portal' : currentPortal === 'student' ? 'Student Portal' : 'Assessment'}
+                  {currentPortal === 'admin'
+                    ? 'Admin Authority'
+                    : currentPortal === 'teacher'
+                    ? 'Staff Portal'
+                    : currentPortal === 'student'
+                    ? 'Student Portal'
+                    : currentPortal === 'parent'
+                    ? 'Parent Portal'
+                    : 'Assessment'}
                 </span>
               </div>
               <div className="text-[11px] text-amber-300/90 hidden sm:block font-medium">
@@ -242,7 +253,13 @@ export const InstitutionalHeader: React.FC<InstitutionalHeaderProps> = ({
                     {userDisplayName}
                   </div>
                   <div className="text-[10px] text-slate-400 capitalize">
-                    {currentPortal === 'admin' ? 'Institutional Administrator' : currentPortal === 'teacher' ? 'Faculty Staff' : 'Student Candidate'}
+                    {currentPortal === 'admin'
+                      ? 'Institutional Administrator'
+                      : currentPortal === 'teacher'
+                      ? 'Faculty Staff'
+                      : currentPortal === 'parent'
+                      ? 'Parent / Guardian'
+                      : 'Student Candidate'}
                   </div>
                 </div>
                 {onLogout && (

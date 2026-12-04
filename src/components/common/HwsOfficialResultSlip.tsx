@@ -11,8 +11,10 @@ import {
   AlertCircle,
   Eye,
   Upload,
-  RotateCcw
+  RotateCcw,
+  ShieldCheck
 } from 'lucide-react';
+import QRCode from 'qrcode';
 import {
   Student,
   Subject,
@@ -36,10 +38,12 @@ import {
   deleteAssessmentRecord,
   fetchSubjects,
   saveSchoolSettings,
-  subscribeSchoolSettings
+  subscribeSchoolSettings,
+  publishResultVerificationRecord
 } from '../../services/firebase';
 import { compressLogoFile } from '../../services/imageUtils';
 import { DEFAULT_SCHOOL_SETTINGS, DEFAULT_SUBJECTS } from '../../data/initialSchoolData';
+import { buildResultVerificationId, computeResultDigest } from '../../utils/security';
 
 export type ResultPrintOrientation = 'portrait' | 'landscape';
 
@@ -770,6 +774,100 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       computedAverage: subjectsWithScores > 0 ? (grandTotal / subjectsWithScores).toFixed(1) + '%' : '0.0%'
     };
   }, [displayedSubjects]);
+
+  const verificationMeta = useMemo(() => {
+    const sess = formData.academicSession || academicSession || '2025/2026';
+    const trm = formData.term || term || '1st Term';
+    const adm = formData.admissionNumber || student.admissionNumber || '';
+    const verificationId = buildResultVerificationId(student.id, sess, trm);
+    const avgNumeric =
+      totals.subjectsWithScores > 0
+        ? Number((totals.grandTotal / totals.subjectsWithScores).toFixed(1))
+        : 0;
+    const digest = computeResultDigest({
+      studentId: student.id,
+      admissionNumber: adm,
+      academicSession: sess,
+      term: trm,
+      subjectCount: totals.subjectsWithScores,
+      grandTotal: totals.grandTotal,
+      averagePct: avgNumeric
+    });
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const verifyUrl = `${origin}/verify?code=${encodeURIComponent(verificationId)}&sig=${encodeURIComponent(digest)}`;
+    return {
+      verificationId,
+      digest,
+      verifyUrl,
+      avgNumeric,
+      sess,
+      trm,
+      adm
+    };
+  }, [
+    student.id,
+    student.admissionNumber,
+    formData.admissionNumber,
+    formData.academicSession,
+    formData.term,
+    academicSession,
+    term,
+    totals.grandTotal,
+    totals.subjectsWithScores
+  ]);
+
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const lastPublishedVerKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    let active = true;
+    QRCode.toDataURL(verificationMeta.verifyUrl, {
+      width: 112,
+      margin: 1,
+      color: { dark: '#0f172a', light: '#ffffff' }
+    })
+      .then((url) => {
+        if (active) setQrDataUrl(url);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [verificationMeta.verifyUrl]);
+
+  useEffect(() => {
+    if (totals.subjectsWithScores <= 0) return;
+    const key = `${verificationMeta.verificationId}|${verificationMeta.digest}|${Boolean(student.resultWithheld)}|${formData.studentName || student.fullName}`;
+    if (lastPublishedVerKeyRef.current === key) return;
+    lastPublishedVerKeyRef.current = key;
+
+    void publishResultVerificationRecord({
+      id: verificationMeta.verificationId,
+      studentId: student.id,
+      admissionNumber: verificationMeta.adm,
+      studentName: formData.studentName || student.fullName,
+      classGrade: formData.classGrade || student.classGrade,
+      academicSession: verificationMeta.sess,
+      term: verificationMeta.trm,
+      subjectCount: totals.subjectsWithScores,
+      grandTotal: totals.grandTotal,
+      averagePct: verificationMeta.avgNumeric,
+      digest: verificationMeta.digest,
+      withheld: Boolean(student.resultWithheld),
+      issuedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    }).catch(() => {});
+  }, [
+    totals.subjectsWithScores,
+    totals.grandTotal,
+    verificationMeta,
+    student.id,
+    student.resultWithheld,
+    student.fullName,
+    student.classGrade,
+    formData.studentName,
+    formData.classGrade
+  ]);
 
   // Save ALL edited fields (Term Report + Subject CA Scores + School Header Settings)
   const handleSaveReport = async () => {
@@ -2256,6 +2354,29 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
                 </g>
               </svg>
             </div>
+          </div>
+
+          {/* Compact Tamper-Proof QR Digital Verification Seal */}
+          <div className="mt-1.5 border border-slate-800 bg-slate-50 px-2.5 py-1 flex items-center justify-between gap-3 text-[9px]">
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+              <div className="min-w-0 leading-tight">
+                <div className="font-black text-slate-950 uppercase tracking-wide flex items-center gap-1.5">
+                  <span>Official Digital Seal Verified</span>
+                  <span className="font-mono text-emerald-800">[{verificationMeta.digest}]</span>
+                </div>
+                <div className="text-slate-600 truncate font-mono">
+                  Scan QR or verify online at /verify · Code: {verificationMeta.verificationId}
+                </div>
+              </div>
+            </div>
+            {qrDataUrl && (
+              <img
+                src={qrDataUrl}
+                alt="Result Verification QR"
+                className="w-10 h-10 border border-slate-300 bg-white p-0.5 shrink-0"
+              />
+            )}
           </div>
         </section>
       </div>

@@ -15,10 +15,12 @@ import {
   AlertCircle,
   CheckCircle2,
   Lock,
-  UserCheck
+  UserCheck,
+  LogOut
 } from 'lucide-react';
 import { AdminUser } from '../../types/cbt';
-import { saveAdmin, deleteAdmin } from '../../services/firebase';
+import { saveAdmin, deleteAdmin, revokeUserSessions } from '../../services/firebase';
+import { isHashedSecret } from '../../utils/security';
 
 interface AdminUserManagementTabProps {
   currentAdminEmail: string;
@@ -103,7 +105,7 @@ export const AdminUserManagementTab: React.FC<AdminUserManagementTabProps> = ({
       fullName: admin.fullName,
       email: admin.email,
       role: admin.role,
-      passcode: admin.passcode,
+      passcode: isHashedSecret(admin.passcode) ? '' : admin.passcode,
       phoneNumber: admin.phoneNumber || '',
       status: admin.status
     });
@@ -112,7 +114,7 @@ export const AdminUserManagementTab: React.FC<AdminUserManagementTabProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.fullName.trim() || !form.email.trim() || !form.passcode.trim()) {
+    if (!form.fullName.trim() || !form.email.trim() || (!editingAdmin && !form.passcode.trim())) {
       showNotification('Please fill in Administrator Full Name, Email, and Security Passcode.', 'error');
       return;
     }
@@ -121,13 +123,14 @@ export const AdminUserManagementTab: React.FC<AdminUserManagementTabProps> = ({
     const isMainAdmin = cleanEmail === 'fathertemitope@gmail.com' || editingAdmin?.isMainSuperAdmin;
 
     const adminId = editingAdmin ? editingAdmin.id : `admin_${cleanEmail.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    const resolvedPasscode = form.passcode.trim() || editingAdmin?.passcode || '';
 
     const newAdmin: AdminUser = {
       id: adminId,
       fullName: form.fullName.trim(),
       email: cleanEmail,
       role: isMainAdmin ? 'super_admin' : form.role,
-      passcode: form.passcode.trim(),
+      passcode: resolvedPasscode,
       phoneNumber: form.phoneNumber.trim(),
       status: form.status,
       isMainSuperAdmin: isMainAdmin,
@@ -263,7 +266,12 @@ export const AdminUserManagementTab: React.FC<AdminUserManagementTabProps> = ({
                       </td>
 
                       <td className="py-3.5 px-4">
-                        {isCurrentSuperAdmin || isCurrent ? (
+                        {isHashedSecret(admin.passcode) ? (
+                          <span className="inline-flex items-center gap-1.5 bg-emerald-50 text-emerald-800 font-bold text-[11px] px-2.5 py-1 rounded-lg border border-emerald-200">
+                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>Encrypted (SHA-256)</span>
+                          </span>
+                        ) : isCurrentSuperAdmin || isCurrent ? (
                           <div className="inline-flex items-center gap-1.5 bg-slate-900 text-amber-300 font-mono text-xs px-2.5 py-1 rounded-lg border border-slate-800">
                             <span>{showPass ? admin.passcode : '••••••••'}</span>
                             <button
@@ -319,6 +327,19 @@ export const AdminUserManagementTab: React.FC<AdminUserManagementTabProps> = ({
                               title="Edit Administrator"
                             >
                               <Edit3 className="w-4 h-4" />
+                            </button>
+                          )}
+                          {isCurrentSuperAdmin && !isCurrent && (
+                            <button
+                              onClick={async () => {
+                                await revokeUserSessions('admin', admin.id, currentAdminEmail, admin.email);
+                                onAdminsUpdated();
+                                showNotification(`All active sessions revoked for ${admin.fullName}.`);
+                              }}
+                              className="p-1.5 text-amber-600 hover:text-amber-800 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
+                              title="Force Sign Out Active Sessions"
+                            >
+                              <LogOut className="w-4 h-4" />
                             </button>
                           )}
                           {isCurrentSuperAdmin && !isChief && (
@@ -445,8 +466,8 @@ export const AdminUserManagementTab: React.FC<AdminUserManagementTabProps> = ({
                 </div>
                 <input
                   type="text"
-                  required
-                  placeholder="••••••••••••"
+                  required={!editingAdmin}
+                  placeholder={editingAdmin ? 'Leave blank to keep existing encrypted key' : 'Enter new security key'}
                   value={form.passcode}
                   onChange={(e) => setForm({ ...form, passcode: e.target.value })}
                   className="w-full px-3.5 py-2.5 text-sm bg-slate-900 text-amber-300 font-mono font-black border border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-500"

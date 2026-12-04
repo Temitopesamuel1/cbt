@@ -1,17 +1,26 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState } from 'react';
+import { motion } from 'motion/react';
 import {
-  ShieldCheck,
   KeyRound,
   AlertCircle,
   ArrowRight,
-  Sparkles,
-  School,
   Lock,
-  CheckCircle2,
-  BookOpen
+  ShieldCheck,
+  Fingerprint
 } from 'lucide-react';
 import { StaffMember, SchoolSettings } from '../../types/cbt';
-import { authenticateStaffWithCredentials, fetchStaffMembers } from '../../services/firebase';
+import {
+  authenticateStaffWithCredentials,
+  signInTeacherWithGoogle,
+  authenticateByVerifiedPasskey
+} from '../../services/firebase';
+import { CampusPhotoBackdrop } from '../common/CampusPhotoBackdrop';
+import { soundscape } from '../../services/soundscape';
+import {
+  getStoredDevicePasskey,
+  verifyDevicePasskey,
+  StoredDevicePasskey
+} from '../../utils/security';
 
 interface TeacherLoginProps {
   onLoginSuccess: (staff: StaffMember) => void;
@@ -24,30 +33,9 @@ export const TeacherLogin: React.FC<TeacherLoginProps> = ({ onLoginSuccess, onNa
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [enrolledStaff, setEnrolledStaff] = useState<StaffMember[]>([]);
-
-  // Load registered staff roster for quick lookup and preview
-  useEffect(() => {
-    fetchStaffMembers()
-      .then(list => {
-        if (list && list.length > 0) {
-          setEnrolledStaff(list.filter(s => s.status === 'active'));
-        }
-      })
-      .catch(err => console.warn('Staff roster fetch error:', err));
-  }, []);
-
-  // Real-time matched staff preview
-  const matchedStaff = useMemo(() => {
-    const clean = uniqueStaffId.trim().toUpperCase();
-    if (!clean || clean.length < 3) return null;
-    return enrolledStaff.find(
-      s => (s.uniqueId && s.uniqueId.toUpperCase() === clean) ||
-           s.email.toLowerCase() === uniqueStaffId.trim().toLowerCase()
-    );
-  }, [uniqueStaffId, enrolledStaff]);
-
-  const hasPasswordSet = Boolean(matchedStaff && matchedStaff.password && matchedStaff.password.trim().length > 0);
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [savedPasskey] = useState<StoredDevicePasskey | null>(() => getStoredDevicePasskey('teacher'));
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -60,44 +48,76 @@ export const TeacherLogin: React.FC<TeacherLoginProps> = ({ onLoginSuccess, onNa
     }
 
     setLoading(true);
-
     try {
-      // Authenticate strictly against the database with credentials (supports ID or Email)
       const res = await authenticateStaffWithCredentials(cleanInput, password);
-
-      if (!res.success) {
+      if (!res.success || !res.staff) {
         setError(res.error || 'Authentication denied. Please check your credentials.');
-        setLoading(false);
         return;
       }
-
-      if (!res.staff) {
-        setError(`Access Denied: Staff ID or Email "${cleanInput}" does not exist in the faculty database.`);
-        setLoading(false);
-        return;
-      }
-
       onLoginSuccess(res.staff);
-    } catch (err) {
-      console.error('Teacher authentication error:', err);
+    } catch {
       setError('Connection to faculty authentication service failed. Please check your network and retry.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleQuickFill = (staff: StaffMember) => {
-    setUniqueStaffId(staff.uniqueId);
+  const handleGoogleSignIn = async () => {
     setError(null);
+    setGoogleBusy(true);
+    try {
+      const res = await signInTeacherWithGoogle();
+      if (res.success && res.staff) {
+        onLoginSuccess(res.staff);
+      } else {
+        setError(res.error || 'Could not match verified Google email to an active Faculty profile.');
+      }
+    } finally {
+      setGoogleBusy(false);
+    }
+  };
+
+  const handlePasskeySignIn = async () => {
+    if (!savedPasskey) return;
+    setError(null);
+    setPasskeyBusy(true);
+    try {
+      const bio = await verifyDevicePasskey('teacher');
+      if (!bio.success) {
+        setError(bio.error || 'Biometric verification cancelled.');
+        return;
+      }
+      const res = await authenticateByVerifiedPasskey('teacher', savedPasskey.userId);
+      if (res.success && res.staff) {
+        onLoginSuccess(res.staff);
+      } else {
+        setError(res.error || 'Faculty passkey account unavailable.');
+      }
+    } finally {
+      setPasskeyBusy(false);
+    }
   };
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] bg-slate-50 py-10 px-4 sm:px-6 lg:px-8 flex items-center justify-center">
-      <div className="max-w-md w-full space-y-6">
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 sm:p-8">
+    <div className="relative min-h-[calc(100vh-4rem)] overflow-hidden py-10 px-4 sm:px-6 lg:px-8 flex flex-col items-center justify-center">
+      {/* Large Animated Real-Human Photographic Background Underlayer */}
+      <CampusPhotoBackdrop variant="light" showSceneSwitcher />
+
+      <motion.div
+        initial={{ opacity: 0, y: 18, scale: 0.98 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
+        className="relative z-10 max-w-md w-full space-y-6"
+      >
+        <div className="bg-white/92 backdrop-blur-md rounded-2xl border border-white/70 shadow-2xl p-6 sm:p-8 space-y-5">
           {/* Header */}
-          <div className="flex items-center gap-3 pb-5 border-b border-slate-100 mb-6">
-            <div className="w-12 h-12 rounded-xl bg-white border-2 border-amber-400 p-1 flex items-center justify-center shadow-md overflow-hidden shrink-0">
+          <div className="flex items-center gap-3 pb-5 border-b border-slate-100">
+            <motion.div
+              whileHover={{ scale: 1.07, rotate: -3 }}
+              whileTap={{ scale: 0.95 }}
+              onClick={() => soundscape.playSfx('spark')}
+              className="w-12 h-12 rounded-xl bg-white border-2 border-amber-400 p-1 flex items-center justify-center shadow-md overflow-hidden shrink-0 cursor-pointer animate-float-slow"
+            >
               <img
                 src={(settings?.schoolLogo || '').trim() || '/school-logo.png'}
                 alt={settings?.schoolName || 'School Logo'}
@@ -110,23 +130,50 @@ export const TeacherLogin: React.FC<TeacherLoginProps> = ({ onLoginSuccess, onNa
                   }
                 }}
               />
-            </div>
+            </motion.div>
             <div>
               <h1 className="text-xl font-black text-slate-900">Faculty Staff Portal</h1>
-              <p className="text-xs text-slate-500">
-                Authorized teacher examination & curriculum administration
+              <p className="text-xs text-slate-600">
+                Verified teacher examination & curriculum administration
               </p>
             </div>
           </div>
 
           {error && (
-            <div className="mb-6 p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-start gap-2.5">
+            <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-start gap-2.5">
               <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
               <div>
                 <strong>Authentication Denied:</strong> {error}
               </div>
             </div>
           )}
+
+          {/* Verified Google & Biometric Passkey Quick Access */}
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={googleBusy || loading}
+              className="w-full py-2.5 px-4 bg-slate-50 hover:bg-slate-100 text-slate-900 font-bold text-xs rounded-xl border border-slate-300 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+            >
+              <ShieldCheck className="w-4 h-4 text-blue-700" />
+              <span>{googleBusy ? 'Verifying Google Email...' : 'Sign In with Google (Registered Faculty Email)'}</span>
+            </button>
+
+            {savedPasskey && (
+              <button
+                type="button"
+                onClick={handlePasskeySignIn}
+                disabled={passkeyBusy}
+                className="w-full py-2.5 px-4 bg-amber-50 hover:bg-amber-100 text-amber-950 font-bold text-xs rounded-xl border border-amber-300 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                <Fingerprint className="w-4 h-4 text-amber-700" />
+                <span>
+                  {passkeyBusy ? 'Verifying Biometrics...' : `Unlock as ${savedPasskey.displayName} (Biometrics)`}
+                </span>
+              </button>
+            )}
+          </div>
 
           {/* Form */}
           <form onSubmit={handleLogin} className="space-y-4">
@@ -136,83 +183,43 @@ export const TeacherLogin: React.FC<TeacherLoginProps> = ({ onLoginSuccess, onNa
                   <KeyRound className="w-3.5 h-3.5 text-slate-400" />
                   <span>Unique Staff ID or Registered Email</span>
                 </label>
-                <span className="text-[11px] text-slate-500 font-medium">Faculty Access</span>
+                <span className="text-[11px] text-slate-500 font-medium">Privacy Protected</span>
               </div>
 
-              <div className="relative">
-                <input
-                  type="text"
-                  required
-                  autoFocus
-                  placeholder="e.g. TCH-1001 or teacher@honeysworld.edu"
-                  value={uniqueStaffId}
-                  onChange={(e) => {
-                    setUniqueStaffId(e.target.value);
-                    setError(null);
-                  }}
-                  className="w-full px-3.5 py-3 text-sm sm:text-base font-semibold border-2 border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900 focus:border-slate-900 text-slate-900 placeholder:text-xs placeholder:text-slate-400"
-                />
-              </div>
-              <p className="text-[11px] text-slate-400 mt-1.5">
-                Log in with your official Staff ID or your connected profile email address.
-              </p>
+              <input
+                type="text"
+                required
+                autoFocus
+                placeholder="e.g. TCH-1001 or teacher@honeysworld.edu"
+                value={uniqueStaffId}
+                onChange={(e) => {
+                  setUniqueStaffId(e.target.value);
+                  setError(null);
+                }}
+                className="w-full px-3.5 py-3 text-sm sm:text-base font-semibold border-2 border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900 focus:border-slate-900 text-slate-900 placeholder:text-xs placeholder:text-slate-400"
+              />
             </div>
 
-            {/* Teacher Password Field */}
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label className="block text-xs font-bold text-slate-700 flex items-center gap-1.5">
                   <Lock className="w-3.5 h-3.5 text-slate-400" />
                   <span>Teacher Password</span>
                 </label>
-                {hasPasswordSet ? (
-                  <span className="text-[10px] text-amber-800 bg-amber-50 px-2 py-0.5 rounded font-bold border border-amber-200">
-                    Password Protected
-                  </span>
-                ) : (
-                  <span className="text-[10px] text-slate-400">
-                    Set in Profile
-                  </span>
-                )}
+                <span className="text-[10px] text-slate-500">Encrypted Verification</span>
               </div>
 
-              <div className="relative">
-                <input
-                  type="password"
-                  placeholder={hasPasswordSet ? "Enter your faculty password" : "Enter password (leave blank if first time)"}
-                  value={password}
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    setError(null);
-                  }}
-                  className="w-full px-3.5 py-2.5 text-sm border-2 border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900 focus:border-slate-900 text-slate-900 placeholder:text-xs placeholder:text-slate-400"
-                />
-              </div>
-              <p className="text-[11px] text-slate-400 mt-1">
-                {hasPasswordSet
-                  ? 'Enter the password you created in your profile settings.'
-                  : 'First login? Leave blank and proceed; then set your password in your profile.'}
-              </p>
+              <input
+                type="password"
+                placeholder="Enter password (leave blank if first time)"
+                value={password}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  setError(null);
+                }}
+                className="w-full px-3.5 py-2.5 text-sm border-2 border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-slate-900 focus:border-slate-900 text-slate-900 placeholder:text-xs placeholder:text-slate-400"
+              />
             </div>
-
-            {/* Live Verified Staff Preview */}
-            {matchedStaff && (
-              <div className="p-3 bg-blue-50 border border-blue-200 rounded-xl text-xs space-y-1 animate-fadeIn">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-blue-950 flex items-center gap-1.5">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-blue-700" />
-                    <span>{matchedStaff.fullName}</span>
-                  </span>
-                  <span className="text-[10px] uppercase font-bold text-blue-800 bg-blue-100 px-2 py-0.5 rounded border border-blue-300">
-                    {matchedStaff.role.toUpperCase()}
-                  </span>
-                </div>
-                <div className="text-[11px] text-blue-700 flex items-center gap-1">
-                  <BookOpen className="w-3 h-3" />
-                  <span>Subject: <strong>{matchedStaff.assignedSubjectNames.join(', ')}</strong></span>
-                </div>
-              </div>
-            )}
 
             <button
               type="submit"
@@ -224,18 +231,17 @@ export const TeacherLogin: React.FC<TeacherLoginProps> = ({ onLoginSuccess, onNa
             </button>
           </form>
 
-          {/* Security Notice */}
-          <div className="mt-6 pt-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+          <div className="pt-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
             <span>Student Candidate?</span>
             <button
               onClick={onNavigateToStudent}
-              className="font-bold text-blue-900 hover:underline"
+              className="font-bold text-blue-900 hover:underline cursor-pointer"
             >
               Student Portal →
             </button>
           </div>
         </div>
-      </div>
+      </motion.div>
     </div>
   );
 };

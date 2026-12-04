@@ -163,6 +163,14 @@ export const PWAInstallButton: React.FC<{ className?: string; label?: string }> 
               </p>
             </div>
 
+            {/* Play Store APK / AAB Ready Section */}
+            <div className="p-3.5 rounded-xl border bg-blue-50/70 border-blue-200 space-y-1 text-xs">
+              <div className="font-black text-blue-950">Google Play Store Android APK Ready</div>
+              <p className="text-slate-700 leading-relaxed">
+                Configured with Play Store package <span className="font-mono font-bold">com.honeysworld.cbtportal</span>, Digital Asset Links (<span className="font-mono">/.well-known/assetlinks.json</span>), Bubblewrap <span className="font-mono">twa-manifest.json</span>, and Capacitor Android config for signed <span className="font-mono">.apk</span> / <span className="font-mono">.aab</span> export.
+              </p>
+            </div>
+
             {/* Share / Copy App Link to Phone */}
             <div className="pt-1 flex flex-col sm:flex-row gap-2">
               <button

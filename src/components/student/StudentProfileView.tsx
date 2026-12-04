@@ -18,11 +18,20 @@ import {
   Phone,
   MapPin,
   Save,
-  AlertCircle
+  AlertCircle,
+  Fingerprint,
+  Trash2
 } from 'lucide-react';
 import { Student } from '../../types/cbt';
 import { updateStudentProfile } from '../../services/firebase';
 import { compressImageFile } from '../../services/imageUtils';
+import {
+  isPasskeySupported,
+  getStoredDevicePasskey,
+  registerDevicePasskey,
+  clearStoredDevicePasskey,
+  StoredDevicePasskey
+} from '../../utils/security';
 
 interface StudentProfileViewProps {
   student: Student;
@@ -55,6 +64,9 @@ export const StudentProfileView: React.FC<StudentProfileViewProps> = ({
   const [department, setDepartment] = useState(student.department || 'Science & Technology');
   const [bio, setBio] = useState(student.bio || '');
   const [passportUrl, setPassportUrl] = useState(student.passportUrl || '');
+  const [parentName, setParentName] = useState(student.parentName || '');
+  const [parentPhone, setParentPhone] = useState(student.parentPhone || '');
+  const [parentEmail, setParentEmail] = useState(student.parentEmail || '');
 
   // Password reset state
   const [newPassword, setNewPassword] = useState('');
@@ -68,6 +80,11 @@ export const StudentProfileView: React.FC<StudentProfileViewProps> = ({
   const [profileError, setProfileError] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedAdm, setCopiedAdm] = useState(false);
+  const [devicePasskey, setDevicePasskey] = useState<StoredDevicePasskey | null>(() =>
+    getStoredDevicePasskey('student')
+  );
+  const [passkeyMsg, setPasskeyMsg] = useState<string | null>(null);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
 
   useEffect(() => {
     setFirstName(student.firstName || '');
@@ -79,6 +96,9 @@ export const StudentProfileView: React.FC<StudentProfileViewProps> = ({
     setDepartment(student.department || 'Science & Technology');
     setBio(student.bio || '');
     setPassportUrl(student.passportUrl || '');
+    setParentName(student.parentName || '');
+    setParentPhone(student.parentPhone || '');
+    setParentEmail(student.parentEmail || '');
   }, [student.id, student.updatedAt]);
 
   // File upload handler for custom passport from phone or computer
@@ -125,6 +145,9 @@ export const StudentProfileView: React.FC<StudentProfileViewProps> = ({
       department: department || '',
       bio: bio.trim(),
       passportUrl: passportUrl || '',
+      parentName: parentName.trim(),
+      parentPhone: parentPhone.trim(),
+      parentEmail: parentEmail.trim().toLowerCase(),
       updatedAt: nowIso
     };
 
@@ -168,8 +191,8 @@ export const StudentProfileView: React.FC<StudentProfileViewProps> = ({
 
     setSaving(true);
     try {
-      await updateStudentProfile(student.id, { password: newPassword });
-      const mergedStudent: Student = { ...student, password: newPassword };
+      const updated = await updateStudentProfile(student.id, { password: newPassword });
+      const mergedStudent: Student = { ...student, ...updated };
 
       try {
         sessionStorage.setItem('prime_edutech_active_student', JSON.stringify(mergedStudent));
@@ -324,6 +347,70 @@ export const StudentProfileView: React.FC<StudentProfileViewProps> = ({
               <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 text-[11px] text-blue-900 leading-relaxed">
                 <strong>Multi-Credential Access:</strong> You can log into the student portal using your <strong>Unique Passcode</strong>, your <strong>Admission Number</strong>, or your <strong>Connected Email & Password</strong>.
               </div>
+
+              {isPasskeySupported() && (
+                <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2 text-left">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-emerald-950 flex items-center gap-1.5">
+                      <Fingerprint className="w-4 h-4 text-emerald-700" />
+                      <span>Biometric Passkey Unlock</span>
+                    </span>
+                    {devicePasskey?.userId === student.id && (
+                      <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-700 text-white">
+                        Active
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-emerald-900 leading-snug">
+                    {devicePasskey?.userId === student.id
+                      ? 'Fingerprint / Face ID quick unlock is enabled on this device.'
+                      : 'Enroll Fingerprint, Face ID, or Device PIN for instant one-tap portal login.'}
+                  </p>
+                  {passkeyMsg && (
+                    <p className="text-[10px] font-bold text-blue-900">{passkeyMsg}</p>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={passkeyBusy}
+                      onClick={async () => {
+                        setPasskeyBusy(true);
+                        setPasskeyMsg(null);
+                        const res = await registerDevicePasskey({
+                          portal: 'student',
+                          userId: student.id,
+                          identifier: student.admissionNumber,
+                          displayName: student.fullName
+                        });
+                        setPasskeyBusy(false);
+                        if (res.success) {
+                          setDevicePasskey(getStoredDevicePasskey('student'));
+                          setPasskeyMsg('Device biometric passkey saved!');
+                        } else {
+                          setPasskeyMsg(res.error || 'Could not enable passkey.');
+                        }
+                      }}
+                      className="flex-1 py-1.5 px-3 bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      {devicePasskey?.userId === student.id ? 'Re-register Device' : 'Enable Fingerprint / Face ID'}
+                    </button>
+                    {devicePasskey?.userId === student.id && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearStoredDevicePasskey('student');
+                          setDevicePasskey(null);
+                          setPasskeyMsg('Passkey removed from this browser.');
+                        }}
+                        className="p-1.5 bg-white border border-rose-200 text-rose-600 rounded-lg hover:bg-rose-50 cursor-pointer"
+                        title="Remove Passkey"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -496,6 +583,51 @@ export const StudentProfileView: React.FC<StudentProfileViewProps> = ({
                   onChange={e => setBio(e.target.value)}
                   className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-900"
                 />
+              </div>
+
+              {/* Parent / Guardian Contact Information */}
+              <div className="p-4 rounded-xl bg-emerald-50/60 border border-emerald-200 space-y-3">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-900">
+                  Parent / Guardian Contact Information
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                      Guardian Name
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Mr. / Mrs. Adebayo"
+                      value={parentName}
+                      onChange={e => setParentName(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-blue-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                      Guardian Phone
+                    </label>
+                    <input
+                      type="tel"
+                      placeholder="+234 800 000 0000"
+                      value={parentPhone}
+                      onChange={e => setParentPhone(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-blue-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-bold uppercase text-slate-500 block mb-1">
+                      Guardian Email
+                    </label>
+                    <input
+                      type="email"
+                      placeholder="parent@gmail.com"
+                      value={parentEmail}
+                      onChange={e => setParentEmail(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs focus:outline-none focus:ring-2 focus:ring-blue-900"
+                    />
+                  </div>
+                </div>
               </div>
 
               <div className="pt-2 flex justify-end">

@@ -17,7 +17,11 @@ import {
   Image as ImageIcon,
   ShieldAlert,
   ListOrdered,
-  X
+  X,
+  KeyRound,
+  Lock,
+  RefreshCw,
+  FileText
 } from 'lucide-react';
 import {
   Examination,
@@ -30,7 +34,8 @@ import {
   checkExamTimeWindow,
   resolveCaWeights,
   resolveExamTargetComponent,
-  formatTargetComponentLabel
+  formatTargetComponentLabel,
+  generateHallAccessPin
 } from '../../types/cbt';
 import {
   saveExamination,
@@ -105,6 +110,9 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
     enableAntiCheat: boolean;
     maxTabSwitches: number;
     requireFullscreen: boolean;
+    requireHallPin: boolean;
+    hallAccessPin: string;
+    enforceSingleDevice: boolean;
   }>({
     title: '',
     subjectId: '',
@@ -124,7 +132,10 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
     endDate: '',
     enableAntiCheat: false,
     maxTabSwitches: 3,
-    requireFullscreen: false
+    requireFullscreen: false,
+    requireHallPin: false,
+    hallAccessPin: generateHallAccessPin(),
+    enforceSingleDevice: false
   });
 
   // Question Manager Modal
@@ -138,6 +149,9 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
   const [editingQuestion, setEditingQuestion] = useState<Question | null>(null);
   const [questionForm, setQuestionForm] = useState<{
     questionNumber: number;
+    questionType: 'mcq' | 'theory';
+    maxMarks: number;
+    markingScheme: string;
     text: string;
     imageUrl: string;
     optionA: string;
@@ -149,6 +163,9 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
     explanation: string;
   }>({
     questionNumber: 1,
+    questionType: 'mcq',
+    maxMarks: 10,
+    markingScheme: '',
     text: '',
     imageUrl: '',
     optionA: '',
@@ -182,7 +199,10 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
       endDate: '',
       enableAntiCheat: false,
       maxTabSwitches: 3,
-      requireFullscreen: false
+      requireFullscreen: false,
+      requireHallPin: false,
+      hallAccessPin: generateHallAccessPin(),
+      enforceSingleDevice: false
     });
     setShowExamModal(true);
   };
@@ -210,7 +230,10 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
       endDate: exam.endDate || '',
       enableAntiCheat: Boolean(exam.enableAntiCheat),
       maxTabSwitches: exam.maxTabSwitches || 3,
-      requireFullscreen: Boolean(exam.requireFullscreen)
+      requireFullscreen: Boolean(exam.requireFullscreen),
+      requireHallPin: Boolean(exam.requireHallPin),
+      hallAccessPin: exam.hallAccessPin || generateHallAccessPin(),
+      enforceSingleDevice: Boolean(exam.enforceSingleDevice)
     });
     setShowExamModal(true);
   };
@@ -264,6 +287,9 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
       enableAntiCheat: examForm.enableAntiCheat,
       maxTabSwitches: Math.max(1, Number(examForm.maxTabSwitches) || 3),
       requireFullscreen: examForm.requireFullscreen,
+      requireHallPin: examForm.requireHallPin,
+      hallAccessPin: examForm.requireHallPin ? (examForm.hallAccessPin.trim() || generateHallAccessPin()) : '',
+      enforceSingleDevice: examForm.enforceSingleDevice,
       createdAt: editingExam ? editingExam.createdAt : new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -377,6 +403,9 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
     setEditingQuestion(null);
     setQuestionForm({
       questionNumber: examQuestions.length + 1,
+      questionType: 'mcq',
+      maxMarks: 10,
+      markingScheme: '',
       text: '',
       imageUrl: '',
       optionA: '',
@@ -394,6 +423,9 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
     setEditingQuestion(q);
     setQuestionForm({
       questionNumber: q.questionNumber,
+      questionType: q.questionType === 'theory' ? 'theory' : 'mcq',
+      maxMarks: q.maxMarks ?? 10,
+      markingScheme: q.markingScheme || '',
       text: q.text,
       imageUrl: q.imageUrl || '',
       optionA: q.optionA,
@@ -410,7 +442,12 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
   const handleSaveQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeExamForQuestions) return;
-    if (!questionForm.text.trim() || !questionForm.optionA.trim() || !questionForm.optionB.trim()) {
+    const isTheory = questionForm.questionType === 'theory';
+    if (!questionForm.text.trim()) {
+      showNotification('Please fill in the question prompt.', 'error');
+      return;
+    }
+    if (!isTheory && (!questionForm.optionA.trim() || !questionForm.optionB.trim())) {
       showNotification('Please fill in question text and at least options A and B.', 'error');
       return;
     }
@@ -420,13 +457,16 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
       id: qId,
       examId: activeExamForQuestions.id,
       questionNumber: Number(questionForm.questionNumber),
+      questionType: isTheory ? 'theory' : 'mcq',
+      maxMarks: isTheory ? Math.max(1, Number(questionForm.maxMarks) || 10) : 1,
+      markingScheme: isTheory ? questionForm.markingScheme.trim() : '',
       text: questionForm.text.trim(),
       imageUrl: questionForm.imageUrl.trim(),
-      optionA: questionForm.optionA.trim(),
-      optionB: questionForm.optionB.trim(),
-      optionC: questionForm.optionC.trim(),
-      optionD: questionForm.optionD.trim(),
-      correctOption: questionForm.correctOption,
+      optionA: isTheory ? '' : questionForm.optionA.trim(),
+      optionB: isTheory ? '' : questionForm.optionB.trim(),
+      optionC: isTheory ? '' : questionForm.optionC.trim(),
+      optionD: isTheory ? '' : questionForm.optionD.trim(),
+      correctOption: isTheory ? 'A' : questionForm.correctOption,
       subject: activeExamForQuestions.subjectName,
       topic: questionForm.topic.trim(),
       explanation: questionForm.explanation.trim()
@@ -612,8 +652,20 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
                   <tr key={exam.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="py-3.5 px-4 font-bold text-slate-900">
                       <div>{exam.title}</div>
-                      <div className="text-[11px] text-slate-400 font-normal mt-0.5">
-                        Author: {exam.teacherName || 'Faculty'}
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 font-normal mt-0.5">
+                        <span>Author: {exam.teacherName || 'Faculty'}</span>
+                        {exam.requireHallPin && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-200 font-mono font-bold text-[10px]">
+                            <KeyRound className="w-2.5 h-2.5" />
+                            PIN: {exam.hallAccessPin || 'ON'}
+                          </span>
+                        )}
+                        {exam.enforceSingleDevice && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 font-bold text-[10px]">
+                            <Lock className="w-2.5 h-2.5" />
+                            Single Device
+                          </span>
+                        )}
                       </div>
                     </td>
 
@@ -1025,6 +1077,61 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
                 )}
               </div>
 
+              {/* Exam Hall Access Control: Invigilator PIN & Single-Device Lock */}
+              <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2.5">
+                <div className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5 text-amber-700" />
+                  <span>Exam Hall Access & Device Lock Security</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={examForm.requireHallPin}
+                      onChange={(e) =>
+                        setExamForm({
+                          ...examForm,
+                          requireHallPin: e.target.checked,
+                          hallAccessPin: examForm.hallAccessPin || generateHallAccessPin()
+                        })
+                      }
+                      className="rounded text-amber-700"
+                    />
+                    <span>Require Hall Invigilator PIN</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer text-xs font-semibold text-slate-800">
+                    <input
+                      type="checkbox"
+                      checked={examForm.enforceSingleDevice}
+                      onChange={(e) => setExamForm({ ...examForm, enforceSingleDevice: e.target.checked })}
+                      className="rounded text-amber-700"
+                    />
+                    <Lock className="w-3 h-3 text-slate-600" />
+                    <span>Enforce Single-Device Session Lock</span>
+                  </label>
+                </div>
+                {examForm.requireHallPin && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <input
+                      type="text"
+                      maxLength={12}
+                      value={examForm.hallAccessPin}
+                      onChange={(e) => setExamForm({ ...examForm, hallAccessPin: e.target.value.toUpperCase() })}
+                      placeholder="6-digit Hall PIN"
+                      className="w-40 px-3 py-1.5 text-xs font-mono font-black tracking-widest bg-white border border-amber-300 rounded-lg text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setExamForm({ ...examForm, hallAccessPin: generateHallAccessPin() })}
+                      className="px-2.5 py-1.5 bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-300 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Regenerate PIN</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <div className="pt-4 border-t border-slate-100 flex justify-end gap-2">
                 <button
                   type="button"
@@ -1154,23 +1261,46 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-                      <div className={`p-2 rounded-lg border ${q.correctOption === 'A' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-white border-slate-200 text-slate-700'}`}>
-                        <span className="font-bold">A:</span> <FormattedAcademicText text={q.optionA} />
+                    {q.questionType === 'theory' ? (
+                      <div className="p-3 rounded-lg bg-indigo-50/70 border border-indigo-200 space-y-1 text-[11px]">
+                        <div className="flex items-center justify-between gap-2 font-bold text-indigo-950">
+                          <span className="inline-flex items-center gap-1">
+                            <FileText className="w-3.5 h-3.5 text-indigo-700" />
+                            Theory / Essay Written Response Question
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-indigo-900 text-white font-mono text-[10px]">
+                            Max: {q.maxMarks || 10} Marks
+                          </span>
+                        </div>
+                        {q.markingScheme && (
+                          <p className="text-slate-600 text-[11px]">
+                            <strong>Marking Guide:</strong> {q.markingScheme}
+                          </p>
+                        )}
                       </div>
-                      <div className={`p-2 rounded-lg border ${q.correctOption === 'B' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-white border-slate-200 text-slate-700'}`}>
-                        <span className="font-bold">B:</span> <FormattedAcademicText text={q.optionB} />
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                        <div className={`p-2 rounded-lg border ${q.correctOption === 'A' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-white border-slate-200 text-slate-700'}`}>
+                          <span className="font-bold">A:</span> <FormattedAcademicText text={q.optionA} />
+                        </div>
+                        <div className={`p-2 rounded-lg border ${q.correctOption === 'B' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-white border-slate-200 text-slate-700'}`}>
+                          <span className="font-bold">B:</span> <FormattedAcademicText text={q.optionB} />
+                        </div>
+                        <div className={`p-2 rounded-lg border ${q.correctOption === 'C' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-white border-slate-200 text-slate-700'}`}>
+                          <span className="font-bold">C:</span> <FormattedAcademicText text={q.optionC} />
+                        </div>
+                        <div className={`p-2 rounded-lg border ${q.correctOption === 'D' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-white border-slate-200 text-slate-700'}`}>
+                          <span className="font-bold">D:</span> <FormattedAcademicText text={q.optionD} />
+                        </div>
                       </div>
-                      <div className={`p-2 rounded-lg border ${q.correctOption === 'C' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-white border-slate-200 text-slate-700'}`}>
-                        <span className="font-bold">C:</span> <FormattedAcademicText text={q.optionC} />
-                      </div>
-                      <div className={`p-2 rounded-lg border ${q.correctOption === 'D' ? 'bg-emerald-50 border-emerald-300 text-emerald-900 font-bold' : 'bg-white border-slate-200 text-slate-700'}`}>
-                        <span className="font-bold">D:</span> <FormattedAcademicText text={q.optionD} />
-                      </div>
-                    </div>
+                    )}
 
                     <div className="flex items-center gap-3 text-[10px] text-slate-500 pt-1">
-                      <span className="font-semibold text-emerald-700">Correct Option: <strong>{q.correctOption}</strong></span>
+                      {q.questionType === 'theory' ? (
+                        <span className="font-semibold text-indigo-800">Teacher-Marked Essay ({q.maxMarks || 10} marks)</span>
+                      ) : (
+                        <span className="font-semibold text-emerald-700">Correct Option: <strong>{q.correctOption}</strong></span>
+                      )}
                       {q.topic && <span>· Topic: {q.topic}</span>}
                       {q.explanation && <span>· Explanation provided</span>}
                     </div>
@@ -1191,8 +1321,8 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
             </h3>
 
             <form onSubmit={handleSaveQuestion} className="space-y-3">
-              <div className="flex items-center gap-3">
-                <div className="w-28">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Question #</label>
                   <input
                     type="number"
@@ -1202,9 +1332,33 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
                     className="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-xl font-mono font-bold"
                   />
                 </div>
-                <p className="text-[11px] text-slate-500 pt-4">
-                  Automatically re-numbers without duplicates on save.
-                </p>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Question Format</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setQuestionForm({ ...questionForm, questionType: 'mcq' })}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${
+                        questionForm.questionType === 'mcq'
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-slate-50 text-slate-700 border-slate-300'
+                      }`}
+                    >
+                      Objective (MCQ A–D)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQuestionForm({ ...questionForm, questionType: 'theory' })}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${
+                        questionForm.questionType === 'theory'
+                          ? 'bg-indigo-900 text-white border-indigo-900'
+                          : 'bg-slate-50 text-slate-700 border-slate-300'
+                      }`}
+                    >
+                      Theory / Essay
+                    </button>
+                  </div>
+                </div>
               </div>
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
@@ -1225,7 +1379,7 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
                 <textarea
                   rows={3}
                   required
-                  placeholder="Enter the question prompt (e.g. Solve x^2 - 4 = 0 or Balance H_2 + O_2 -> H_2O)..."
+                  placeholder="Enter the question prompt (e.g. Solve x^2 - 4 = 0 or Explain the stages of mitosis)..."
                   value={questionForm.text}
                   onChange={(e) => setQuestionForm({ ...questionForm, text: e.target.value })}
                   className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl font-medium"
@@ -1292,81 +1446,123 @@ export const AdminExamsTab: React.FC<AdminExamsTabProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-0.5">Option A</label>
-                  <input
-                    type="text"
-                    required
-                    value={questionForm.optionA}
-                    onChange={(e) => setQuestionForm({ ...questionForm, optionA: e.target.value })}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
-                  />
+              {questionForm.questionType === 'theory' ? (
+                <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-indigo-950 mb-1">Maximum Marks</label>
+                      <input
+                        type="number"
+                        min="1"
+                        max="100"
+                        value={questionForm.maxMarks}
+                        onChange={(e) => setQuestionForm({ ...questionForm, maxMarks: Math.max(1, Number(e.target.value) || 10) })}
+                        className="w-full px-3 py-1.5 text-xs bg-white border border-indigo-300 rounded-lg font-mono font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">Curriculum Topic</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Organic Chemistry"
+                        value={questionForm.topic}
+                        onChange={(e) => setQuestionForm({ ...questionForm, topic: e.target.value })}
+                        className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-indigo-950 mb-1">
+                      Teacher Marking Scheme / Key Points (Optional)
+                    </label>
+                    <textarea
+                      rows={2}
+                      placeholder="Key definitions, steps, or points required for full marks..."
+                      value={questionForm.markingScheme}
+                      onChange={(e) => setQuestionForm({ ...questionForm, markingScheme: e.target.value })}
+                      className="w-full px-3 py-1.5 text-xs bg-white border border-indigo-300 rounded-lg"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-0.5">Option B</label>
-                  <input
-                    type="text"
-                    required
-                    value={questionForm.optionB}
-                    onChange={(e) => setQuestionForm({ ...questionForm, optionB: e.target.value })}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-0.5">Option C</label>
-                  <input
-                    type="text"
-                    required
-                    value={questionForm.optionC}
-                    onChange={(e) => setQuestionForm({ ...questionForm, optionC: e.target.value })}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-0.5">Option D</label>
-                  <input
-                    type="text"
-                    required
-                    value={questionForm.optionD}
-                    onChange={(e) => setQuestionForm({ ...questionForm, optionD: e.target.value })}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
-                  />
-                </div>
-              </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-0.5">Option A</label>
+                      <input
+                        type="text"
+                        required
+                        value={questionForm.optionA}
+                        onChange={(e) => setQuestionForm({ ...questionForm, optionA: e.target.value })}
+                        className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-0.5">Option B</label>
+                      <input
+                        type="text"
+                        required
+                        value={questionForm.optionB}
+                        onChange={(e) => setQuestionForm({ ...questionForm, optionB: e.target.value })}
+                        className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-0.5">Option C</label>
+                      <input
+                        type="text"
+                        required
+                        value={questionForm.optionC}
+                        onChange={(e) => setQuestionForm({ ...questionForm, optionC: e.target.value })}
+                        className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-0.5">Option D</label>
+                      <input
+                        type="text"
+                        required
+                        value={questionForm.optionD}
+                        onChange={(e) => setQuestionForm({ ...questionForm, optionD: e.target.value })}
+                        className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                  </div>
 
-              <div className="grid grid-cols-2 gap-3 pt-1">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Correct Answer</label>
-                  <select
-                    value={questionForm.correctOption}
-                    onChange={(e) => setQuestionForm({ ...questionForm, correctOption: e.target.value as any })}
-                    className="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg font-bold text-emerald-800"
-                  >
-                    <option value="A">Option A</option>
-                    <option value="B">Option B</option>
-                    <option value="C">Option C</option>
-                    <option value="D">Option D</option>
-                  </select>
-                </div>
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">Correct Answer</label>
+                      <select
+                        value={questionForm.correctOption}
+                        onChange={(e) => setQuestionForm({ ...questionForm, correctOption: e.target.value as any })}
+                        className="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg font-bold text-emerald-800"
+                      >
+                        <option value="A">Option A</option>
+                        <option value="B">Option B</option>
+                        <option value="C">Option C</option>
+                        <option value="D">Option D</option>
+                      </select>
+                    </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Curriculum Topic</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. Algorithms"
-                    value={questionForm.topic}
-                    onChange={(e) => setQuestionForm({ ...questionForm, topic: e.target.value })}
-                    className="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
-                  />
-                </div>
-              </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">Curriculum Topic</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Algorithms"
+                        value={questionForm.topic}
+                        onChange={(e) => setQuestionForm({ ...questionForm, topic: e.target.value })}
+                        className="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Explanation (Optional)</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Explanation / Model Answer (Optional)</label>
                 <textarea
                   rows={2}
-                  placeholder="Explain why this option is correct (shown to students in Tutor Mode)..."
+                  placeholder="Explain the solution or model points shown during script review..."
                   value={questionForm.explanation}
                   onChange={(e) => setQuestionForm({ ...questionForm, explanation: e.target.value })}
                   className="w-full px-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg"

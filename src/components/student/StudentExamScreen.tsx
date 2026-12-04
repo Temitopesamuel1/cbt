@@ -13,7 +13,8 @@ import {
   WifiOff,
   ShieldAlert,
   Maximize2,
-  X
+  X,
+  FileText
 } from 'lucide-react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import {
@@ -33,8 +34,10 @@ import {
   updateExamAttemptProgress,
   markExamAttemptSubmitted,
   saveSubmission,
-  syncCbtSubmissionToReportSheet
+  syncCbtSubmissionToReportSheet,
+  recordSecurityAuditLog
 } from '../../services/firebase';
+import { getExamDeviceSessionId, getExamDeviceLockLabel } from '../../utils/examDeviceLock';
 import { FormattedAcademicText } from '../common/FormattedAcademicText';
 
 interface StudentExamScreenProps {
@@ -52,6 +55,7 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
 }) => {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<string, 'A' | 'B' | 'C' | 'D'>>({});
+  const [theoryAnswers, setTheoryAnswers] = useState<Record<string, string>>({});
   const [flagged, setFlagged] = useState<Record<string, boolean>>({});
   
   // Timer & proctoring state
@@ -64,20 +68,25 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
   const [antiCheatWarning, setAntiCheatWarning] = useState<string | null>(null);
   const [proctorBanner, setProctorBanner] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(Boolean(typeof document !== 'undefined' && document.fullscreenElement));
+  const [fullscreenBlockedByHost, setFullscreenBlockedByHost] = useState<boolean>(false);
   const [zoomedImageUrl, setZoomedImageUrl] = useState<string | null>(null);
 
   const attemptId = `attempt_${student.id}_${exam.id}`;
+  const deviceSessionId = useRef<string>(getExamDeviceSessionId()).current;
+  const deviceLockLabel = useRef<string>(getExamDeviceLockLabel()).current;
   const timerIntervalRef = useRef<number | null>(null);
   const hasSubmittedRef = useRef<boolean>(false);
   const startTimeRef = useRef<number>(Date.now());
   const deadlineRef = useRef<number>(Date.now() + (exam.durationMinutes || 15) * 60 * 1000);
   const answersRef = useRef(answers);
+  const theoryAnswersRef = useRef(theoryAnswers);
   const flaggedRef = useRef(flagged);
   const currentIndexRef = useRef(currentIndex);
   const tabSwitchCountRef = useRef(tabSwitchCount);
   const lastViolationAtRef = useRef<number>(0);
 
   useEffect(() => { answersRef.current = answers; }, [answers]);
+  useEffect(() => { theoryAnswersRef.current = theoryAnswers; }, [theoryAnswers]);
   useEffect(() => { flaggedRef.current = flagged; }, [flagged]);
   useEffect(() => { currentIndexRef.current = currentIndex; }, [currentIndex]);
   useEffect(() => { tabSwitchCountRef.current = tabSwitchCount; }, [tabSwitchCount]);
@@ -92,6 +101,10 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
         if (existingAttempt && existingAttempt.status === 'in_progress') {
           if (existingAttempt.savedAnswers) {
             setAnswers(existingAttempt.savedAnswers);
+          }
+          if (existingAttempt.savedTheoryAnswers) {
+            setTheoryAnswers(existingAttempt.savedTheoryAnswers);
+            theoryAnswersRef.current = existingAttempt.savedTheoryAnswers;
           }
           if (existingAttempt.flaggedQuestions) {
             setFlagged(existingAttempt.flaggedQuestions);
@@ -113,6 +126,20 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
           const remaining = Math.max(0, Math.floor((deadline - now) / 1000));
           setSecondsRemaining(remaining);
           startTimeRef.current = new Date(existingAttempt.startTime).getTime();
+
+          // Claim device lock if released or unassigned
+          if (!existingAttempt.activeDeviceSessionId) {
+            void updateExamAttemptProgress(
+              attemptId,
+              existingAttempt.savedAnswers || {},
+              existingAttempt.flaggedQuestions || {},
+              {
+                savedTheoryAnswers: existingAttempt.savedTheoryAnswers || {},
+                activeDeviceSessionId: deviceSessionId,
+                deviceLockLabel
+              }
+            );
+          }
         } else {
           const durationMs = (exam.durationMinutes || 15) * 60 * 1000;
           const startIso = new Date(now).toISOString();
@@ -132,15 +159,20 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
             endTime: endIso,
             status: 'in_progress',
             savedAnswers: {},
+            savedTheoryAnswers: {},
             tabSwitchCount: 0,
             currentQuestionIndex: 0,
             answeredCount: 0,
             totalQuestions: questions.length,
+            activeDeviceSessionId: deviceSessionId,
+            deviceLockLabel,
             lastHeartbeatAt: startIso
           };
 
           await createExamAttempt(newAttempt);
           setAnswers({});
+          setTheoryAnswers({});
+          theoryAnswersRef.current = {};
           setFlagged({});
           setTabSwitchCount(0);
           tabSwitchCountRef.current = 0;
@@ -226,16 +258,47 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
 
     const elapsedSeconds = Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000));
     const latestAnswers = answersRef.current;
+    const latestTheoryAnswers = theoryAnswersRef.current;
 
-    // Calculate score
-    let score = 0;
+    let objectiveScore = 0;
+    let objectiveMax = 0;
+    let theoryMax = 0;
+    let hasTheory = false;
+
     const detailedResults: QuestionResultDetail[] = questions.map(q => {
+      if (q.questionType === 'theory') {
+        hasTheory = true;
+        const qMax = Math.max(1, Number(q.maxMarks) || 10);
+        theoryMax += qMax;
+        const typedAns = (latestTheoryAnswers[q.id] || '').trim();
+        return {
+          questionId: q.id,
+          questionNumber: q.questionNumber,
+          questionType: 'theory',
+          questionText: q.text,
+          optionA: '',
+          optionB: '',
+          optionC: '',
+          optionD: '',
+          theoryAnswer: typedAns,
+          maxMarks: qMax,
+          awardedMarks: 0,
+          markingScheme: q.markingScheme || '',
+          isCorrect: false,
+          topic: q.topic || 'General Concepts',
+          explanation: q.explanation
+        };
+      }
+
+      objectiveMax += 1;
       const studentAns = latestAnswers[q.id];
       const isCorrect = studentAns === q.correctOption;
-      if (isCorrect) score += 1;
+      if (isCorrect) objectiveScore += 1;
 
       return {
+        questionId: q.id,
         questionNumber: q.questionNumber,
+        questionType: 'mcq',
         questionText: q.text,
         optionA: q.optionA,
         optionB: q.optionB,
@@ -249,11 +312,14 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
       };
     });
 
-    const totalQuestions = questions.length;
-    const percentage = Math.round((score / Math.max(1, totalQuestions)) * 100);
+    const totalMarksDenom = Math.max(1, objectiveMax + theoryMax);
+    const currentScore = objectiveScore;
+    const percentage = Math.round((currentScore / totalMarksDenom) * 100);
 
-    // Generate topic diagnostics and revision recommendations
-    const { topicAnalysis, recommendations } = generateTopicRevisionInsights(detailedResults);
+    // Generate topic diagnostics and revision recommendations (focus on MCQ items if auto-graded)
+    const { topicAnalysis, recommendations } = generateTopicRevisionInsights(
+      detailedResults.filter(d => d.questionType !== 'theory')
+    );
 
     const submissionData: Submission = {
       attemptId,
@@ -267,11 +333,17 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
       studentId: student.id,
       studentName: student.fullName,
       admissionNumber: student.admissionNumber,
-      score,
-      totalQuestions,
+      score: currentScore,
+      totalQuestions: totalMarksDenom,
       percentage,
       timeSpentSeconds: elapsedSeconds,
       answers: latestAnswers,
+      theoryAnswers: latestTheoryAnswers,
+      gradingStatus: hasTheory ? 'pending_theory' : 'auto_graded',
+      objectiveScore,
+      objectiveMax,
+      theoryScore: 0,
+      theoryMax,
       submittedAt: new Date().toISOString(),
       detailedResults,
       topicAnalysis,
@@ -329,20 +401,26 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
   useEffect(() => {
     const hb = window.setInterval(() => {
       if (hasSubmittedRef.current) return;
+      const answeredTotal = questions.filter(
+        q => Boolean(answersRef.current[q.id]) || Boolean(theoryAnswersRef.current[q.id]?.trim())
+      ).length;
       updateExamAttemptProgress(attemptId, answersRef.current, flaggedRef.current, {
+        savedTheoryAnswers: theoryAnswersRef.current,
         tabSwitchCount: tabSwitchCountRef.current,
         currentQuestionIndex: currentIndexRef.current,
-        answeredCount: Object.keys(answersRef.current).length,
+        answeredCount: answeredTotal,
         totalQuestions: questions.length,
         examTitle: exam.title,
         subjectName: exam.subjectName,
-        classGrade: exam.classGrade
+        classGrade: exam.classGrade,
+        activeDeviceSessionId: deviceSessionId,
+        deviceLockLabel
       });
     }, 20000);
     return () => clearInterval(hb);
-  }, [attemptId, exam.classGrade, exam.subjectName, exam.title, questions.length]);
+  }, [attemptId, deviceLockLabel, deviceSessionId, exam.classGrade, exam.subjectName, exam.title, questions]);
 
-  // Anti-malpractice tab-switch / focus-loss monitor
+  // Anti-malpractice tab-switch / focus-loss / clipboard / DevTools monitor
   useEffect(() => {
     if (!exam.enableAntiCheat) return;
     const maxSwitches = Math.max(1, exam.maxTabSwitches || 3);
@@ -357,7 +435,7 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
       tabSwitchCountRef.current = nextCount;
       setTabSwitchCount(nextCount);
 
-      const warningMsg = `${reasonLabel} detected (${nextCount}/${maxSwitches} allowed). Leaving the examination window repeatedly will auto-submit your paper.`;
+      const warningMsg = `${reasonLabel} detected (${nextCount}/${maxSwitches} allowed). Leaving the examination window or using restricted actions repeatedly will auto-submit your paper.`;
       updateExamAttemptProgress(attemptId, answersRef.current, flaggedRef.current, {
         tabSwitchCount: nextCount,
         currentQuestionIndex: currentIndexRef.current,
@@ -369,8 +447,19 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
         classGrade: exam.classGrade
       });
 
+      void recordSecurityAuditLog({
+        actorId: student.id,
+        actorName: student.fullName,
+        actorRole: 'student',
+        action: nextCount >= maxSwitches ? 'Exam Auto-Submitted (Proctor Limit)' : 'CBT Proctoring Violation',
+        category: 'exam_security',
+        severity: nextCount >= maxSwitches ? 'critical' : 'warning',
+        targetLabel: `${exam.title} (${exam.classGrade})`,
+        details: `${reasonLabel} recorded (${nextCount}/${maxSwitches}) for ${student.admissionNumber}.`
+      });
+
       if (nextCount >= maxSwitches) {
-        setAntiCheatWarning(`Maximum tab-switch limit (${maxSwitches}) reached. Your paper is being submitted automatically.`);
+        setAntiCheatWarning(`Maximum proctoring violation limit (${maxSwitches}) reached. Your paper is being submitted automatically.`);
         handleFinalSubmit(true);
       } else {
         setAntiCheatWarning(warningMsg);
@@ -387,14 +476,46 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
         recordViolation('Window focus lost');
       }
     };
+    const handleContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      recordViolation('Right-click context menu blocked');
+    };
+    const handleClipboard = (e: ClipboardEvent) => {
+      e.preventDefault();
+      recordViolation(`Clipboard ${e.type} attempt blocked`);
+    };
+    const handleRestrictedKeys = (e: KeyboardEvent) => {
+      const k = e.key.toUpperCase();
+      const ctrlOrMeta = e.ctrlKey || e.metaKey;
+      const isDevTools =
+        k === 'F12' ||
+        (ctrlOrMeta && e.shiftKey && ['I', 'J', 'C'].includes(k)) ||
+        (ctrlOrMeta && ['U', 'S', 'P', 'C', 'V', 'X'].includes(k)) ||
+        k === 'PRINTSCREEN';
+      if (isDevTools) {
+        e.preventDefault();
+        e.stopPropagation();
+        recordViolation(`Restricted shortcut (${k}) blocked`);
+      }
+    };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('contextmenu', handleContextMenu);
+    document.addEventListener('copy', handleClipboard);
+    document.addEventListener('cut', handleClipboard);
+    document.addEventListener('paste', handleClipboard);
+    window.addEventListener('keydown', handleRestrictedKeys, true);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('contextmenu', handleContextMenu);
+      document.removeEventListener('copy', handleClipboard);
+      document.removeEventListener('cut', handleClipboard);
+      document.removeEventListener('paste', handleClipboard);
+      window.removeEventListener('keydown', handleRestrictedKeys, true);
     };
-  }, [attemptId, exam.classGrade, exam.enableAntiCheat, exam.maxTabSwitches, exam.subjectName, exam.title, handleFinalSubmit, isSubmitting, questions.length]);
+  }, [attemptId, exam.classGrade, exam.enableAntiCheat, exam.maxTabSwitches, exam.subjectName, exam.title, handleFinalSubmit, isSubmitting, questions.length, student.admissionNumber, student.fullName, student.id]);
 
   // Countdown timer effect
   useEffect(() => {
@@ -423,7 +544,7 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
       const key = e.key.toUpperCase();
       const currentQ = questions[currentIndex];
 
-      if (['A', 'B', 'C', 'D'].includes(key) && currentQ) {
+      if (['A', 'B', 'C', 'D'].includes(key) && currentQ && currentQ.questionType !== 'theory') {
         handleSelectOption(currentQ.id, key as 'A' | 'B' | 'C' | 'D');
       } else if ((key === 'P' || key === 'ARROWLEFT') && currentIndex > 0) {
         setCurrentIndex(prev => prev - 1);
@@ -438,17 +559,25 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentIndex, questions, answers, flagged, showConfirmModal]);
+  }, [currentIndex, questions, answers, theoryAnswers, flagged, showConfirmModal]);
 
-  const buildProgressMeta = () => ({
-    tabSwitchCount: tabSwitchCountRef.current,
-    currentQuestionIndex: currentIndexRef.current,
-    answeredCount: Object.keys(answersRef.current).length,
-    totalQuestions: questions.length,
-    examTitle: exam.title,
-    subjectName: exam.subjectName,
-    classGrade: exam.classGrade
-  });
+  const buildProgressMeta = (nextTheory = theoryAnswersRef.current) => {
+    const answeredTotal = questions.filter(
+      q => Boolean(answersRef.current[q.id]) || Boolean(nextTheory[q.id]?.trim())
+    ).length;
+    return {
+      savedTheoryAnswers: nextTheory,
+      tabSwitchCount: tabSwitchCountRef.current,
+      currentQuestionIndex: currentIndexRef.current,
+      answeredCount: answeredTotal,
+      totalQuestions: questions.length,
+      examTitle: exam.title,
+      subjectName: exam.subjectName,
+      classGrade: exam.classGrade,
+      activeDeviceSessionId: deviceSessionId,
+      deviceLockLabel
+    };
+  };
 
   const handleSelectOption = (qId: string, opt: 'A' | 'B' | 'C' | 'D') => {
     const nextAnswers = { ...answersRef.current, [qId]: opt };
@@ -457,12 +586,23 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
     updateExamAttemptProgress(attemptId, nextAnswers, flaggedRef.current, buildProgressMeta());
   };
 
+  const handleTheoryAnswerChange = (qId: string, text: string) => {
+    const nextTheory = { ...theoryAnswersRef.current, [qId]: text };
+    theoryAnswersRef.current = nextTheory;
+    setTheoryAnswers(nextTheory);
+    updateExamAttemptProgress(attemptId, answersRef.current, flaggedRef.current, buildProgressMeta(nextTheory));
+  };
+
   const handleClearAnswer = (qId: string) => {
     const nextAnswers = { ...answersRef.current };
     delete nextAnswers[qId];
     answersRef.current = nextAnswers;
     setAnswers(nextAnswers);
-    updateExamAttemptProgress(attemptId, nextAnswers, flaggedRef.current, buildProgressMeta());
+    const nextTheory = { ...theoryAnswersRef.current };
+    delete nextTheory[qId];
+    theoryAnswersRef.current = nextTheory;
+    setTheoryAnswers(nextTheory);
+    updateExamAttemptProgress(attemptId, nextAnswers, flaggedRef.current, buildProgressMeta(nextTheory));
   };
 
   const toggleFlag = (qId: string) => {
@@ -472,10 +612,16 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
     updateExamAttemptProgress(attemptId, answersRef.current, nextFlagged, buildProgressMeta());
   };
 
-  const handleEnterFullscreen = () => {
+  const handleEnterFullscreen = async () => {
     try {
-      document.documentElement.requestFullscreen?.().catch(() => {});
-    } catch {}
+      if (document.fullscreenEnabled === false || !document.documentElement.requestFullscreen) {
+        setFullscreenBlockedByHost(true);
+        return;
+      }
+      await document.documentElement.requestFullscreen();
+    } catch {
+      setFullscreenBlockedByHost(true);
+    }
   };
 
   const currentQ = questions[currentIndex] || questions[0];
@@ -488,9 +634,14 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
   const isUrgent = secondsRemaining < 180;
   const isCritical = secondsRemaining < 60;
 
-  const answeredCount = Object.keys(answers).length;
+  const answeredCount = questions.filter(
+    q => Boolean(answers[q.id]) || Boolean(theoryAnswers[q.id]?.trim())
+  ).length;
   const unansweredCount = questions.length - answeredCount;
   const flaggedCount = Object.values(flagged).filter(Boolean).length;
+  const isCurrentTheory = currentQ?.questionType === 'theory';
+  const currentTheoryText = theoryAnswers[qId] || '';
+  const currentTheoryWords = currentTheoryText.trim() ? currentTheoryText.trim().split(/\s+/).length : 0;
 
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col font-sans select-none">
@@ -635,7 +786,16 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
             </div>
 
             <div className="text-xs text-slate-500">
-              {answers[qId] ? (
+              {isCurrentTheory ? (
+                currentTheoryText.trim() ? (
+                  <span className="font-semibold text-indigo-700 flex items-center gap-1">
+                    <FileText className="w-3.5 h-3.5" />
+                    Essay Saved ({currentTheoryWords} words)
+                  </span>
+                ) : (
+                  <span className="text-slate-400">Essay Unanswered · {currentQ?.maxMarks || 10} Marks</span>
+                )
+              ) : answers[qId] ? (
                 <span className="font-semibold text-emerald-700 flex items-center gap-1">
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   Choice: Option {answers[qId]}
@@ -648,6 +808,12 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
 
           {/* Question Body */}
           <div className="p-6 sm:p-8 flex-1">
+            {isCurrentTheory && (
+              <div className="mb-3 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-900 text-[11px] font-bold">
+                <FileText className="w-3.5 h-3.5 text-indigo-700" />
+                <span>Theory / Essay Written Question · Max {currentQ?.maxMarks || 10} Marks</span>
+              </div>
+            )}
             <div className={`text-slate-900 font-medium leading-relaxed mb-6 ${fontSize === 'large' ? 'text-lg' : 'text-base'}`}>
               {currentQ ? <FormattedAcademicText text={currentQ.text} /> : 'Loading question...'}
             </div>
@@ -673,51 +839,76 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
               </div>
             )}
 
-            {/* Options A - D */}
-            <div className="space-y-3">
-              {(['A', 'B', 'C', 'D'] as const).map((opt) => {
-                const optKey = `option${opt}` as keyof Question;
-                const optImgKey = `option${opt}Image` as keyof Question;
-                const text = currentQ ? (currentQ[optKey] as string) : '';
-                const optImage = currentQ ? (currentQ[optImgKey] as string | undefined) : undefined;
-                const isSelected = answers[qId] === opt;
+            {/* Answer Surface: Essay Textarea OR MCQ Options A - D */}
+            {isCurrentTheory ? (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <label className="font-bold text-slate-700">
+                    Type Your Written Answer Below
+                  </label>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {currentTheoryWords} words · {currentTheoryText.length} chars
+                  </span>
+                </div>
+                <textarea
+                  rows={9}
+                  value={currentTheoryText}
+                  onChange={(e) => handleTheoryAnswerChange(qId, e.target.value)}
+                  placeholder="Write a clear, structured essay or calculation steps here..."
+                  className={`w-full p-4 rounded-xl border-2 border-slate-300 focus:border-indigo-700 focus:outline-none bg-slate-50/40 text-slate-900 leading-relaxed select-text ${
+                    fontSize === 'large' ? 'text-base' : 'text-sm'
+                  }`}
+                />
+                <p className="text-[11px] text-slate-500">
+                  Theory answers are marked by your subject teacher after submission and combined automatically with objective questions.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {(['A', 'B', 'C', 'D'] as const).map((opt) => {
+                  const optKey = `option${opt}` as keyof Question;
+                  const optImgKey = `option${opt}Image` as keyof Question;
+                  const text = currentQ ? (currentQ[optKey] as string) : '';
+                  const optImage = currentQ ? (currentQ[optImgKey] as string | undefined) : undefined;
+                  const isSelected = answers[qId] === opt;
 
-                return (
-                  <button
-                    key={opt}
-                    type="button"
-                    onClick={() => handleSelectOption(qId, opt)}
-                    className={`w-full text-left p-4 rounded-xl border-2 transition-all flex items-start gap-4 group ${
-                      isSelected
-                        ? 'border-blue-900 bg-blue-50/70 shadow-sm'
-                        : 'border-slate-200 bg-white hover:border-blue-400 hover:bg-slate-50/50'
-                    }`}
-                  >
-                    <div
-                      className={`w-8 h-8 rounded-full border-2 flex items-center justify-center font-bold text-sm shrink-0 transition-colors ${
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      onClick={() => handleSelectOption(qId, opt)}
+                      className={`w-full text-left p-4 rounded-xl border-2 transition-all flex items-start gap-4 group ${
                         isSelected
-                          ? 'border-blue-900 bg-blue-900 text-white'
-                          : 'border-slate-300 bg-slate-50 text-slate-700 group-hover:border-blue-500 group-hover:text-blue-900'
+                          ? 'border-blue-900 bg-blue-50/70 shadow-sm'
+                          : 'border-slate-200 bg-white hover:border-blue-400 hover:bg-slate-50/50'
                       }`}
                     >
-                      {opt}
-                    </div>
-                    <div className={`pt-1 text-slate-800 space-y-2 ${fontSize === 'large' ? 'text-base' : 'text-sm'} ${isSelected ? 'font-bold text-blue-950' : ''}`}>
-                      <div>
-                        <FormattedAcademicText text={text} />
+                      <div
+                        className={`w-8 h-8 rounded-full border-2 flex items-center justify-center font-bold text-sm shrink-0 transition-colors ${
+                          isSelected
+                            ? 'border-blue-900 bg-blue-900 text-white'
+                            : 'border-slate-300 bg-slate-50 text-slate-700 group-hover:border-blue-500 group-hover:text-blue-900'
+                        }`}
+                      >
+                        {opt}
                       </div>
-                      {optImage && (
-                        <img
-                          src={optImage}
-                          alt={`Option ${opt} diagram`}
-                          className="max-h-28 rounded-lg border border-slate-200 object-contain bg-white"
-                        />
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+                      <div className={`pt-1 text-slate-800 space-y-2 ${fontSize === 'large' ? 'text-base' : 'text-sm'} ${isSelected ? 'font-bold text-blue-950' : ''}`}>
+                        <div>
+                          <FormattedAcademicText text={text} />
+                        </div>
+                        {optImage && (
+                          <img
+                            src={optImage}
+                            alt={`Option ${opt} diagram`}
+                            className="max-h-28 rounded-lg border border-slate-200 object-contain bg-white"
+                          />
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Navigation Controls Bar */}
@@ -745,14 +936,14 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
-              {answers[qId] && (
+              {(answers[qId] || theoryAnswers[qId]?.trim()) && (
                 <button
                   type="button"
                   onClick={() => handleClearAnswer(qId)}
                   className="px-3 py-2 text-xs font-medium text-slate-600 hover:text-rose-700 hover:bg-rose-50 border border-slate-300 rounded-lg transition-colors flex items-center gap-1.5"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Clear Choice</span>
+                  <span>{isCurrentTheory ? 'Clear Answer' : 'Clear Choice'}</span>
                 </button>
               )}
 
@@ -781,7 +972,7 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
 
             <div className="grid grid-cols-5 gap-2 mb-4">
               {questions.map((q, idx) => {
-                const isAnswered = Boolean(answers[q.id]);
+                const isAnswered = Boolean(answers[q.id]) || Boolean(theoryAnswers[q.id]?.trim());
                 const isCurrent = idx === currentIndex;
                 const isFlagged = Boolean(flagged[q.id]);
 
@@ -938,6 +1129,37 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
           </div>
         </div>
       )}
+      {/* Required Fullscreen Enforcement Gate (falls back cleanly if embedded browser restricts fullscreen) */}
+      {exam.requireFullscreen && !isFullscreen && !fullscreenBlockedByHost && !antiCheatWarning && !isSubmitting && (
+        <div className="fixed inset-0 z-55 bg-slate-950/90 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full shadow-2xl border-2 border-blue-900 overflow-hidden text-center">
+            <div className="bg-slate-900 text-white px-6 py-5 flex flex-col items-center gap-2 border-b-2 border-amber-400">
+              <Maximize2 className="w-8 h-8 text-amber-300" />
+              <h3 className="font-black text-base uppercase tracking-wide">Secure Fullscreen Required</h3>
+            </div>
+            <div className="p-6 space-y-4">
+              <p className="text-xs text-slate-700 leading-relaxed">
+                This examination (<strong>{exam.title}</strong>) requires fullscreen kiosk mode. Click below to lock your screen and continue answering questions.
+              </p>
+              <button
+                type="button"
+                onClick={handleEnterFullscreen}
+                className="w-full py-3 px-4 bg-blue-900 hover:bg-blue-950 text-white font-bold text-xs rounded-xl shadow-md cursor-pointer"
+              >
+                Enter Secure Fullscreen Exam Mode
+              </button>
+              <button
+                type="button"
+                onClick={() => setFullscreenBlockedByHost(true)}
+                className="text-[11px] font-semibold text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                Continue if browser blocks fullscreen
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Anti-Malpractice Tab-Switch Warning Modal */}
       {antiCheatWarning && (
         <div className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">

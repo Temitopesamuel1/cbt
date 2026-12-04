@@ -23,7 +23,15 @@ import {
   Printer,
   Lock,
   RefreshCw,
-  Music
+  Music,
+  CalendarDays,
+  ClipboardCheck,
+  Wallet,
+  Receipt,
+  Download,
+  KeyRound,
+  Coffee,
+  X
 } from 'lucide-react';
 import { useSoundscape, triggerCelebrationConfetti } from '../../services/soundscape';
 import {
@@ -34,6 +42,11 @@ import {
   StudentAssessmentRecord,
   SchoolSettings,
   CaWeightsConfig,
+  AttendanceRecord,
+  ClassTimetable,
+  FeeRecord,
+  FeePaymentEntry,
+  TimetableDay,
   resolveCaWeights,
   resolveExamTargetComponent,
   formatTargetComponentLabel,
@@ -53,7 +66,10 @@ import {
   subscribeStudentSubmissions,
   fetchStudentAttempts,
   subscribeStudentAssessmentRecords,
-  fetchSchoolSettings
+  fetchSchoolSettings,
+  subscribeAttendanceRecords,
+  subscribeClassTimetables,
+  subscribeFeeRecords
 } from '../../services/firebase';
 import { StudentPracticeQuiz } from './StudentPracticeQuiz';
 import { StudentCumulativeTranscript } from './StudentCumulativeTranscript';
@@ -63,7 +79,7 @@ import { HwsOfficialResultSlip } from '../common/HwsOfficialResultSlip';
 
 interface StudentDashboardViewProps {
   student: Student;
-  initialTab?: 'examinations' | 'broadsheet' | 'transcript' | 'practice' | 'ai-advisor' | 'profile';
+  initialTab?: 'examinations' | 'broadsheet' | 'transcript' | 'schedule' | 'fees' | 'practice' | 'ai-advisor' | 'profile';
   onStartExam: (exam: Examination) => void;
   onViewResult: (submission: Submission) => void;
   onNavigateToHistory: () => void;
@@ -92,7 +108,7 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
   onNavigateToHistory,
   onUpdateStudent
 }) => {
-  const [activeTab, setActiveTab] = useState<'examinations' | 'broadsheet' | 'transcript' | 'practice' | 'ai-advisor' | 'profile'>(initialTab || 'examinations');
+  const [activeTab, setActiveTab] = useState<'examinations' | 'broadsheet' | 'transcript' | 'schedule' | 'fees' | 'practice' | 'ai-advisor' | 'profile'>(initialTab || 'examinations');
   const [currentStudent, setCurrentStudent] = useState<Student>(initialStudent);
   const { musicPlaying, toggleMusic, playSfx } = useSoundscape();
 
@@ -111,6 +127,10 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
   const [studentSubmissions, setStudentSubmissions] = useState<Submission[]>([]);
   const [studentAttempts, setStudentAttempts] = useState<ExamAttempt[]>([]);
   const [caRecords, setCaRecords] = useState<StudentAssessmentRecord[]>([]);
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>([]);
+  const [classTimetables, setClassTimetables] = useState<ClassTimetable[]>([]);
+  const [feeRecords, setFeeRecords] = useState<FeeRecord[]>([]);
+  const [viewingFeeReceipt, setViewingFeeReceipt] = useState<{ record: FeeRecord; entry: FeePaymentEntry } | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncingExams, setSyncingExams] = useState(false);
   const [selectedSubjectFilter, setSelectedSubjectFilter] = useState<string>('All');
@@ -258,6 +278,71 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
 
     return () => unsubscribe();
   }, [currentStudent.id, currentStudent.admissionNumber]);
+
+  // Live subscriptions for Attendance, Weekly Class Timetable, and Bursary Fee Ledger
+  useEffect(() => {
+    const unsubAtt = subscribeAttendanceRecords(records => {
+      const relevant = (records || []).filter(
+        r => isClassMatch(currentStudent.classGrade, r.classGrade) && Boolean(r.entries?.[currentStudent.id])
+      );
+      setAttendanceRecords(relevant);
+    });
+
+    const unsubTt = subscribeClassTimetables(tables => {
+      const matching = (tables || []).filter(t => isClassMatch(currentStudent.classGrade, t.classGrade));
+      setClassTimetables(matching);
+    });
+
+    const unsubFees = subscribeFeeRecords(records => {
+      const mine = (records || []).filter(r => r.studentId === currentStudent.id);
+      setFeeRecords(mine);
+    });
+
+    return () => {
+      unsubAtt();
+      unsubTt();
+      unsubFees();
+    };
+  }, [currentStudent.id, currentStudent.classGrade]);
+
+  const studentAttendanceSummary = useMemo(() => {
+    let present = 0;
+    let late = 0;
+    let absent = 0;
+    let excused = 0;
+    const logs = attendanceRecords
+      .map(r => {
+        const entry = r.entries?.[currentStudent.id];
+        if (!entry) return null;
+        if (entry.status === 'present') present++;
+        else if (entry.status === 'late') late++;
+        else if (entry.status === 'absent') absent++;
+        else if (entry.status === 'excused') excused++;
+        return {
+          id: r.id,
+          date: r.date,
+          term: r.term,
+          status: entry.status,
+          remark: entry.remark || ''
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+      .sort((a, b) => b.date.localeCompare(a.date));
+
+    const total = logs.length;
+    const rate = total > 0 ? Math.round(((present + late) / total) * 100) : 100;
+    return { present, late, absent, excused, total, rate, logs };
+  }, [attendanceRecords, currentStudent.id]);
+
+  const activeClassTimetable = useMemo(() => {
+    if (classTimetables.length === 0) return null;
+    const preferred = classTimetables.find(
+      t =>
+        t.academicSession === (schoolSettings?.academicSession || selectedCaSession) &&
+        t.term === (schoolSettings?.currentTerm || selectedCaTerm)
+    );
+    return preferred || classTimetables[0];
+  }, [classTimetables, schoolSettings?.academicSession, schoolSettings?.currentTerm, selectedCaSession, selectedCaTerm]);
 
   // Distinct subjects available for this student's class
   const availableSubjects = useMemo(() => {
@@ -552,6 +637,30 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
             </button>
 
             <button
+              onClick={() => switchStudentTab('schedule')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                activeTab === 'schedule'
+                  ? 'bg-blue-900 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              <span>Timetable & Attendance</span>
+            </button>
+
+            <button
+              onClick={() => switchStudentTab('fees')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                activeTab === 'fees'
+                  ? 'bg-blue-900 text-white shadow-xs'
+                  : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Wallet className="w-3.5 h-3.5" />
+              <span>School Fees & Receipts ({feeRecords.length})</span>
+            </button>
+
+            <button
               onClick={() => switchStudentTab('practice')}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 activeTab === 'practice'
@@ -719,6 +828,22 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
                             <span>·</span>
                             <span>Target: {exam.classGrade}</span>
                           </div>
+                          {(exam.requireHallPin || exam.enforceSingleDevice) && (
+                            <div className="flex flex-wrap gap-1.5 mt-2">
+                              {exam.requireHallPin && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-bold">
+                                  <KeyRound className="w-2.5 h-2.5 text-amber-700" />
+                                  Hall PIN Required
+                                </span>
+                              )}
+                              {exam.enforceSingleDevice && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                                  <Lock className="w-2.5 h-2.5 text-emerald-700" />
+                                  Single-Device Lock
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
 
                         {/* Prior Sitting Score Chips (when completed 1+ times) */}
@@ -1136,6 +1261,262 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
           <StudentCumulativeTranscript student={currentStudent} records={caRecords} settings={schoolSettings} />
         )}
 
+        {/* TAB 3B: TIMETABLE & ATTENDANCE REGISTER */}
+        {activeTab === 'schedule' && (
+          <div className="space-y-6">
+            {/* Student Attendance Summary Card */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 shadow-sm space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                <div>
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-emerald-50 text-emerald-900 text-[11px] font-bold border border-emerald-200 uppercase tracking-wide mb-1">
+                    <ClipboardCheck className="w-3.5 h-3.5 text-emerald-700" />
+                    <span>Class Attendance & Punctuality Record</span>
+                  </div>
+                  <h2 className="text-xl font-black text-slate-900">
+                    {currentStudent.classGrade} Attendance Summary
+                  </h2>
+                </div>
+                <div className="px-4 py-2 rounded-xl bg-slate-900 text-white text-center">
+                  <span className="text-[10px] uppercase text-slate-300 font-bold block">Attendance Rate</span>
+                  <span className="text-xl font-black text-amber-300 font-mono">
+                    {studentAttendanceSummary.total > 0 ? `${studentAttendanceSummary.rate}%` : '—'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200">
+                  <span className="text-[10px] font-bold uppercase text-emerald-700 block">Days Present</span>
+                  <span className="text-xl font-black font-mono text-emerald-900">{studentAttendanceSummary.present}</span>
+                </div>
+                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200">
+                  <span className="text-[10px] font-bold uppercase text-amber-700 block">Days Late</span>
+                  <span className="text-xl font-black font-mono text-amber-900">{studentAttendanceSummary.late}</span>
+                </div>
+                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200">
+                  <span className="text-[10px] font-bold uppercase text-rose-700 block">Days Absent</span>
+                  <span className="text-xl font-black font-mono text-rose-900">{studentAttendanceSummary.absent}</span>
+                </div>
+                <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200">
+                  <span className="text-[10px] font-bold uppercase text-blue-700 block">Excused / Medical</span>
+                  <span className="text-xl font-black font-mono text-blue-900">{studentAttendanceSummary.excused}</span>
+                </div>
+              </div>
+
+              {studentAttendanceSummary.logs.length === 0 ? (
+                <div className="p-6 text-center rounded-xl border border-dashed border-slate-200 text-xs text-slate-400">
+                  No daily roll-call entries recorded yet for {currentStudent.classGrade}.
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase font-bold text-slate-500">
+                      <tr>
+                        <th className="py-2.5 px-4">Date</th>
+                        <th className="py-2.5 px-4">Term</th>
+                        <th className="py-2.5 px-4">Status</th>
+                        <th className="py-2.5 px-4">Remark</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {studentAttendanceSummary.logs.slice(0, 15).map(log => (
+                        <tr key={log.id}>
+                          <td className="py-2.5 px-4 font-mono font-bold text-slate-900">{log.date}</td>
+                          <td className="py-2.5 px-4 text-slate-600">{log.term}</td>
+                          <td className="py-2.5 px-4">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-black uppercase border ${
+                                log.status === 'present'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : log.status === 'late'
+                                  ? 'bg-amber-50 text-amber-900 border-amber-300'
+                                  : log.status === 'excused'
+                                  ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                  : 'bg-rose-50 text-rose-800 border-rose-200'
+                              }`}
+                            >
+                              {log.status}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 text-slate-500">{log.remark || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Weekly Mon-Fri Class Timetable */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 shadow-sm space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-100">
+                <div>
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-blue-50 text-blue-900 text-[11px] font-bold border border-blue-200 uppercase tracking-wide mb-1">
+                    <CalendarDays className="w-3.5 h-3.5 text-blue-700" />
+                    <span>Weekly Class Timetable</span>
+                  </div>
+                  <h2 className="text-xl font-black text-slate-900">
+                    {currentStudent.classGrade} Monday–Friday Schedule
+                  </h2>
+                </div>
+                {activeClassTimetable && (
+                  <span className="text-xs font-mono font-bold text-slate-600 bg-slate-100 px-3 py-1 rounded-lg">
+                    {activeClassTimetable.academicSession} · {activeClassTimetable.term}
+                  </span>
+                )}
+              </div>
+
+              {!activeClassTimetable || activeClassTimetable.slots.length === 0 ? (
+                <div className="p-8 text-center rounded-xl border border-dashed border-slate-200 text-xs text-slate-400">
+                  Your class teacher has not published a weekly timetable for {currentStudent.classGrade} yet.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+                  {(['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'] as TimetableDay[]).map(day => {
+                    const dayList = activeClassTimetable.slots
+                      .filter(s => s.day === day)
+                      .sort((a, b) => (a.startTime || '').localeCompare(b.startTime || ''));
+                    return (
+                      <div key={day} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                        <div className="font-black text-xs text-slate-900 border-b border-slate-200 pb-1.5">
+                          {day}
+                        </div>
+                        {dayList.length === 0 ? (
+                          <p className="text-[11px] text-slate-400 italic">No periods</p>
+                        ) : (
+                          <div className="space-y-2">
+                            {dayList.map(slot => (
+                              <div
+                                key={slot.id}
+                                className={`p-2.5 rounded-lg border text-xs ${
+                                  slot.isBreak
+                                    ? 'bg-amber-50 border-amber-200 text-amber-950'
+                                    : 'bg-white border-slate-200 text-slate-900 shadow-2xs'
+                                }`}
+                              >
+                                <div className="font-bold flex items-center gap-1">
+                                  {slot.isBreak && <Coffee className="w-3 h-3 text-amber-700 shrink-0" />}
+                                  <span className="truncate">{slot.subjectName}</span>
+                                </div>
+                                <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                                  {slot.startTime} – {slot.endTime}
+                                </div>
+                                {(slot.teacherName || slot.room) && (
+                                  <div className="text-[10px] text-slate-500 mt-0.5 truncate">
+                                    {[slot.teacherName, slot.room].filter(Boolean).join(' · ')}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3C: SCHOOL FEES & RECEIPTS */}
+        {activeTab === 'fees' && (
+          <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 shadow-sm space-y-6">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100">
+              <div>
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-amber-50 text-amber-950 text-[11px] font-bold border border-amber-200 uppercase tracking-wide mb-1">
+                  <Wallet className="w-3.5 h-3.5 text-amber-700" />
+                  <span>Bursary & Fee Clearance</span>
+                </div>
+                <h2 className="text-xl font-black text-slate-900">School Fees Ledger & Official Receipts</h2>
+                <p className="text-xs text-slate-500">
+                  Track term tuition bills, confirmed installment payments, and print verified Bursary receipts.
+                </p>
+              </div>
+            </div>
+
+            {feeRecords.length === 0 ? (
+              <div className="p-10 text-center rounded-xl border border-dashed border-slate-200 text-xs text-slate-400 space-y-2">
+                <Receipt className="w-8 h-8 mx-auto text-slate-300" />
+                <div className="font-bold text-slate-700">No School Fee Bills Issued Yet</div>
+                <p>When the School Bursar publishes your term bill, it will appear here automatically.</p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {feeRecords.map(rec => (
+                  <div key={rec.id} className="rounded-2xl border border-slate-200 p-5 space-y-4 bg-slate-50/40">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="font-black text-slate-900 text-sm">
+                          {rec.academicSession} · {rec.term} ({rec.classGrade})
+                        </div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          Tuition: ₦{rec.tuitionAmount.toLocaleString()} · Other Fees: ₦{rec.otherFeesAmount.toLocaleString()}
+                          {rec.discountAmount ? ` · Waiver/Discount: -₦${rec.discountAmount.toLocaleString()}` : ''}
+                        </div>
+                      </div>
+                      <span
+                        className={`px-3 py-1 rounded-lg text-xs font-black uppercase border ${
+                          rec.status === 'paid'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : rec.status === 'waived'
+                            ? 'bg-blue-50 text-blue-800 border-blue-200'
+                            : rec.status === 'partial'
+                            ? 'bg-amber-50 text-amber-900 border-amber-300'
+                            : 'bg-rose-50 text-rose-800 border-rose-200'
+                        }`}
+                      >
+                        {rec.status === 'paid' ? 'Cleared in Full' : rec.status}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-3 text-xs">
+                      <div className="p-3 rounded-xl bg-white border border-slate-200">
+                        <span className="text-[10px] uppercase font-bold text-slate-400 block">Total Billed</span>
+                        <span className="font-mono font-black text-slate-900 text-sm">₦{rec.totalBilled.toLocaleString()}</span>
+                      </div>
+                      <div className="p-3 rounded-xl bg-white border border-emerald-200">
+                        <span className="text-[10px] uppercase font-bold text-emerald-700 block">Paid to Date</span>
+                        <span className="font-mono font-black text-emerald-800 text-sm">₦{rec.amountPaid.toLocaleString()}</span>
+                      </div>
+                      <div className="p-3 rounded-xl bg-white border border-rose-200">
+                        <span className="text-[10px] uppercase font-bold text-rose-700 block">Balance Due</span>
+                        <span className="font-mono font-black text-rose-800 text-sm">₦{rec.balance.toLocaleString()}</span>
+                      </div>
+                    </div>
+
+                    {rec.paymentHistory && rec.paymentHistory.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-bold uppercase text-slate-500">Confirmed Payment Receipts</div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          {rec.paymentHistory.map(entry => (
+                            <div key={entry.id} className="p-3 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2 text-xs">
+                              <div>
+                                <div className="font-mono font-black text-blue-900">{entry.receiptNumber}</div>
+                                <div className="text-[11px] text-slate-600">
+                                  ₦{entry.amount.toLocaleString()} · {entry.method} · {new Date(entry.paidAt).toLocaleDateString()}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setViewingFeeReceipt({ record: rec, entry })}
+                                className="px-2.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 rounded-lg font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Printer className="w-3 h-3" />
+                                <span>Receipt</span>
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* TAB 4: PRACTICE TESTS ENGINE */}
         {activeTab === 'practice' && (
           <StudentPracticeQuiz />
@@ -1159,6 +1540,113 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
           />
         )}
       </div>
+
+      {/* Printable Official Bursary Receipt Modal */}
+      {viewingFeeReceipt && (
+        <div className="fixed inset-0 z-70 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden my-6">
+            <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between border-b-2 border-amber-400 no-print">
+              <div className="flex items-center gap-2">
+                <Receipt className="w-4 h-4 text-amber-300" />
+                <h3 className="font-bold text-sm">Official Bursary School Fees Receipt</h3>
+              </div>
+              <button type="button" onClick={() => setViewingFeeReceipt(null)} className="text-slate-400 hover:text-white cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4 text-xs">
+              <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+                <div>
+                  <div className="font-black text-sm text-slate-900 uppercase">
+                    {schoolSettings?.schoolName || "Honey's World High School"}
+                  </div>
+                  <div className="text-[11px] text-slate-500">{schoolSettings?.address || 'Gaa Ajanaku, Ilorin'}</div>
+                </div>
+                <div className="text-right">
+                  <div className="text-[10px] uppercase font-bold text-slate-400">Receipt No</div>
+                  <div className="font-mono font-black text-blue-900">{viewingFeeReceipt.entry.receiptNumber}</div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div>
+                  <span className="text-[10px] uppercase text-slate-400 font-bold block">Student</span>
+                  <strong>{viewingFeeReceipt.record.studentName}</strong>
+                </div>
+                <div>
+                  <span className="text-[10px] uppercase text-slate-400 font-bold block">Admission No</span>
+                  <strong className="font-mono">{viewingFeeReceipt.record.admissionNumber}</strong>
+                </div>
+                <div>
+                  <span className="text-[10px] uppercase text-slate-400 font-bold block">Class & Term</span>
+                  <strong>{viewingFeeReceipt.record.classGrade} · {viewingFeeReceipt.record.term}</strong>
+                </div>
+                <div>
+                  <span className="text-[10px] uppercase text-slate-400 font-bold block">Date Paid</span>
+                  <strong className="font-mono">{new Date(viewingFeeReceipt.entry.paidAt).toLocaleString()}</strong>
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-xl divide-y divide-slate-100">
+                <div className="px-3.5 py-2 flex justify-between">
+                  <span className="text-slate-600">Total Term Bill</span>
+                  <span className="font-mono font-bold">₦{viewingFeeReceipt.record.totalBilled.toLocaleString()}</span>
+                </div>
+                <div className="px-3.5 py-2 flex justify-between bg-emerald-50">
+                  <span className="font-bold text-emerald-900">Amount Paid ({viewingFeeReceipt.entry.method})</span>
+                  <span className="font-mono font-black text-emerald-900">₦{viewingFeeReceipt.entry.amount.toLocaleString()}</span>
+                </div>
+                <div className="px-3.5 py-2 flex justify-between">
+                  <span className="text-slate-600">Outstanding Balance</span>
+                  <span className={`font-mono font-black ${viewingFeeReceipt.record.balance > 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+                    ₦{viewingFeeReceipt.record.balance.toLocaleString()}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 no-print">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const { record, entry } = viewingFeeReceipt;
+                    const txt = [
+                      (schoolSettings?.schoolName || "HONEY'S WORLD HIGH SCHOOL").toUpperCase(),
+                      'OFFICIAL SCHOOL FEES RECEIPT',
+                      `Receipt: ${entry.receiptNumber}`,
+                      `Student: ${record.studentName} (${record.admissionNumber})`,
+                      `Class: ${record.classGrade} | ${record.academicSession} (${record.term})`,
+                      `Paid: NGN ${entry.amount.toLocaleString()} (${entry.method})`,
+                      `Balance: NGN ${record.balance.toLocaleString()}`,
+                      `Issued By: ${entry.recordedBy}`
+                    ].join('\n');
+                    const blob = new Blob([txt], { type: 'text/plain;charset=utf-8;' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `${entry.receiptNumber}.txt`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-4 py-2 bg-blue-900 hover:bg-blue-800 text-white font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print Receipt</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -31,7 +31,10 @@ import {
   Camera,
   MessageSquare,
   Activity,
-  ArrowUpRight
+  ArrowUpRight,
+  ClipboardCheck,
+  CalendarDays,
+  Wallet
 } from 'lucide-react';
 import {
   StaffMember,
@@ -82,7 +85,11 @@ import { AdminExamsTab } from './AdminExamsTab';
 import { AdminBroadsheetTab } from './AdminBroadsheetTab';
 import { AdminSubmissionsTab } from './AdminSubmissionsTab';
 import { AdminCommunicationsAuditTab } from './AdminCommunicationsAuditTab';
+import { AdminSecurityAuditTab } from './AdminSecurityAuditTab';
+import { AdminBursaryTab } from './AdminBursaryTab';
 import { LiveExamMonitorView } from '../common/LiveExamMonitorView';
+import { AttendanceRegisterManager } from '../common/AttendanceRegisterManager';
+import { ClassTimetableManager } from '../common/ClassTimetableManager';
 
 interface AdminPortalProps {
   adminEmail: string;
@@ -101,7 +108,11 @@ export type AdminTabType =
   | 'live-monitor'
   | 'broadsheet'
   | 'submissions'
-  | 'communications';
+  | 'attendance'
+  | 'timetable'
+  | 'bursary'
+  | 'communications'
+  | 'security';
 
 export const AdminPortal: React.FC<AdminPortalProps> = ({
   adminEmail,
@@ -206,7 +217,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     password: '',
     passportUrl: '',
     resultWithheld: false,
-    withheldReason: ''
+    withheldReason: '',
+    parentName: '',
+    parentPhone: '',
+    parentEmail: '',
+    parentPin: ''
   });
 
   // Load all institutional data (pass forceServer=true for manual Refresh button)
@@ -344,7 +359,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       qualification: staff.qualification || '',
       courseOfStudy: staff.courseOfStudy || '',
       phoneNumber: staff.phoneNumber || '',
-      password: staff.password || '',
+      password: '',
       avatarUrl: staff.avatarUrl || '',
       bio: staff.bio || '',
       assignedSubjectIds: Array.from(new Set(matchedIds)),
@@ -439,7 +454,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       qualification: staffForm.qualification.trim(),
       courseOfStudy: staffForm.courseOfStudy.trim(),
       phoneNumber: staffForm.phoneNumber.trim(),
-      password: staffForm.password.trim(),
+      password: staffForm.password.trim() || editingStaff?.password || '',
       avatarUrl: staffForm.avatarUrl.trim(),
       bio: staffForm.bio.trim(),
       createdAt: editingStaff?.createdAt || new Date().toISOString(),
@@ -503,7 +518,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       password: '',
       passportUrl: '',
       resultWithheld: false,
-      withheldReason: ''
+      withheldReason: '',
+      parentName: '',
+      parentPhone: '',
+      parentEmail: '',
+      parentPin: ''
     });
     setEditingStudent(null);
     setShowAddStudentModal(true);
@@ -523,10 +542,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       phoneNumber: student.phoneNumber || '',
       department: student.department || '',
       email: student.email || '',
-      password: student.password || '',
+      password: '',
       passportUrl: student.passportUrl || '',
       resultWithheld: Boolean(student.resultWithheld),
-      withheldReason: student.withheldReason || ''
+      withheldReason: student.withheldReason || '',
+      parentName: student.parentName || '',
+      parentPhone: student.parentPhone || '',
+      parentEmail: student.parentEmail || '',
+      parentPin: ''
     });
     setShowAddStudentModal(true);
   };
@@ -555,10 +578,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       phoneNumber: studentForm.phoneNumber.trim(),
       department: studentForm.department.trim(),
       email: studentForm.email.trim().toLowerCase(),
-      password: studentForm.password.trim(),
+      password: studentForm.password.trim() || editingStudent?.password || '',
       passportUrl: studentForm.passportUrl.trim(),
       resultWithheld: Boolean(studentForm.resultWithheld),
       withheldReason: studentForm.resultWithheld ? studentForm.withheldReason.trim() : '',
+      parentName: studentForm.parentName.trim(),
+      parentPhone: studentForm.parentPhone.trim(),
+      parentEmail: studentForm.parentEmail.trim().toLowerCase(),
+      parentPin: studentForm.parentPin.trim() || editingStudent?.parentPin || '',
       registeredAt: editingStudent ? editingStudent.registeredAt : new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       accessCode: code
@@ -872,6 +899,42 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           </button>
 
           <button
+            onClick={() => setActiveTab('attendance')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+              activeTab === 'attendance'
+                ? 'bg-emerald-700 text-white shadow-md'
+                : 'text-emerald-900 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200'
+            }`}
+          >
+            <ClipboardCheck className="w-3.5 h-3.5 text-emerald-600" />
+            <span>Attendance Register</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('timetable')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+              activeTab === 'timetable'
+                ? 'bg-blue-900 text-white shadow-md'
+                : 'text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200'
+            }`}
+          >
+            <CalendarDays className="w-3.5 h-3.5 text-blue-600" />
+            <span>Class Timetable</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('bursary')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+              activeTab === 'bursary'
+                ? 'bg-amber-500 text-slate-950 shadow-md font-black'
+                : 'text-amber-950 bg-amber-50 hover:bg-amber-100 border border-amber-200'
+            }`}
+          >
+            <Wallet className="w-3.5 h-3.5 text-amber-700" />
+            <span>Bursary & Fees</span>
+          </button>
+
+          <button
             onClick={() => setActiveTab('communications')}
             className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
               activeTab === 'communications'
@@ -881,6 +944,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           >
             <MessageSquare className="w-3.5 h-3.5 text-sky-400" />
             <span>Campus Chat Hub Audit</span>
+          </button>
+
+          <button
+            onClick={() => setActiveTab('security')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+              activeTab === 'security'
+                ? 'bg-rose-700 text-white shadow-md'
+                : 'text-rose-900 bg-rose-50 hover:bg-rose-100 border border-rose-200'
+            }`}
+          >
+            <ShieldAlert className="w-3.5 h-3.5 text-rose-500" />
+            <span>Security & Audit Center</span>
           </button>
         </div>
       </div>
@@ -1360,6 +1435,43 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             onSubmissionsUpdated={loadData}
             showNotification={showNotification}
             schoolSettings={settings}
+            graderName={adminEmail}
+          />
+        )}
+
+        {/* TAB 9B: DIGITAL ATTENDANCE REGISTER */}
+        {activeTab === 'attendance' && (
+          <AttendanceRegisterManager
+            classes={classes}
+            students={students}
+            currentUserName={adminEmail}
+            academicSession={settings.academicSession}
+            currentTerm={(settings.currentTerm as '1st Term' | '2nd Term' | '3rd Term') || '1st Term'}
+            showNotification={showNotification}
+          />
+        )}
+
+        {/* TAB 9C: WEEKLY CLASS TIMETABLE */}
+        {activeTab === 'timetable' && (
+          <ClassTimetableManager
+            classes={classes}
+            subjects={subjects}
+            currentUserName={adminEmail}
+            academicSession={settings.academicSession}
+            currentTerm={(settings.currentTerm as '1st Term' | '2nd Term' | '3rd Term') || '1st Term'}
+            showNotification={showNotification}
+          />
+        )}
+
+        {/* TAB 9D: BURSARY & SCHOOL FEES LEDGER */}
+        {activeTab === 'bursary' && (
+          <AdminBursaryTab
+            students={students}
+            classes={classes}
+            settings={settings}
+            adminEmail={adminEmail}
+            showNotification={showNotification}
+            onStudentsUpdated={loadData}
           />
         )}
 
@@ -1368,6 +1480,22 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
           <AdminCommunicationsAuditTab
             students={students}
             staff={staffList}
+            showNotification={showNotification}
+          />
+        )}
+
+        {/* TAB 11: SECURITY & AUDIT CENTER */}
+        {activeTab === 'security' && (
+          <AdminSecurityAuditTab
+            currentAdminEmail={adminEmail}
+            admins={admins}
+            staffList={staffList}
+            students={students}
+            classes={classes}
+            subjects={subjects}
+            exams={exams}
+            submissions={submissions}
+            settings={settings}
             showNotification={showNotification}
           />
         )}
@@ -1522,11 +1650,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Custom Password (Optional)
+                    {editingStaff ? 'Reset Password (Optional)' : 'Custom Password (Optional)'}
                   </label>
                   <input
                     type="text"
-                    placeholder="Optional login password"
+                    placeholder={editingStaff ? 'Leave blank to keep existing' : 'Optional login password'}
                     value={staffForm.password}
                     onChange={(e) => setStaffForm({ ...staffForm, password: e.target.value })}
                     className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl"
@@ -1969,10 +2097,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Student Password (Optional)</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    {editingStudent ? 'Reset Password (Optional)' : 'Student Password (Optional)'}
+                  </label>
                   <input
                     type="text"
-                    placeholder="Custom password"
+                    placeholder={editingStudent ? 'Leave blank to keep existing' : 'Custom password'}
                     value={studentForm.password}
                     onChange={(e) => setStudentForm({ ...studentForm, password: e.target.value })}
                     className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl"
@@ -2019,7 +2149,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
               <div className="grid grid-cols-1 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Parent / Student Phone Number (Optional)</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Student Phone Number (Optional)</label>
                   <input
                     type="text"
                     placeholder="+234 800 000 0000"
@@ -2027,6 +2157,58 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     onChange={(e) => setStudentForm({ ...studentForm, phoneNumber: e.target.value })}
                     className="w-full px-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl"
                   />
+                </div>
+              </div>
+
+              <div className="p-3 bg-emerald-50/60 border border-emerald-200 rounded-xl space-y-2.5">
+                <div className="text-[11px] font-black uppercase tracking-wide text-emerald-900">
+                  Parent / Guardian Contact Information (Optional)
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">Guardian Name</label>
+                    <input
+                      type="text"
+                      placeholder="Mr. / Mrs. Adebayo"
+                      value={studentForm.parentName}
+                      onChange={(e) => setStudentForm({ ...studentForm, parentName: e.target.value })}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">Guardian Phone</label>
+                    <input
+                      type="text"
+                      placeholder="+234 800 000 0000"
+                      value={studentForm.parentPhone}
+                      onChange={(e) => setStudentForm({ ...studentForm, parentPhone: e.target.value })}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">Guardian Email (Google)</label>
+                    <input
+                      type="email"
+                      placeholder="parent@gmail.com"
+                      value={studentForm.parentEmail}
+                      onChange={(e) => setStudentForm({ ...studentForm, parentEmail: e.target.value })}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      {editingStudent?.parentPin ? 'Reset Guardian PIN' : 'Guardian PIN'}
+                    </label>
+                    <input
+                      type="text"
+                      placeholder={editingStudent?.parentPin ? 'Leave blank to keep' : 'e.g. 4820'}
+                      value={studentForm.parentPin}
+                      onChange={(e) => setStudentForm({ ...studentForm, parentPin: e.target.value })}
+                      className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl font-mono"
+                    />
+                  </div>
                 </div>
               </div>
 
