@@ -34,19 +34,19 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
   };
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] bg-slate-50 py-8 sm:py-10 px-4 sm:px-6 lg:px-8">
-      <div className="max-w-6xl mx-auto space-y-8">
+    <div className="min-h-[calc(100vh-3.5rem)] sm:min-h-[calc(100vh-4rem)] bg-slate-50 py-5 sm:py-10 px-3 sm:px-6 lg:px-8">
+      <div className="max-w-6xl mx-auto space-y-6 sm:space-y-8">
         {/* Global Announcement Banner from Admin */}
         {settings.announcementBanner && (
           <motion.div
             initial={{ opacity: 0, y: -8 }}
             animate={{ opacity: 1, y: 0 }}
-            className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex items-center gap-3 shadow-xs"
+            className="p-3.5 sm:p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex items-center gap-3 shadow-xs"
           >
             <div className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-700 flex items-center justify-center shrink-0">
               <Megaphone className="w-4 h-4" />
             </div>
-            <div className="flex-1 font-medium leading-relaxed">
+            <div className="flex-1 min-w-0 font-medium leading-relaxed break-words">
               <span className="font-bold text-amber-900 mr-2">Institutional Notice ·</span>
               {settings.announcementBanner}
             </div>
@@ -60,20 +60,20 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
           transition={{ duration: 0.4 }}
           className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden"
         >
-          <div className="bg-slate-900 text-white p-7 sm:p-10 relative overflow-hidden">
+          <div className="bg-slate-900 text-white p-5 sm:p-10 relative overflow-hidden">
             <CampusPhotoBackdrop variant="hero" />
             {/* Subtle animated ambient background glow */}
             <div
               className="pointer-events-none absolute -top-24 -right-24 w-80 h-80 rounded-full bg-amber-400/10 blur-3xl animate-float-slow"
               aria-hidden="true"
             />
-            <div className="flex flex-col sm:flex-row sm:items-center gap-6 relative z-10">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-4 sm:gap-6 relative z-10">
               <motion.button
                 type="button"
                 whileHover={{ scale: 1.07, rotate: -3 }}
                 whileTap={{ scale: 0.95 }}
                 onClick={() => triggerCelebrationConfetti()}
-                className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl bg-white p-1.5 border-2 border-amber-400 shadow-lg flex items-center justify-center overflow-hidden shrink-0 animate-float-slow cursor-pointer"
+                className="w-16 h-16 sm:w-24 sm:h-24 rounded-2xl bg-white p-1.5 border-2 border-amber-400 shadow-lg flex items-center justify-center overflow-hidden shrink-0 animate-float-slow cursor-pointer"
                 title="Tap school crest for celebration!"
               >
                 <img
@@ -90,10 +90,10 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
                 />
               </motion.button>
 
-              <div className="max-w-3xl space-y-2.5">
-                <div className="flex flex-wrap items-center gap-2 text-blue-300 text-xs font-semibold">
+              <div className="max-w-3xl min-w-0 space-y-2">
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-blue-300 text-xs font-semibold">
                   <School className="w-4 h-4 text-amber-400 shrink-0" />
-                  <span>{settings.schoolName || "Honey's World High School"}</span>
+                  <span className="truncate max-w-full">{settings.schoolName || "Honey's World High School"}</span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono">{settings.academicSession}</span>
                   <span aria-hidden="true">·</span>
@@ -101,10 +101,10 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
                 </div>
 
                 <div>
-                  <h1 className="text-3xl sm:text-4xl font-black tracking-tight text-white text-balance">
+                  <h1 className="text-2xl sm:text-4xl font-black tracking-tight text-white text-balance break-words">
                     {settings.schoolName || "Honey's World High School"}
                   </h1>
-                  <p className="text-sm sm:text-base text-amber-300 font-semibold mt-1">
+                  <p className="text-xs sm:text-base text-amber-300 font-semibold mt-1">
                     {settings.address || 'Gaa Ajanaku, Ilorin, Kwara State'}
                   </p>
                   {settings.motto && (
@@ -114,7 +114,7 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
                   )}
                 </div>
 
-                <p className="text-sm sm:text-base text-slate-300 leading-relaxed">
+                <p className="text-xs sm:text-base text-slate-300 leading-relaxed">
                   Computer-Based Examination, Continuous Assessment Master Broadsheet, and Student Information System.
                 </p>
               </div>
@@ -122,7 +122,7 @@ export const LandingGateway: React.FC<LandingGatewayProps> = ({ onNavigate, sett
           </div>
 
           {/* Mobile Phone & PC App Download Banner */}
-          <div className="relative overflow-hidden bg-amber-400 text-slate-950 px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-amber-500/40">
+          <div className="relative overflow-hidden bg-amber-400 text-slate-950 px-4 sm:px-6 py-3.5 sm:py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-amber-500/40">
             <div
               className="pointer-events-none absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-white/30 to-transparent animate-shimmer"
               aria-hidden="true"

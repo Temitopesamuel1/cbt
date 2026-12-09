@@ -126,7 +126,8 @@ service cloud.firestore {
           'studentIdPrefix', 'announcementBanner', 'schoolLogo', 'isStudentPortalActive',
           'isTeacherPortalActive', 'caWeights', 'gradingScale', 'enableAiAdvisor',
           'enablePracticeCenter', 'enableChatHub', 'enableLessonGenerator',
-          'nextTermBegins', 'nextTermFees', 'updatedAt'
+          'nextTermBegins', 'nextTermFees', 'musicEnabled', 'activeMusicTrackId',
+          'musicVolume', 'customMusicTracks', 'updatedAt'
         ])
         && data.keys().hasAll(['schoolName', 'academicSession', 'currentTerm'])
         && data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 150
@@ -158,6 +159,10 @@ service cloud.firestore {
         && optBool(data, 'enableLessonGenerator')
         && optStr(data, 'nextTermBegins', 80)
         && optStr(data, 'nextTermFees', 60)
+        && optBool(data, 'musicEnabled')
+        && optStr(data, 'activeMusicTrackId', 80)
+        && (!('musicVolume' in data) || (data.musicVolume is number && data.musicVolume >= 0 && data.musicVolume <= 1))
+        && optList(data, 'customMusicTracks', 15)
         && optStr(data, 'updatedAt', 60);
     }
 

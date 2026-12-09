@@ -642,7 +642,15 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       const row = { ...list[idx] };
 
       if (field === 'subjectName') {
-        row.subjectName = val.toUpperCase();
+        const nextName = val.toUpperCase();
+        row.subjectName = nextName;
+        const cleanNorm = nextName.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+        const matchedSub = schoolSubjects.find(
+          s => (s.name || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '') === cleanNorm
+        );
+        if (matchedSub) {
+          row.subjectId = matchedSub.id;
+        }
       } else if (field === 'teacherSignature') {
         row.teacherSignature = val;
       } else if (field === 'grade') {
@@ -687,11 +695,11 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   };
 
   const handleAddSubjectRow = (subjectObj?: Subject) => {
-    const cleanStuId = (student.id || student.admissionNumber || 'stu').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const cleanSess = (formData.academicSession || academicSession || '2025-2026').replace(/[^a-zA-Z0-9_-]/g, '_');
-    const cleanTrm = (formData.term || term || '1stTerm').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const cleanStuId = (student.id || student.admissionNumber || 'stu').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+    const cleanSess = (formData.academicSession || academicSession || '2025-2026').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+    const cleanTrm = (formData.term || term || '1stTerm').trim().replace(/\s+/g, '').replace(/[^a-zA-Z0-9_-]/g, '_');
     const chosenId = subjectObj?.id || `sub_custom_${Date.now()}`;
-    const cleanSub = chosenId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const cleanSub = chosenId.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
     const newRow: StudentAssessmentRecord = {
       id: `ca_${cleanStuId}_${cleanSub}_${cleanSess}_${cleanTrm}`,
       studentId: student.id,

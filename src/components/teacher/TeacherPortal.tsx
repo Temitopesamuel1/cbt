@@ -1365,11 +1365,11 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const selectedExam = authorizedExams.find(e => e.id === selectedExamId) || authorizedExams[0];
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col">
+    <div className="min-h-screen w-full max-w-full bg-slate-50 flex flex-col">
       {/* Teacher Navigation Bar */}
-      <div className="bg-white border-b border-slate-200 sticky top-16 z-30">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="flex items-center justify-between h-14">
+      <div className="bg-white border-b border-slate-200 sticky top-14 sm:top-16 z-30">
+        <div className="max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8">
+          <div className="flex items-center justify-between h-12 sm:h-14">
             <div className="flex items-center gap-1 sm:gap-2 overflow-x-auto text-xs font-semibold py-1">
               <button
                 onClick={() => handleTabChange('dashboard')}

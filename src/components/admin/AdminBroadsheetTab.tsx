@@ -47,6 +47,7 @@ import {
 } from '../../types/cbt';
 import {
   fetchAssessmentRecords,
+  subscribeClassSubjectAssessmentRecords,
   saveAssessmentRecord,
   saveAssessmentBatch,
   deleteAssessmentRecord,
@@ -275,7 +276,89 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
     return map;
   }, [students]);
 
-  // Load CA Records for this combination (decoupled from classStudents array reference)
+  const applyIncomingRecords = useCallback((fetched: StudentAssessmentRecord[]) => {
+    const currentClassStudents = classStudentsRef.current;
+    const studentIdSet = new Set<string>();
+    const admToStudentId = new Map<string, string>();
+    currentClassStudents.forEach(s => {
+      studentIdSet.add(s.id);
+      if (s.admissionNumber) {
+        admToStudentId.set(s.admissionNumber.trim().toUpperCase(), s.id);
+      }
+    });
+
+    const incomingMap: Record<string, StudentAssessmentRecord> = {};
+    fetched.forEach(r => {
+      const mappedId = studentIdSet.has(r.studentId)
+        ? r.studentId
+        : admToStudentId.get((r.admissionNumber || '').trim().toUpperCase()) || r.studentId;
+      incomingMap[mappedId] = {
+        ...r,
+        studentId: mappedId
+      };
+    });
+
+    setRecords(prev => {
+      const next: Record<string, StudentAssessmentRecord> = {};
+      Object.entries(incomingMap).forEach(([stuId, rec]) => {
+        if (!dirtyStudentIdsRef.current.has(stuId)) {
+          next[stuId] = rec;
+        } else if (prev[stuId]) {
+          next[stuId] = prev[stuId];
+        }
+      });
+      dirtyStudentIdsRef.current.forEach(dirtyId => {
+        if (prev[dirtyId]) {
+          next[dirtyId] = prev[dirtyId];
+        }
+      });
+      recordsRef.current = next;
+      return next;
+    });
+
+    const stillDirty = dirtyStudentIdsRef.current.size > 0;
+    setHasUnsavedChanges(stillDirty);
+    if (!stillDirty) {
+      if (getDirtyCaRecordsCount() > 0) {
+        setSyncState('offline_queued');
+      } else if (fetched.length > 0) {
+        setSyncState('synced');
+      } else {
+        setSyncState('idle');
+      }
+    }
+  }, []);
+
+  // Re-map stored record keys onto enrolled student.id if classStudents roster resolves later
+  useEffect(() => {
+    if (classStudents.length === 0) return;
+    const studentIdSet = new Set(classStudents.map(s => s.id));
+    const admToStudentId = new Map<string, string>();
+    classStudents.forEach(s => {
+      if (s.admissionNumber) {
+        admToStudentId.set(s.admissionNumber.trim().toUpperCase(), s.id);
+      }
+    });
+
+    setRecords(prev => {
+      let changed = false;
+      const next: Record<string, StudentAssessmentRecord> = {};
+      Object.entries(prev).forEach(([key, rec]) => {
+        const mappedId = studentIdSet.has(rec.studentId)
+          ? rec.studentId
+          : admToStudentId.get((rec.admissionNumber || '').trim().toUpperCase()) || key;
+        if (mappedId !== key || mappedId !== rec.studentId) {
+          changed = true;
+        }
+        next[mappedId] = { ...rec, studentId: mappedId };
+      });
+      if (!changed) return prev;
+      recordsRef.current = next;
+      return next;
+    });
+  }, [classStudents]);
+
+  // Manual refresh fetch trigger
   const loadRecords = useCallback(async () => {
     if (!selectedSubjectId || !selectedClass) return;
     setLoading(true);
@@ -287,45 +370,40 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
         term,
         currentSubject?.name
       );
-      const currentClassStudents = classStudentsRef.current;
-      const studentIdSet = new Set<string>();
-      const admToStudentId = new Map<string, string>();
-      currentClassStudents.forEach(s => {
-        studentIdSet.add(s.id);
-        if (s.admissionNumber) {
-          admToStudentId.set(s.admissionNumber.trim().toUpperCase(), s.id);
-        }
-      });
-
-      const map: Record<string, StudentAssessmentRecord> = {};
-      fetched.forEach(r => {
-        const mappedId = studentIdSet.has(r.studentId)
-          ? r.studentId
-          : admToStudentId.get((r.admissionNumber || '').trim().toUpperCase()) || r.studentId;
-        map[mappedId] = {
-          ...r,
-          studentId: mappedId
-        };
-      });
-      setRecords(map);
-      recordsRef.current = map;
-      dirtyStudentIdsRef.current.clear();
-      setHasUnsavedChanges(false);
-      if (getDirtyCaRecordsCount() > 0) {
-        setSyncState('offline_queued');
-      } else if (fetched.length > 0) {
-        setSyncState('synced');
-      }
+      applyIncomingRecords(fetched);
     } catch (err) {
       console.warn('Broadsheet load error:', err);
     } finally {
       setLoading(false);
     }
-  }, [selectedSubjectId, selectedClass, academicSession, term, currentSubject?.name]);
+  }, [selectedSubjectId, selectedClass, academicSession, term, currentSubject?.name, applyIncomingRecords]);
 
+  // Live subscription to Firestore + immediate localStorage hydration across devices
   useEffect(() => {
-    loadRecords();
+    if (!selectedSubjectId || !selectedClass) {
+      setRecords({});
+      recordsRef.current = {};
+      return;
+    }
+
+    dirtyStudentIdsRef.current.clear();
+    setHasUnsavedChanges(false);
+    setRecords({});
+    recordsRef.current = {};
+
+    const unsub = subscribeClassSubjectAssessmentRecords(
+      selectedSubjectId,
+      selectedClass,
+      academicSession,
+      term,
+      currentSubject?.name,
+      (fetched) => {
+        applyIncomingRecords(fetched);
+      }
+    );
+
     return () => {
+      unsub();
       if (dirtyStudentIdsRef.current.size > 0) {
         const currentMap = recordsRef.current;
         const recs = Array.from(dirtyStudentIdsRef.current)
@@ -337,41 +415,20 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
         flushAutoSave().catch(() => {});
       }
     };
-  }, [loadRecords, flushAutoSave]);
+  }, [selectedSubjectId, selectedClass, academicSession, term, currentSubject?.name, applyIncomingRecords, flushAutoSave]);
 
   useEffect(() => {
-    const handleExternalCaSync = () => {
-      if (!isInternalSaveRef.current && !hasUnsavedChangesRef.current) {
-        loadRecords();
-      }
-    };
     const handleOnline = () => {
       flushDirtyCaRecords()
         .then(res => {
           if (res.syncedToCloud && res.remaining === 0) setSyncState('synced');
-          if (!isInternalSaveRef.current && !hasUnsavedChangesRef.current) loadRecords();
+          if (!isInternalSaveRef.current && dirtyStudentIdsRef.current.size === 0) loadRecords();
         })
         .catch(() => {});
     };
-    window.addEventListener('caRecordsUpdated', handleExternalCaSync);
     window.addEventListener('online', handleOnline);
-    let bc: BroadcastChannel | null = null;
-    if (typeof BroadcastChannel !== 'undefined') {
-      try {
-        bc = new BroadcastChannel('prime_cbt_sync_channel');
-        bc.onmessage = (event) => {
-          if (event.data?.type === 'CA_RECORDS_UPDATED' && !isInternalSaveRef.current && !hasUnsavedChangesRef.current) {
-            loadRecords();
-          }
-        };
-      } catch {
-        // Ignore BroadcastChannel errors
-      }
-    }
     return () => {
-      window.removeEventListener('caRecordsUpdated', handleExternalCaSync);
       window.removeEventListener('online', handleOnline);
-      if (bc) bc.close();
     };
   }, [loadRecords]);
 

@@ -85,7 +85,11 @@ export const DEFAULT_SCHOOL_SETTINGS: SchoolSettings = {
   enableChatHub: true,
   enableLessonGenerator: true,
   caWeights: DEFAULT_CA_WEIGHTS,
-  gradingScale: DEFAULT_GRADE_SCALE
+  gradingScale: DEFAULT_GRADE_SCALE,
+  musicEnabled: true,
+  activeMusicTrackId: 'royal_anthem',
+  musicVolume: 0.85,
+  customMusicTracks: []
 };
 
 export const DEFAULT_STAFF: StaffMember[] = [

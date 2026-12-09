@@ -645,24 +645,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   });
 
   return (
-    <div className="min-h-screen bg-slate-100 flex flex-col font-sans">
+    <div className="min-h-screen w-full max-w-full bg-slate-100 flex flex-col font-sans">
       {/* Top Admin Security Crest Bar */}
       <div className="bg-slate-900 text-white border-b border-amber-500/30">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3.5 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/40 text-amber-400 flex items-center justify-center font-bold">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            <div className="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/40 text-amber-400 flex items-center justify-center font-bold shrink-0">
               <ShieldAlert className="w-5 h-5" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="font-black text-sm tracking-wide text-white uppercase">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
+                <span className="font-black text-xs sm:text-sm tracking-wide text-white uppercase truncate">
                   {settings.schoolName || "HONEY'S WORLD HIGH SCHOOL"}
                 </span>
-                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-amber-500 text-slate-950">
+                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-amber-500 text-slate-950 shrink-0">
                   Total Admin Control
                 </span>
               </div>
-              <div className="text-xs text-slate-400">
+              <div className="text-[11px] sm:text-xs text-slate-400 truncate">
                 Institutional Administration & Multi-Admin Console · <span className="text-amber-300 font-mono">{adminEmail}</span>
               </div>
             </div>
@@ -774,8 +774,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       </div>
 
       {/* Main Admin Tabbed Navigation */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-1.5 flex flex-wrap items-center gap-1.5">
+      <div className="max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 mt-5 sm:mt-6">
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-1.5 flex items-center gap-1.5 overflow-x-auto md:flex-wrap [&>button]:shrink-0 [&>button]:whitespace-nowrap">
           {isSuperAdminUser && (
             <button
               onClick={() => setActiveTab('admins')}

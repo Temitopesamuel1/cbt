@@ -355,6 +355,22 @@ export const DEFAULT_GRADE_SCALE: GradeScaleItem[] = [
   { grade: 'F9', minScore: 0,  maxScore: 39, gradePoint: 0.0, remark: 'Fail' }
 ];
 
+export type BuiltInMusicPresetKey =
+  | 'royal_anthem'
+  | 'scholar_piano'
+  | 'bright_marimba'
+  | 'victory_strings';
+
+export interface MusicTrack {
+  id: string;
+  title: string;
+  artist?: string;
+  sourceType: 'preset' | 'url' | 'upload';
+  url?: string;
+  presetKey?: BuiltInMusicPresetKey;
+  addedAt?: string;
+}
+
 export interface SchoolSettings {
   schoolName: string;
   address?: string;
@@ -385,6 +401,10 @@ export interface SchoolSettings {
   enableLessonGenerator?: boolean;
   nextTermBegins?: string;
   nextTermFees?: string;
+  musicEnabled?: boolean;
+  activeMusicTrackId?: string;
+  musicVolume?: number;
+  customMusicTracks?: MusicTrack[];
   updatedAt?: string;
 }
 

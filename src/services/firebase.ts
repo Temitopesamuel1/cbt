@@ -11,8 +11,6 @@ import {
   initializeFirestore,
   getFirestore,
   memoryLocalCache,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   writeBatch,
   Firestore,
   collection,
@@ -96,42 +94,21 @@ import {
 } from '../data/initialSchoolData';
 
 const app = initializeApp(firebaseConfig);
-const isBrowserRuntime = typeof window !== 'undefined' && typeof document !== 'undefined';
-const browserTransportSettings = isBrowserRuntime
-  ? {
-      experimentalAutoDetectLongPolling: true
-    }
-  : {};
 
 let dbInstance: Firestore;
 try {
-  const canUseIndexedDb = isBrowserRuntime && typeof indexedDB !== 'undefined';
-  const cache = canUseIndexedDb
-    ? persistentLocalCache({ tabManager: persistentMultipleTabManager() })
-    : memoryLocalCache();
+  // memoryLocalCache avoids multi-tab IndexedDB lease locks and WebChannel long-polling probe hangs;
+  // synchronous localStorage + durable dirty outboxes handle offline persistence and instant hydration.
   dbInstance = initializeFirestore(
     app,
     {
       ignoreUndefinedProperties: true,
-      localCache: cache,
-      ...browserTransportSettings
+      localCache: memoryLocalCache()
     },
     firebaseConfig.firestoreDatabaseId
   );
 } catch {
-  try {
-    dbInstance = initializeFirestore(
-      app,
-      {
-        ignoreUndefinedProperties: true,
-        localCache: memoryLocalCache(),
-        ...browserTransportSettings
-      },
-      firebaseConfig.firestoreDatabaseId
-    );
-  } catch {
-    dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-  }
+  dbInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 }
 export const db = dbInstance;
 export const auth = getAuth(app);
@@ -2202,10 +2179,22 @@ let inFlightSchoolSettingsPromise: Promise<SchoolSettings> | null = null;
 const SCHOOL_SETTINGS_TTL_MS = 8000;
 
 function normalizeSchoolSettingsData(raw?: Partial<SchoolSettings> | null): SchoolSettings {
-  return {
+  const merged = {
     ...DEFAULT_SCHOOL_SETTINGS,
     ...(raw || {}),
     caWeights: resolveCaWeights(raw?.caWeights)
+  };
+  return {
+    ...merged,
+    musicEnabled: merged.musicEnabled ?? true,
+    activeMusicTrackId: (merged.activeMusicTrackId || 'royal_anthem').slice(0, 80),
+    musicVolume:
+      typeof merged.musicVolume === 'number' && !Number.isNaN(merged.musicVolume)
+        ? Math.min(1, Math.max(0, merged.musicVolume))
+        : 0.85,
+    customMusicTracks: Array.isArray(merged.customMusicTracks)
+      ? merged.customMusicTracks.slice(0, 15)
+      : []
   };
 }
 
@@ -2292,6 +2281,15 @@ export async function saveSchoolSettings(settings: SchoolSettings): Promise<void
     motto: settings.motto ?? '',
     nextTermBegins: settings.nextTermBegins ?? '',
     nextTermFees: settings.nextTermFees ?? '',
+    musicEnabled: settings.musicEnabled ?? true,
+    activeMusicTrackId: (settings.activeMusicTrackId || 'royal_anthem').slice(0, 80),
+    musicVolume:
+      typeof settings.musicVolume === 'number' && !Number.isNaN(settings.musicVolume)
+        ? Math.min(1, Math.max(0, Math.round(settings.musicVolume * 100) / 100))
+        : 0.85,
+    customMusicTracks: Array.isArray(settings.customMusicTracks)
+      ? settings.customMusicTracks.slice(0, 15)
+      : [],
     caWeights: resolveCaWeights(settings.caWeights),
     updatedAt: new Date().toISOString()
   });
@@ -5742,27 +5740,92 @@ const normalizeSessionCode = (val?: string) =>
 const normalizeCaSubjectKey = (val?: string) =>
   (val || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 
+const clampScore = (val: unknown, maxVal = 100): number => {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 0;
+  return Math.min(maxVal, Math.max(0, Math.round(num * 100) / 100));
+};
+
+const clipStr = (val: unknown, maxLen: number, fallback = ''): string => {
+  if (typeof val !== 'string') return fallback;
+  const trimmed = val.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : fallback;
+};
+
+const normalizeTermWriteLabel = (val?: string): '1st Term' | '2nd Term' | '3rd Term' => {
+  const code = normalizeTermCode(val);
+  if (code === '2ndterm') return '2nd Term';
+  if (code === '3rdterm') return '3rd Term';
+  return '1st Term';
+};
+
 const pickNewerRecord = (
   a: StudentAssessmentRecord | undefined,
   b: StudentAssessmentRecord
 ): StudentAssessmentRecord => {
   if (!a) return b;
+  const aHasScores = hasTeacherEnteredSubjectScores(a);
+  const bHasScores = hasTeacherEnteredSubjectScores(b);
+  if (aHasScores && !bHasScores && !b.explicitlySaved) return a;
+  if (bHasScores && !aHasScores && !a.explicitlySaved) return b;
   const tA = new Date(a.updatedAt || 0).getTime() || 0;
   const tB = new Date(b.updatedAt || 0).getTime() || 0;
   return tB >= tA ? b : a;
 };
 
-function resolveSubjectNameFromLocal(subjectId?: string): string {
-  if (!subjectId) return '';
+function readLocalSubjectsCatalog(): Subject[] {
   try {
     const raw = localStorage.getItem(SAVED_SUBJECTS_KEY);
     if (raw) {
       const list = JSON.parse(raw) as Subject[];
-      const match = Array.isArray(list) ? list.find(s => s && s.id === subjectId) : undefined;
-      if (match?.name) return match.name;
+      if (Array.isArray(list)) return list;
     }
   } catch {}
-  return '';
+  return [];
+}
+
+function resolveSubjectNameFromLocal(subjectId?: string): string {
+  if (!subjectId) return '';
+  const match = readLocalSubjectsCatalog().find(s => s && s.id === subjectId);
+  return match?.name || '';
+}
+
+function resolveSubjectAliases(subjectId?: string, subjectName?: string): {
+  resolvedName: string;
+  normSubjKey: string;
+  aliasSubjectIds: Set<string>;
+} {
+  const catalog = readLocalSubjectsCatalog();
+  const matchedById = subjectId ? catalog.find(s => s && s.id === subjectId) : undefined;
+  const resolvedName = (subjectName || matchedById?.name || '').trim();
+  const normSubjKey = normalizeCaSubjectKey(resolvedName);
+  const aliasSubjectIds = new Set<string>();
+  if (subjectId) aliasSubjectIds.add(subjectId);
+  if (normSubjKey) {
+    catalog.forEach(s => {
+      if (s?.id && s?.name && normalizeCaSubjectKey(s.name) === normSubjKey) {
+        aliasSubjectIds.add(s.id);
+      }
+    });
+  }
+  return { resolvedName, normSubjKey, aliasSubjectIds };
+}
+
+function expandClassGradeVariants(classGrade?: string): string[] {
+  const clean = (classGrade || '').trim();
+  if (!clean) return [];
+  const variants = new Set<string>([clean, clean.toUpperCase()]);
+  const compact = clean.replace(/\s+/g, '');
+  if (compact) {
+    variants.add(compact);
+    variants.add(compact.toUpperCase());
+  }
+  const spaced = clean.replace(/^(JSS|SS|JS)\s*([0-9]+[A-Z]?)$/i, '$1 $2');
+  if (spaced) {
+    variants.add(spaced);
+    variants.add(spaced.toUpperCase());
+  }
+  return Array.from(variants).filter(Boolean).slice(0, 6);
 }
 
 let localCaRecordsMap: Map<string, StudentAssessmentRecord> | null = null;
@@ -5867,39 +5930,64 @@ function writeLocalCaRecordsMerged(incoming: StudentAssessmentRecord[]) {
 }
 
 function normalizeCleanCaRecord(record: StudentAssessmentRecord): StudentAssessmentRecord {
-  const canonicalId = record.id
-    ? record.id.replace(/[^a-zA-Z0-9_-]/g, '_')
-    : buildCanonicalCaRecordId(
-        record.studentId || record.admissionNumber || 'stu',
-        record.subjectId || record.subjectName || 'sub',
-        record.academicSession || '2025/2026',
-        record.term || '1st Term'
-      );
+  const safeStudentId = clipStr(record.studentId || record.admissionNumber, 128, 'unknown_student');
+  const safeSubjectId = clipStr(record.subjectId || record.subjectName, 100, 'sub_general');
+  const safeClassGrade = clipStr(record.classGrade, 50, 'General');
+  const safeSession = clipStr(record.academicSession, 30, '2025/2026');
+  const safeTerm = normalizeTermWriteLabel(record.term);
 
-  const firstCa =
-    typeof record.firstCaScore === 'number'
-      ? record.firstCaScore
-      : (record.testScore ?? 0);
-  const secondCa =
-    typeof record.secondCaScore === 'number'
-      ? record.secondCaScore
-      : (record.projectScore ?? 0);
+  const canonicalId = clipStr(
+    (record.id || '').replace(/[^a-zA-Z0-9_-]/g, '_'),
+    180,
+    buildCanonicalCaRecordId(safeStudentId, safeSubjectId, safeSession, safeTerm).slice(0, 180)
+  );
 
-  const normalizedBase = {
+  const firstCa = clampScore(
+    typeof record.firstCaScore === 'number' ? record.firstCaScore : record.testScore,
+    100
+  );
+  const secondCa = clampScore(
+    typeof record.secondCaScore === 'number' ? record.secondCaScore : record.projectScore,
+    100
+  );
+  const assignmentScore = clampScore(record.assignmentScore, 100);
+  const examScore = clampScore(record.examScore, 100);
+  const rawTotal =
+    typeof record.totalScore === 'number' && Number.isFinite(record.totalScore)
+      ? record.totalScore
+      : assignmentScore + firstCa + secondCa + examScore;
+  const totalScore = clampScore(rawTotal, 100);
+
+  const normalizedBase: StudentAssessmentRecord = {
     ...record,
     id: canonicalId,
+    studentId: safeStudentId,
+    studentName: clipStr(record.studentName, 140, 'Student'),
+    admissionNumber: clipStr(record.admissionNumber, 60, ''),
+    classGrade: safeClassGrade,
+    subjectId: safeSubjectId,
+    subjectName: clipStr(record.subjectName || resolveSubjectNameFromLocal(safeSubjectId), 100, 'SUBJECT'),
+    academicSession: safeSession,
+    term: safeTerm,
+    assignmentScore,
     firstCaScore: firstCa,
     secondCaScore: secondCa,
     testScore: firstCa,
     projectScore: secondCa,
+    examScore,
+    totalScore,
+    grade: clipStr(record.grade, 10, ''),
+    remark: clipStr(record.remark, 60, ''),
+    teacherSignature: clipStr(record.teacherSignature, 120, 'Signed'),
+    teacherComment: clipStr(record.teacherComment, 500, ''),
+    cbtSubmissionId: record.cbtSubmissionId ? clipStr(record.cbtSubmissionId, 128) : undefined,
+    examEntries: Array.isArray(record.examEntries) ? record.examEntries.slice(0, 100) : undefined,
+    updatedAt: clipStr(record.updatedAt, 60, new Date().toISOString())
   };
 
   return sanitizeFirestoreData<StudentAssessmentRecord>({
     ...normalizedBase,
-    explicitlySaved: hasTeacherEnteredSubjectScores(normalizedBase),
-    teacherComment: record.teacherComment ?? '',
-    teacherSignature: record.teacherSignature ?? 'Signed',
-    updatedAt: record.updatedAt || new Date().toISOString()
+    explicitlySaved: Boolean(record.explicitlySaved || hasTeacherEnteredSubjectScores(normalizedBase))
   });
 }
 
@@ -5921,7 +6009,7 @@ function stageCaRecordsIntoOutbox(cleanRecords: StudentAssessmentRecord[]) {
   });
   writeDirtyCaRecordsStorage(dirtyStorage);
 
-  // Debounce rewriting the full SAVED_CA_RECORDS_KEY array so typing scores stays instant at 60fps
+  // Flush full SAVED_CA_RECORDS_KEY safely without risking immediate-refresh loss
   scheduleCaStorageFlush();
 }
 
@@ -5973,7 +6061,7 @@ function deduplicateCaRecordsByEntity(records: StudentAssessmentRecord[]): Stude
   records.forEach(rec => {
     if (!rec) return;
     const stuKey = (rec.studentId || rec.admissionNumber || rec.id || '').trim().toUpperCase();
-    const subjKey = normalizeCaSubjectKey(rec.subjectName || rec.subjectId);
+    const subjKey = normalizeCaSubjectKey(rec.subjectName || resolveSubjectNameFromLocal(rec.subjectId) || rec.subjectId);
     const sessKey = normalizeSessionCode(rec.academicSession);
     const termKey = normalizeTermCode(rec.term);
     const logicalKey = stuKey && subjKey ? `${stuKey}::${subjKey}::${sessKey}::${termKey}` : rec.id;
@@ -6002,27 +6090,52 @@ function isRetryableNetworkError(error: unknown): boolean {
 
 async function commitCaRecordsBatchToFirestore(
   cleanRecords: StudentAssessmentRecord[],
-  timeoutMs = 8000
+  timeoutMs = 12000
 ): Promise<boolean> {
   if (cleanRecords.length === 0) return true;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
   }
 
+  const confirmedRecords: StudentAssessmentRecord[] = [];
+  let hadFailure = false;
+
   const commitWork = async () => {
     const CHUNK_SIZE = 350;
     for (let i = 0; i < cleanRecords.length; i += CHUNK_SIZE) {
       const chunk = cleanRecords.slice(i, i + CHUNK_SIZE);
-      const batch = writeBatch(db);
-      chunk.forEach(rec => {
-        batch.set(doc(db, 'caRecords', rec.id), rec, { merge: true });
-      });
-      await batch.commit();
+      try {
+        const batch = writeBatch(db);
+        chunk.forEach(rec => {
+          batch.set(doc(db, 'caRecords', rec.id), rec, { merge: true });
+        });
+        await batch.commit();
+        confirmedRecords.push(...chunk);
+      } catch (chunkErr) {
+        if (isRetryableNetworkError(chunkErr)) {
+          throw chunkErr;
+        }
+        // Fallback: isolate per-record writes so one invalid doc never aborts the entire sheet
+        for (const rec of chunk) {
+          try {
+            await setDoc(doc(db, 'caRecords', rec.id), rec, { merge: true });
+            confirmedRecords.push(rec);
+          } catch (docErr) {
+            if (isRetryableNetworkError(docErr)) {
+              throw docErr;
+            }
+            hadFailure = true;
+            console.warn(`CA record write skipped for ${rec.id}:`, docErr);
+          }
+        }
+      }
     }
-    await clearCloudDeletionsBatch(
-      'deletedCaRecordIds',
-      cleanRecords.map(r => r.id)
-    );
+    if (confirmedRecords.length > 0) {
+      await clearCloudDeletionsBatch(
+        'deletedCaRecordIds',
+        confirmedRecords.map(r => r.id)
+      ).catch(() => {});
+    }
   };
 
   let timedOut = false;
@@ -6036,9 +6149,14 @@ async function commitCaRecordsBatchToFirestore(
         }, timeoutMs)
       )
     ]);
-    clearConfirmedDirtyCaRecords(cleanRecords);
-    return true;
+    if (confirmedRecords.length > 0) {
+      clearConfirmedDirtyCaRecords(confirmedRecords);
+    }
+    return !hadFailure && confirmedRecords.length === cleanRecords.length;
   } catch (error) {
+    if (confirmedRecords.length > 0) {
+      clearConfirmedDirtyCaRecords(confirmedRecords);
+    }
     if (timedOut || isRetryableNetworkError(error)) {
       console.warn('CA records queued in durable outbox awaiting cloud reconnection:', error);
       return false;
@@ -6112,13 +6230,15 @@ async function executeSingleFieldCaQueries(
   queries: Array<Query<DocumentData>>,
   forceServer = false
 ): Promise<{ docs: Array<{ id: string; data: StudentAssessmentRecord }>; isAuthoritative: boolean }> {
-  const snapshots = await Promise.all(
+  const settled = await Promise.allSettled(
     queries.map(q => (forceServer ? getDocsServerWithFallback(q, 4500) : getDocs(q)))
   );
   const docMap = new Map<string, { id: string; data: StudentAssessmentRecord }>();
-  let isAuthoritative = snapshots.length > 0;
-  snapshots.forEach(snap => {
-    if (snap.metadata.fromCache) isAuthoritative = false;
+  let isAuthoritative = false;
+  settled.forEach(res => {
+    if (res.status !== 'fulfilled') return;
+    const snap = res.value;
+    if (!snap.metadata.fromCache) isAuthoritative = true;
     snap.forEach(docSnap => {
       docMap.set(docSnap.id, {
         id: docSnap.id,
@@ -6127,6 +6247,81 @@ async function executeSingleFieldCaQueries(
     });
   });
   return { docs: Array.from(docMap.values()), isAuthoritative };
+}
+
+function buildCaFilterContext(
+  subjectId?: string,
+  classGrade?: string,
+  academicSession?: string,
+  term?: string,
+  subjectName?: string,
+  studentId?: string
+) {
+  const deleted = getTombstoneSet(DELETED_CA_RECORDS_KEY);
+  const normClass = normalizeClassCode(classGrade);
+  const normTerm = normalizeTermCode(term);
+  const normSession = normalizeSessionCode(academicSession);
+  const { resolvedName, normSubjKey, aliasSubjectIds } = resolveSubjectAliases(subjectId, subjectName);
+
+  const matchesFilters = (r: StudentAssessmentRecord) => {
+    if (r.id && (deleted.has(r.id) || pendingCaRecordDeletes.has(r.id))) return false;
+    if (studentId && r.studentId !== studentId) return false;
+
+    if (subjectId || normSubjKey) {
+      const rSubjKey = normalizeCaSubjectKey(r.subjectName);
+      const nameMatches = Boolean(normSubjKey && rSubjKey && rSubjKey === normSubjKey);
+      const idMatches = Boolean(
+        subjectId &&
+          (r.subjectId === subjectId || aliasSubjectIds.has(r.subjectId)) &&
+          (!normSubjKey || !rSubjKey || rSubjKey === normSubjKey)
+      );
+      if (!nameMatches && !idMatches) return false;
+    }
+
+    if (normClass && normalizeClassCode(r.classGrade) !== normClass) return false;
+    if (normSession && normalizeSessionCode(r.academicSession) !== normSession) return false;
+    if (normTerm && normalizeTermCode(r.term) !== normTerm) return false;
+    return true;
+  };
+
+  const buildQueries = () => {
+    const colRef = collection(db, 'caRecords');
+    const queries: Array<Query<DocumentData>> = [];
+
+    if (studentId) {
+      queries.push(query(colRef, where('studentId', '==', studentId)));
+    } else if (classGrade) {
+      // Querying by classGrade retrieves ALL records for that class cohort across duplicate subjectIds,
+      // case differences ("Geography" vs "GEOGRAPHY"), and spaced term strings ("1 st Term" vs "1st Term").
+      expandClassGradeVariants(classGrade).forEach(clsVar => {
+        queries.push(query(colRef, where('classGrade', '==', clsVar)));
+      });
+    } else if (subjectId || resolvedName) {
+      aliasSubjectIds.forEach(id => {
+        queries.push(query(colRef, where('subjectId', '==', id)));
+      });
+      if (resolvedName) {
+        const variants = Array.from(
+          new Set([
+            resolvedName,
+            resolvedName.trim(),
+            resolvedName.trim().toUpperCase()
+          ])
+        ).filter(Boolean);
+        variants.forEach(v => {
+          queries.push(query(colRef, where('subjectName', '==', v)));
+        });
+      }
+    } else if (academicSession) {
+      queries.push(query(colRef, where('academicSession', '==', academicSession)));
+    } else {
+      queries.push(colRef);
+    }
+
+    return queries;
+  };
+
+  return { deleted, resolvedName, matchesFilters, buildQueries };
 }
 
 // Continuous Assessment / Master Gradebook Records
@@ -6139,82 +6334,37 @@ export async function fetchAssessmentRecords(
   studentId?: string,
   forceServer = false
 ): Promise<StudentAssessmentRecord[]> {
-  const path = 'caRecords';
   const flushTask =
     pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)
       ? flushDirtyCaRecords().catch(() => null)
       : Promise.resolve(null);
   const syncStateTask = fetchCloudSyncState(forceServer).catch(() => null);
 
-  const deleted = getTombstoneSet(DELETED_CA_RECORDS_KEY);
+  const { deleted, matchesFilters, buildQueries } = buildCaFilterContext(
+    subjectId,
+    classGrade,
+    academicSession,
+    term,
+    subjectName,
+    studentId
+  );
   const mergedMap: Record<string, StudentAssessmentRecord> = {};
-
-  const normClass = normalizeClassCode(classGrade);
-  const normTerm = normalizeTermCode(term);
-  const normSession = normalizeSessionCode(academicSession);
-  const resolvedSubjName = subjectName || resolveSubjectNameFromLocal(subjectId);
-  const normSubjKey = normalizeCaSubjectKey(resolvedSubjName);
-
-  const matchesFilters = (r: StudentAssessmentRecord) => {
-    if (r.id && (deleted.has(r.id) || pendingCaRecordDeletes.has(r.id))) return false;
-    if (studentId && r.studentId !== studentId) return false;
-    if (subjectId) {
-      const idMatches = r.subjectId === subjectId;
-      const nameMatches = Boolean(normSubjKey && normalizeCaSubjectKey(r.subjectName) === normSubjKey);
-      if (!idMatches && !nameMatches) return false;
-    } else if (normSubjKey) {
-      if (normalizeCaSubjectKey(r.subjectName) !== normSubjKey) return false;
-    }
-    if (normClass && normalizeClassCode(r.classGrade) !== normClass) return false;
-    if (normSession && normalizeSessionCode(r.academicSession) !== normSession) return false;
-    if (normTerm && normalizeTermCode(r.term) !== normTerm) return false;
-    return true;
-  };
-
   const allLocal = readLocalCaRecords();
 
-  try {
-    const colRef = collection(db, path);
-    const queries: Array<Query<DocumentData>> = [];
-
-    if (studentId) {
-      queries.push(query(colRef, where('studentId', '==', studentId)));
-    } else if (subjectId || resolvedSubjName) {
-      if (subjectId) {
-        queries.push(query(colRef, where('subjectId', '==', subjectId)));
-      }
-      if (resolvedSubjName) {
-        queries.push(query(colRef, where('subjectName', '==', resolvedSubjName)));
-        const trimmedSubj = resolvedSubjName.trim();
-        if (trimmedSubj !== resolvedSubjName) {
-          queries.push(query(colRef, where('subjectName', '==', trimmedSubj)));
-        }
-      }
-    } else if (classGrade) {
-      queries.push(query(colRef, where('classGrade', '==', classGrade)));
-      const compactClass = classGrade.replace(/\s+/g, '');
-      if (compactClass && compactClass !== classGrade) {
-        queries.push(query(colRef, where('classGrade', '==', compactClass)));
-      }
-    } else if (academicSession) {
-      queries.push(query(colRef, where('academicSession', '==', academicSession)));
-    } else {
-      queries.push(colRef);
+  // Seed with local records first; newer remote records or deleted tombstones reconcile cleanly below
+  allLocal.forEach(r => {
+    if (matchesFilters(r)) {
+      mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
     }
+  });
 
+  try {
+    const queries = buildQueries();
     const [, , { docs, isAuthoritative }] = await Promise.all([
       flushTask,
       syncStateTask,
       executeSingleFieldCaQueries(queries, forceServer)
     ]);
-
-    if (!isAuthoritative) {
-      allLocal.forEach(r => {
-        if (matchesFilters(r)) {
-          mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
-        }
-      });
-    }
 
     docs.forEach(({ id, data }) => {
       if (deleted.has(id) || pendingCaRecordDeletes.has(id)) return;
@@ -6231,17 +6381,12 @@ export async function fetchAssessmentRecords(
       }
     });
 
-    if (isAuthoritative) {
+    if (isAuthoritative || docs.length > 0) {
       const preserved = allLocal.filter(r => !matchesFilters(r));
       writeLocalCaRecordsMerged([...preserved, ...Object.values(mergedMap)]);
     }
   } catch (error) {
     console.warn('Fallback fetching CA records from local cache:', error);
-    allLocal.forEach(r => {
-      if (matchesFilters(r)) {
-        mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
-      }
-    });
     pendingCaRecordSaves.forEach((pRec, id) => {
       if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
         mergedMap[id] = pickNewerRecord(mergedMap[id], pRec);
@@ -6250,6 +6395,117 @@ export async function fetchAssessmentRecords(
   }
 
   return deduplicateCaRecordsByEntity(Object.values(mergedMap));
+}
+
+// Live real-time subscription for Teacher & Admin Broadsheet (syncs across all devices immediately)
+export function subscribeClassSubjectAssessmentRecords(
+  subjectId: string,
+  classGrade: string,
+  academicSession: string,
+  term: string,
+  subjectName: string | undefined,
+  callback: (records: StudentAssessmentRecord[]) => void
+): () => void {
+  if (pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+    flushDirtyCaRecords().catch(() => {});
+  }
+
+  const { deleted, matchesFilters, buildQueries } = buildCaFilterContext(
+    subjectId,
+    classGrade,
+    academicSession,
+    term,
+    subjectName
+  );
+  const slotDocs = new Map<number, StudentAssessmentRecord[]>();
+  const unsubscribes: Array<() => void> = [];
+
+  const mergeAndEmit = () => {
+    const mergedMap: Record<string, StudentAssessmentRecord> = {};
+    const allLocal = readLocalCaRecords();
+
+    allLocal.forEach(lr => {
+      if (matchesFilters(lr)) {
+        mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
+      }
+    });
+
+    slotDocs.forEach(list => {
+      list.forEach(rec => {
+        if (!deleted.has(rec.id) && !pendingCaRecordDeletes.has(rec.id) && matchesFilters(rec)) {
+          mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
+        }
+      });
+    });
+
+    pendingCaRecordSaves.forEach((pRec, id) => {
+      if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
+        mergedMap[id] = pickNewerRecord(mergedMap[id], pRec);
+      }
+    });
+
+    const deduped = deduplicateCaRecordsByEntity(Object.values(mergedMap));
+    const preserved = allLocal.filter(r => !matchesFilters(r));
+    writeLocalCaRecordsMerged([...preserved, ...deduped]);
+    callback(deduped);
+  };
+
+  mergeAndEmit();
+  const releaseSyncState = retainSyncStateListener();
+
+  try {
+    const queries = buildQueries();
+    queries.forEach((q, idx) => {
+      const unsub = onSnapshot(
+        q,
+        { includeMetadataChanges: false },
+        snapshot => {
+          const list: StudentAssessmentRecord[] = [];
+          snapshot.forEach(docSnap => {
+            const rec = { ...(docSnap.data() as StudentAssessmentRecord), id: docSnap.id };
+            if (matchesFilters(rec)) list.push(rec);
+          });
+          slotDocs.set(idx, list);
+          mergeAndEmit();
+        },
+        err => {
+          console.warn('Broadsheet live listener notice:', err);
+          mergeAndEmit();
+        }
+      );
+      unsubscribes.push(unsub);
+    });
+  } catch (err) {
+    console.warn('Unable to attach broadsheet live listener:', err);
+  }
+
+  const handleLocalSync = () => mergeAndEmit();
+  if (typeof window !== 'undefined') {
+    window.addEventListener('caRecordsUpdated', handleLocalSync);
+    window.addEventListener('storage', handleLocalSync);
+  }
+
+  let bc: BroadcastChannel | null = null;
+  try {
+    bc = new BroadcastChannel('prime_cbt_sync_channel');
+    bc.onmessage = (ev) => {
+      if (ev.data?.type === 'CA_RECORDS_UPDATED') {
+        mergeAndEmit();
+      }
+    };
+  } catch {}
+
+  return () => {
+    releaseSyncState();
+    unsubscribes.forEach(u => { try { u(); } catch {} });
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('caRecordsUpdated', handleLocalSync);
+      window.removeEventListener('storage', handleLocalSync);
+    }
+    if (bc) {
+      try { bc.close(); } catch {}
+    }
+  };
 }
 
 export async function saveAssessmentRecord(
@@ -6275,6 +6531,7 @@ export async function saveAssessmentBatch(
 
   // Persist locally & into durable dirty outbox immediately BEFORE cloud commit
   stageCaRecordsIntoOutbox(cleanRecords);
+  flushCaStorageImmediately();
 
   broadcastEntitySync('caRecordsUpdated', 'CA_RECORDS_UPDATED', {
     recordIds: cleanRecords.map(r => r.id),

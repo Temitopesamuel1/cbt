@@ -324,6 +324,10 @@
         "gradingScale": { "type": "array" },
         "nextTermBegins": { "type": "string", "maxLength": 80 },
         "nextTermFees": { "type": "string", "maxLength": 40 },
+        "musicEnabled": { "type": "boolean" },
+        "activeMusicTrackId": { "type": "string", "maxLength": 80 },
+        "musicVolume": { "type": "number" },
+        "customMusicTracks": { "type": "array" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["schoolName", "academicSession", "currentTerm"]

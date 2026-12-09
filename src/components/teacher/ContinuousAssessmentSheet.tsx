@@ -48,6 +48,7 @@ import {
 } from '../../types/cbt';
 import {
   fetchAssessmentRecords,
+  subscribeClassSubjectAssessmentRecords,
   saveAssessmentBatch,
   saveAssessmentRecord,
   saveStudent,
@@ -341,49 +342,126 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
     };
   }, [flushAutoSave]);
 
-  // Load existing records from Firestore / LocalStorage (matching by subjectId OR subjectName, and studentId OR admissionNumber)
+  const applyIncomingRecords = useCallback((records: StudentAssessmentRecord[], replaceNonDirty = true) => {
+    const currentClassStudents = classStudentsRef.current;
+    const studentIdSet = new Set<string>();
+    const admToStudentId = new Map<string, string>();
+    currentClassStudents.forEach(s => {
+      studentIdSet.add(s.id);
+      if (s.admissionNumber) {
+        admToStudentId.set(s.admissionNumber.trim().toUpperCase(), s.id);
+      }
+    });
+
+    const incomingMap: Record<string, StudentAssessmentRecord> = {};
+    records.forEach(r => {
+      const mappedId = studentIdSet.has(r.studentId)
+        ? r.studentId
+        : admToStudentId.get((r.admissionNumber || '').trim().toUpperCase()) || r.studentId;
+      incomingMap[mappedId] = {
+        ...r,
+        studentId: mappedId
+      };
+    });
+
+    setAssessmentRecords(prev => {
+      const base = replaceNonDirty ? {} : { ...prev };
+      Object.entries(incomingMap).forEach(([stuId, rec]) => {
+        if (!dirtyStudentIdsRef.current.has(stuId)) {
+          base[stuId] = rec;
+        } else if (prev[stuId]) {
+          base[stuId] = prev[stuId];
+        }
+      });
+      dirtyStudentIdsRef.current.forEach(dirtyId => {
+        if (prev[dirtyId]) {
+          base[dirtyId] = prev[dirtyId];
+        }
+      });
+      assessmentRecordsRef.current = base;
+      return base;
+    });
+
+    const stillDirty = dirtyStudentIdsRef.current.size > 0;
+    setHasUnsavedChanges(stillDirty);
+    if (!stillDirty) {
+      if (getDirtyCaRecordsCount() > 0) {
+        setSyncState('offline_queued');
+      } else if (records.length > 0) {
+        setSyncState('synced');
+      } else {
+        setSyncState('idle');
+      }
+    }
+  }, []);
+
+  // Re-map stored record keys onto enrolled student.id if classStudents roster loads after records
+  useEffect(() => {
+    if (classStudents.length === 0) return;
+    const studentIdSet = new Set(classStudents.map(s => s.id));
+    const admToStudentId = new Map<string, string>();
+    classStudents.forEach(s => {
+      if (s.admissionNumber) {
+        admToStudentId.set(s.admissionNumber.trim().toUpperCase(), s.id);
+      }
+    });
+
+    setAssessmentRecords(prev => {
+      let changed = false;
+      const next: Record<string, StudentAssessmentRecord> = {};
+      Object.entries(prev).forEach(([key, rec]) => {
+        const mappedId = studentIdSet.has(rec.studentId)
+          ? rec.studentId
+          : admToStudentId.get((rec.admissionNumber || '').trim().toUpperCase()) || key;
+        if (mappedId !== key || mappedId !== rec.studentId) {
+          changed = true;
+        }
+        next[mappedId] = { ...rec, studentId: mappedId };
+      });
+      if (!changed) return prev;
+      assessmentRecordsRef.current = next;
+      return next;
+    });
+  }, [classStudents]);
+
+  // Manual / fallback fetch trigger
   const loadAssessmentRecords = useCallback(() => {
     if (!selectedSubjectId || !selectedClassCode) return;
     const subjName = activeSubject?.name;
-
     fetchAssessmentRecords(selectedSubjectId, selectedClassCode, academicSession, currentTerm, subjName)
       .then(records => {
-        const currentClassStudents = classStudentsRef.current;
-        const studentIdSet = new Set<string>();
-        const admToStudentId = new Map<string, string>();
-        currentClassStudents.forEach(s => {
-          studentIdSet.add(s.id);
-          if (s.admissionNumber) {
-            admToStudentId.set(s.admissionNumber.trim().toUpperCase(), s.id);
-          }
-        });
-
-        const recordMap: Record<string, StudentAssessmentRecord> = {};
-        records.forEach(r => {
-          const mappedId = studentIdSet.has(r.studentId)
-            ? r.studentId
-            : admToStudentId.get((r.admissionNumber || '').trim().toUpperCase()) || r.studentId;
-          recordMap[mappedId] = {
-            ...r,
-            studentId: mappedId
-          };
-        });
-
-        setAssessmentRecords(recordMap);
-        dirtyStudentIdsRef.current.clear();
-        setHasUnsavedChanges(false);
-        if (getDirtyCaRecordsCount() > 0) {
-          setSyncState('offline_queued');
-        } else if (records.length > 0) {
-          setSyncState('synced');
-        }
+        applyIncomingRecords(records, true);
       })
       .catch(err => console.warn('Error loading assessment records:', err));
-  }, [selectedSubjectId, selectedClassCode, academicSession, currentTerm, activeSubject?.name]);
+  }, [selectedSubjectId, selectedClassCode, academicSession, currentTerm, activeSubject?.name, applyIncomingRecords]);
 
+  // Live subscription to Firestore + instant localStorage hydration across devices
   useEffect(() => {
-    loadAssessmentRecords();
+    if (!selectedSubjectId || !selectedClassCode) {
+      setAssessmentRecords({});
+      assessmentRecordsRef.current = {};
+      return;
+    }
+
+    // Clear stale display from previous subject/class while immediately hydrating new selection
+    dirtyStudentIdsRef.current.clear();
+    setHasUnsavedChanges(false);
+    setAssessmentRecords({});
+    assessmentRecordsRef.current = {};
+
+    const unsub = subscribeClassSubjectAssessmentRecords(
+      selectedSubjectId,
+      selectedClassCode,
+      academicSession,
+      currentTerm,
+      activeSubject?.name,
+      (records) => {
+        applyIncomingRecords(records, true);
+      }
+    );
+
     return () => {
+      unsub();
       if (dirtyStudentIdsRef.current.size > 0) {
         const currentMap = assessmentRecordsRef.current;
         const recs = Array.from(dirtyStudentIdsRef.current)
@@ -395,45 +473,24 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
         flushAutoSave().catch(() => {});
       }
     };
-  }, [loadAssessmentRecords, flushAutoSave]);
+  }, [selectedSubjectId, selectedClassCode, academicSession, currentTerm, activeSubject?.name, applyIncomingRecords, flushAutoSave]);
 
   useEffect(() => {
-    const handleExternalCaSync = () => {
-      if (!isInternalSaveRef.current && !hasUnsavedChangesRef.current) {
-        loadAssessmentRecords();
-      }
-    };
     const handleOnline = () => {
       flushDirtyCaRecords()
         .then(res => {
           if (res.syncedToCloud && res.remaining === 0) {
             setSyncState('synced');
           }
-          if (!isInternalSaveRef.current && !hasUnsavedChangesRef.current) {
+          if (!isInternalSaveRef.current && dirtyStudentIdsRef.current.size === 0) {
             loadAssessmentRecords();
           }
         })
         .catch(() => {});
     };
-    window.addEventListener('caRecordsUpdated', handleExternalCaSync);
     window.addEventListener('online', handleOnline);
-    let bc: BroadcastChannel | null = null;
-    if (typeof BroadcastChannel !== 'undefined') {
-      try {
-        bc = new BroadcastChannel('prime_cbt_sync_channel');
-        bc.onmessage = (event) => {
-          if (event.data?.type === 'CA_RECORDS_UPDATED' && !isInternalSaveRef.current && !hasUnsavedChangesRef.current) {
-            loadAssessmentRecords();
-          }
-        };
-      } catch {
-        // Ignore BroadcastChannel errors
-      }
-    }
     return () => {
-      window.removeEventListener('caRecordsUpdated', handleExternalCaSync);
       window.removeEventListener('online', handleOnline);
-      if (bc) bc.close();
     };
   }, [loadAssessmentRecords]);
 

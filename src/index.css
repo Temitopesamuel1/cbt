@@ -1,5 +1,15 @@
 @import "tailwindcss";
 
+@media not print {
+  html,
+  body,
+  #root {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+}
+
 @keyframes floatSlow {
   0%, 100% {
     transform: translateY(0px);

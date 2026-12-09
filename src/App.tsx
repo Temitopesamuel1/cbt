@@ -251,6 +251,7 @@ export default function App() {
       }
       lastAnnouncementRef.current = nextBanner;
       setSchoolSettings(liveSettings);
+      soundscape.applySchoolMusicConfig(liveSettings);
     });
 
     // Deep-link from phone notification tap (?openChat=<channelId>) or ServiceWorker postMessage
@@ -864,7 +865,7 @@ export default function App() {
 
   return (
     <ErrorBoundary>
-      <div className="min-h-screen bg-slate-50 flex flex-col font-sans antialiased text-slate-900">
+      <div className="min-h-screen w-full max-w-full overflow-x-clip bg-slate-50 flex flex-col font-sans antialiased text-slate-900">
       {/* Top Institutional Header */}
       {!isExamActive && (
         <InstitutionalHeader
@@ -901,7 +902,7 @@ export default function App() {
       )}
 
       {/* Main View Router with Animated Portal Transitions */}
-      <div className="flex-1">
+      <div className="flex-1 w-full max-w-full min-w-0">
         <AnimatePresence mode="wait">
           <motion.div
             key={`${currentPortal}-${isExamActive ? 'exam' : 'view'}`}
