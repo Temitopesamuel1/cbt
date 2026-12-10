@@ -50,8 +50,6 @@ import {
   subscribeSingleStaffMember,
   subscribeSingleStudent,
   subscribeAllChatMessages,
-  markChatMessagesDelivered,
-  updateChatPresence,
   verifyAdminLogin,
   authenticateStaffWithCredentials,
   signInAdminWithGoogle,
@@ -72,6 +70,7 @@ const QuotaWarningBanner: React.FC = () => {
   const [upgradeUrl, setUpgradeUrl] = useState<string | null>(() =>
     isFirestoreQuotaExhausted() ? FIRESTORE_UPGRADE_URL : null
   );
+  const [permissionError, setPermissionError] = useState<string | null>(null);
   const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
@@ -83,40 +82,72 @@ const QuotaWarningBanner: React.FC = () => {
       setUpgradeUrl(detail?.upgradeUrl || FIRESTORE_UPGRADE_URL);
       setDismissed(false);
     };
+    const permHandler = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ message?: string }>).detail;
+      setPermissionError(
+        detail?.message ||
+          'Firestore rejected a write with PERMISSION_DENIED. Publish the updated firestore.rules in Firebase Console under the project owner account.'
+      );
+      setDismissed(false);
+    };
     window.addEventListener('firestoreQuotaExceeded', handler);
-    return () => window.removeEventListener('firestoreQuotaExceeded', handler);
+    window.addEventListener('firestorePermissionDenied', permHandler);
+    return () => {
+      window.removeEventListener('firestoreQuotaExceeded', handler);
+      window.removeEventListener('firestorePermissionDenied', permHandler);
+    };
   }, []);
 
-  if (!upgradeUrl || dismissed) return null;
+  if ((!upgradeUrl && !permissionError) || dismissed) return null;
 
   return (
-    <div className="max-w-5xl mx-auto px-4 pt-3 no-print">
-      <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-xs">
-        <div className="flex items-start sm:items-center gap-2.5">
-          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
-          <span>
-            <strong>Firestore daily free quota reached.</strong> Your school's free Cloud SQL PostgreSQL database and unlimited device storage remain active—teachers can keep saving scores, broadsheets, and result slips seamlessly.
-          </span>
-        </div>
-        <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-          <a
-            href={upgradeUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold transition-colors"
-          >
-            Upgrade Database
-          </a>
+    <div className="max-w-5xl mx-auto px-4 pt-3 no-print space-y-2">
+      {permissionError && (
+        <div className="bg-rose-50 border border-rose-300 text-rose-950 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-xs">
+          <div className="flex items-start sm:items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5 sm:mt-0" />
+            <span>
+              <strong>Cloud Database Write Blocked:</strong> {permissionError}
+            </span>
+          </div>
           <button
             type="button"
-            onClick={() => setDismissed(true)}
-            className="p-1 text-amber-700 hover:text-amber-950 rounded cursor-pointer"
-            aria-label="Dismiss database notice"
+            onClick={() => setPermissionError(null)}
+            className="p-1 text-rose-700 hover:text-rose-950 rounded cursor-pointer self-end sm:self-center"
+            aria-label="Dismiss permission notice"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
-      </div>
+      )}
+      {upgradeUrl && (
+        <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-xs">
+          <div className="flex items-start sm:items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+            <span>
+              <strong>Firestore daily free quota reached.</strong> Your school's free Cloud SQL PostgreSQL database and unlimited device storage remain active—teachers can keep saving scores, broadsheets, and result slips seamlessly.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+            <a
+              href={upgradeUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold transition-colors"
+            >
+              Upgrade Database
+            </a>
+            <button
+              type="button"
+              onClick={() => setDismissed(true)}
+              className="p-1 text-amber-700 hover:text-amber-950 rounded cursor-pointer"
+              aria-label="Dismiss database notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -393,15 +424,10 @@ export default function App() {
 
       let unreadTotal = 0;
       const newPopups: ChatMessage[] = [];
-      const deliveredBatch: ChatMessage[] = [];
       const nowMs = Date.now();
 
       msgs.forEach(msg => {
         if (!isChannelRelevantForUser(msg, chatCurrentUser)) return;
-
-        if (!(msg.deliveredTo || []).includes(chatCurrentUser.id)) {
-          deliveredBatch.push(msg);
-        }
 
         const msgTs = new Date(msg.timestamp).getTime() || 0;
         const lastRead = lastReadMap[msg.channelId] || 0;
@@ -423,10 +449,6 @@ export default function App() {
 
       chatInitializedRef.current = true;
       setUnreadChatCount(unreadTotal);
-
-      if (deliveredBatch.length > 0) {
-        markChatMessagesDelivered(deliveredBatch, chatCurrentUser.id);
-      }
 
       if (newPopups.length > 0) {
         const unmutedPopups = newPopups.filter(m => !mutedChannels.includes(m.channelId));
@@ -470,34 +492,6 @@ export default function App() {
     const unsub = subscribeAllChatMessages(computeUnreadAndNotify);
     return () => unsub();
   }, [chatCurrentUser, isChatModalOpen, activeOpenChannelId, mutedChannels, chatSoundEnabled, openChatToChannel]);
-
-  // Real-time online presence heartbeat while user session is active
-  useEffect(() => {
-    if (!chatCurrentUser) return;
-    const syncOnline = (online: boolean) => {
-      updateChatPresence({
-        userId: chatCurrentUser.id,
-        userName: chatCurrentUser.name,
-        role: chatCurrentUser.role,
-        isOnline: online,
-        lastSeen: new Date().toISOString()
-      });
-    };
-
-    syncOnline(true);
-    const interval = window.setInterval(() => syncOnline(!document.hidden), 30_000);
-    const handleVis = () => syncOnline(!document.hidden);
-    const handleUnload = () => syncOnline(false);
-
-    document.addEventListener('visibilitychange', handleVis);
-    window.addEventListener('beforeunload', handleUnload);
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener('visibilitychange', handleVis);
-      window.removeEventListener('beforeunload', handleUnload);
-      syncOnline(false);
-    };
-  }, [chatCurrentUser]);
 
   // Keep active administrator session synchronized & enforce remote revocation or suspension
   useEffect(() => {

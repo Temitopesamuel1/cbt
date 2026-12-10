@@ -128,10 +128,10 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
       const [subs, records, reportsLists] = await Promise.all([
         fetchSubjects().catch(() => [] as Subject[]),
         selectedClass === 'All'
-          ? fetchAssessmentRecords(undefined, undefined, resolvedAcademicSession, resolvedTerm, undefined, undefined, true).catch(
+          ? fetchAssessmentRecords(undefined, undefined, resolvedAcademicSession, resolvedTerm, undefined, undefined, false).catch(
               () => [] as StudentAssessmentRecord[]
             )
-          : fetchClassAllAssessmentRecords(selectedClass, resolvedAcademicSession, resolvedTerm, true).catch(
+          : fetchClassAllAssessmentRecords(selectedClass, resolvedAcademicSession, resolvedTerm, false).catch(
               () => [] as StudentAssessmentRecord[]
             ),
         Promise.all(
@@ -158,12 +158,17 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
     if (!isOpen) return;
     void loadBatchData(true);
 
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     const handleLiveRefresh = () => {
-      void loadBatchData(false);
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        void loadBatchData(false);
+      }, 400);
     };
     window.addEventListener('caRecordsUpdated', handleLiveRefresh);
     window.addEventListener('termReportsUpdated', handleLiveRefresh);
     return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
       window.removeEventListener('caRecordsUpdated', handleLiveRefresh);
       window.removeEventListener('termReportsUpdated', handleLiveRefresh);
     };

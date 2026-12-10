@@ -387,7 +387,8 @@ service cloud.firestore {
           'assignmentScore', 'firstCaScore', 'secondCaScore', 'projectScore',
           'testScore', 'examScore', 'totalScore', 'grade', 'remark',
           'classAverage', 'teacherSignature', 'cbtSubmissionId', 'examEntries',
-          'isAutoSynced', 'explicitlySaved', 'teacherComment', 'updatedAt'
+          'isAutoSynced', 'explicitlySaved', 'manualScoreEdit', 'manualGradeEdit',
+          'clearedComponents', 'teacherComment', 'updatedAt'
         ])
         && data.keys().hasAll(['studentId', 'subjectId', 'classGrade', 'academicSession', 'term'])
         && optStr(data, 'id', 180)
@@ -414,6 +415,9 @@ service cloud.firestore {
         && optList(data, 'examEntries', 100)
         && optBool(data, 'isAutoSynced')
         && optBool(data, 'explicitlySaved')
+        && optBool(data, 'manualScoreEdit')
+        && optBool(data, 'manualGradeEdit')
+        && optList(data, 'clearedComponents', 20)
         && optStr(data, 'teacherComment', 500)
         && optStr(data, 'updatedAt', 60);
     }
@@ -575,7 +579,7 @@ service cloud.firestore {
         && optStr(data, 'id', 180)
         && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 128
         && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 140
-        && data.admissionNumber is string && data.admissionNumber.size() >= 1 && data.admissionNumber.size() <= 60
+        && data.admissionNumber is string && data.admissionNumber.size() <= 60
         && optStr(data, 'classGrade', 50)
         && data.academicSession is string && data.academicSession.size() <= 30
         && data.term is string && data.term.size() <= 30

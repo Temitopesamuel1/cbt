@@ -58,7 +58,8 @@ import {
   saveSchoolSettings,
   stageCaRecordsLocalDraft,
   flushDirtyCaRecords,
-  getDirtyCaRecordsCount
+  getDirtyCaRecordsCount,
+  getLastFirestoreWriteFailure
 } from '../../services/firebase';
 import { BatchResultSlipsModal } from '../common/BatchResultSlipsModal';
 import { HwsOfficialResultSlip } from '../common/HwsOfficialResultSlip';
@@ -293,10 +294,31 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
       });
       const stillDirty = dirtyStudentIdsRef.current.size > 0;
       setHasUnsavedChanges(stillDirty);
-      setSyncState(res.syncedToCloud ? (getDirtyCaRecordsCount() > 0 ? 'offline_queued' : 'synced') : 'offline_queued');
+      const synced = res.syncedToCloud && getDirtyCaRecordsCount() === 0;
+      setSyncState(synced ? 'synced' : 'offline_queued');
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (!res.syncedToCloud && isOnline) {
+        const writeFailure = getLastFirestoreWriteFailure();
+        setSaveStatus({
+          text:
+            writeFailure?.message ||
+            'Scores saved locally, but cloud database write failed. Check database permissions/quota and click Save Sheet.',
+          type: 'error'
+        });
+      }
     } catch (err) {
       console.warn('Auto-save deferred to durable local outbox:', err);
       setSyncState('offline_queued');
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (isOnline) {
+        const writeFailure = getLastFirestoreWriteFailure();
+        setSaveStatus({
+          text:
+            writeFailure?.message ||
+            (err instanceof Error ? err.message : 'Cloud database write failed; scores retained locally.'),
+          type: 'error'
+        });
+      }
     } finally {
       setTimeout(() => {
         isInternalSaveRef.current = false;
@@ -904,17 +926,25 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
       const stillDirty = dirtyStudentIdsRef.current.size > 0;
       setHasUnsavedChanges(stillDirty);
       setSyncState(res.syncedToCloud ? 'synced' : 'offline_queued');
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const writeFailure = !res.syncedToCloud && isOnline ? getLastFirestoreWriteFailure() : null;
       setSaveStatus({
         text: res.syncedToCloud
           ? `Scores for ${student.fullName} saved & published to cloud!`
-          : `Scores for ${student.fullName} saved locally and queued for cloud sync.`,
-        type: 'success'
+          : isOnline
+          ? writeFailure?.message ||
+            `Scores for ${student.fullName} saved locally, but cloud database sync failed. Keep tab open or click Save again.`
+          : `Scores for ${student.fullName} saved offline and queued for cloud sync.`,
+        type: res.syncedToCloud ? 'success' : 'error'
       });
     } catch (err) {
       console.error('Error saving single student score:', err);
       setSyncState('offline_queued');
+      const writeFailure = getLastFirestoreWriteFailure();
       setSaveStatus({
-        text: `Failed to save score for ${student.fullName}.`,
+        text:
+          writeFailure?.message ||
+          `Failed to save score for ${student.fullName}: ${err instanceof Error ? err.message : 'Database error'}.`,
         type: 'error'
       });
     } finally {
@@ -979,17 +1009,25 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
       dirtyStudentIdsRef.current.clear();
       setHasUnsavedChanges(false);
       setSyncState(res.syncedToCloud ? 'synced' : 'offline_queued');
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const writeFailure = !res.syncedToCloud && isOnline ? getLastFirestoreWriteFailure() : null;
       setSaveStatus({
         text: res.syncedToCloud
           ? `Master Assessment Sheet for ${selectedClassCode} (${activeSubject?.name}) with ${recordsToSave.length} student record(s) saved & synced to cloud!`
-          : `Saved ${recordsToSave.length} record(s) locally. Cloud sync will complete automatically when online.`,
-        type: 'success'
+          : isOnline
+          ? writeFailure?.message ||
+            `Saved ${recordsToSave.length} record(s) locally, but cloud database sync did not confirm. Please check your connection and click Save again.`
+          : `Saved ${recordsToSave.length} record(s) offline. Cloud sync will complete automatically when online.`,
+        type: res.syncedToCloud ? 'success' : 'error'
       });
     } catch (err) {
       console.error('Error saving continuous assessment records:', err);
       setSyncState('offline_queued');
+      const writeFailure = getLastFirestoreWriteFailure();
       setSaveStatus({
-        text: 'Failed to save assessment records to database: ' + (err instanceof Error ? err.message : 'Network error'),
+        text:
+          writeFailure?.message ||
+          'Failed to save assessment records to database: ' + (err instanceof Error ? err.message : 'Network error'),
         type: 'error'
       });
     } finally {
@@ -1173,7 +1211,22 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
             {syncState === 'offline_queued' && (
               <button
                 type="button"
-                onClick={() => flushDirtyCaRecords().then(r => { if (r.syncedToCloud) setSyncState('synced'); })}
+                onClick={() =>
+                  flushDirtyCaRecords().then(r => {
+                    if (r.syncedToCloud && r.remaining === 0) {
+                      setSyncState('synced');
+                      setSaveStatus({ text: 'Pending scores synchronized to cloud database!', type: 'success' });
+                    } else {
+                      const writeFailure = getLastFirestoreWriteFailure();
+                      setSaveStatus({
+                        text:
+                          writeFailure?.message ||
+                          'Cloud sync could not complete yet. Verify network, quota, or Firestore rules.',
+                        type: 'error'
+                      });
+                    }
+                  })
+                }
                 className="px-2.5 py-1 bg-amber-50 border border-amber-300 text-amber-900 text-xs font-bold rounded-lg flex items-center gap-1 cursor-pointer hover:bg-amber-100"
                 title="Scores are safely saved locally and will sync automatically. Click to retry cloud sync now."
               >

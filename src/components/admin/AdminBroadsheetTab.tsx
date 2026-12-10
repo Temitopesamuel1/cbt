@@ -59,7 +59,8 @@ import {
   saveSchoolSettings,
   stageCaRecordsLocalDraft,
   flushDirtyCaRecords,
-  getDirtyCaRecordsCount
+  getDirtyCaRecordsCount,
+  getLastFirestoreWriteFailure
 } from '../../services/firebase';
 import { HwsOfficialResultSlip } from '../common/HwsOfficialResultSlip';
 import { StudentEvaluationEditorModal } from '../common/StudentEvaluationEditorModal';
@@ -211,15 +212,34 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       });
       const stillDirty = dirtyStudentIdsRef.current.size > 0;
       setHasUnsavedChanges(stillDirty);
-      setSyncState(res.syncedToCloud ? (getDirtyCaRecordsCount() > 0 ? 'offline_queued' : 'synced') : 'offline_queued');
-    } catch {
+      const synced = res.syncedToCloud && getDirtyCaRecordsCount() === 0;
+      setSyncState(synced ? 'synced' : 'offline_queued');
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (!res.syncedToCloud && isOnline) {
+        const writeFailure = getLastFirestoreWriteFailure();
+        showNotification(
+          writeFailure?.message ||
+            'Scores saved locally, but cloud database write failed. Check database permissions/quota and click Save All.',
+          'error'
+        );
+      }
+    } catch (err) {
       setSyncState('offline_queued');
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (isOnline) {
+        const writeFailure = getLastFirestoreWriteFailure();
+        showNotification(
+          writeFailure?.message ||
+            (err instanceof Error ? err.message : 'Cloud database write failed; scores retained locally.'),
+          'error'
+        );
+      }
     } finally {
       setTimeout(() => {
         isInternalSaveRef.current = false;
       }, 250);
     }
-  }, []);
+  }, [showNotification]);
 
   const scheduleAutoSave = useCallback(() => {
     if (autoSaveTimerRef.current) {
@@ -693,14 +713,24 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       setHasUnsavedChanges(stillDirty);
       setSyncState(res.syncedToCloud ? 'synced' : 'offline_queued');
       setTimeout(() => setSavedSuccessId(null), 2500);
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const writeFailure = !res.syncedToCloud && isOnline ? getLastFirestoreWriteFailure() : null;
       showNotification(
         res.syncedToCloud
           ? `Saved marks for ${toSave.studentName} (${toSave.totalScore}/${totalOverallMax} - ${toSave.grade}) to cloud!`
-          : `Saved marks for ${toSave.studentName} locally (queued for cloud sync).`
+          : isOnline
+          ? writeFailure?.message ||
+            `Saved marks for ${toSave.studentName} locally, but cloud database sync failed. Please retry.`
+          : `Saved marks for ${toSave.studentName} offline (queued for cloud sync).`,
+        res.syncedToCloud ? 'success' : 'error'
       );
     } catch (err: any) {
       setSyncState('offline_queued');
-      showNotification('Failed to save assessment score to database.', 'error');
+      const writeFailure = getLastFirestoreWriteFailure();
+      showNotification(
+        writeFailure?.message || err?.message || 'Failed to save assessment score to database.',
+        'error'
+      );
     } finally {
       setSavingId(null);
       setTimeout(() => {
@@ -784,14 +814,24 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       dirtyStudentIdsRef.current.clear();
       setHasUnsavedChanges(false);
       setSyncState(res.syncedToCloud ? 'synced' : 'offline_queued');
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const writeFailure = !res.syncedToCloud && isOnline ? getLastFirestoreWriteFailure() : null;
       showNotification(
         res.syncedToCloud
           ? `Entire broadsheet (${toSaveList.length} student records) committed to cloud database!`
-          : `Saved ${toSaveList.length} records locally. Cloud sync will complete automatically when online.`
+          : isOnline
+          ? writeFailure?.message ||
+            `Saved ${toSaveList.length} records locally, but cloud database sync did not confirm. Please retry.`
+          : `Saved ${toSaveList.length} records offline. Cloud sync will complete automatically when online.`,
+        res.syncedToCloud ? 'success' : 'error'
       );
     } catch (err: any) {
       setSyncState('offline_queued');
-      showNotification('Could not save all records to database.', 'error');
+      const writeFailure = getLastFirestoreWriteFailure();
+      showNotification(
+        writeFailure?.message || err?.message || 'Could not save all records to database.',
+        'error'
+      );
     } finally {
       setSavingAll(false);
       setTimeout(() => {
@@ -903,17 +943,30 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
 
     try {
       isInternalSaveRef.current = true;
-      await saveAssessmentRecord(newRecord);
+      const res = await saveAssessmentRecord(newRecord);
       setRecords(prev => {
         const next = { ...prev, [studentId]: newRecord };
         recordsRef.current = next;
         return next;
       });
       setShowAddEntryModal(false);
-      setSyncState('synced');
-      showNotification(`Added and saved score for ${studentName} (${total}/${totalOverallMax})!`);
-    } catch (err) {
-      showNotification('Failed to add entry to database.', 'error');
+      setSyncState(res.syncedToCloud ? 'synced' : 'offline_queued');
+      if (res.syncedToCloud) {
+        showNotification(`Added and saved score for ${studentName} (${total}/${totalOverallMax})!`);
+      } else {
+        const writeFailure = getLastFirestoreWriteFailure();
+        showNotification(
+          writeFailure?.message ||
+            `Saved ${studentName} locally, but cloud database sync failed. Check database permissions/quota.`,
+          'error'
+        );
+      }
+    } catch (err: any) {
+      const writeFailure = getLastFirestoreWriteFailure();
+      showNotification(
+        writeFailure?.message || err?.message || 'Failed to add entry to database.',
+        'error'
+      );
     } finally {
       setTimeout(() => {
         isInternalSaveRef.current = false;
@@ -1250,7 +1303,21 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
           {syncState === 'offline_queued' && (
             <button
               type="button"
-              onClick={() => flushDirtyCaRecords().then(r => { if (r.syncedToCloud) setSyncState('synced'); })}
+              onClick={() =>
+                flushDirtyCaRecords().then(r => {
+                  if (r.syncedToCloud && r.remaining === 0) {
+                    setSyncState('synced');
+                    showNotification('Pending broadsheet scores synchronized to cloud database!');
+                  } else {
+                    const writeFailure = getLastFirestoreWriteFailure();
+                    showNotification(
+                      writeFailure?.message ||
+                        'Cloud sync could not complete yet. Verify network, quota, or Firestore rules.',
+                      'error'
+                    );
+                  }
+                })
+              }
               className="px-2.5 py-1 bg-amber-50 border border-amber-300 text-amber-900 text-xs font-bold rounded-lg flex items-center gap-1 cursor-pointer hover:bg-amber-100"
             >
               <RefreshCw className="w-3 h-3 text-amber-700" />

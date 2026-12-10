@@ -21,7 +21,11 @@ import {
   DEFAULT_PSYCHOMOTOR,
   DEFAULT_SKILLS
 } from '../../types/cbt';
-import { fetchStudentTermReport, saveStudentTermReport } from '../../services/firebase';
+import {
+  fetchStudentTermReport,
+  saveStudentTermReport,
+  getLastFirestoreWriteFailure
+} from '../../services/firebase';
 
 interface StudentEvaluationEditorModalProps {
   isOpen: boolean;
@@ -93,17 +97,31 @@ export const StudentEvaluationEditorModal: React.FC<StudentEvaluationEditorModal
       updatedAt: new Date().toISOString()
     };
     try {
-      await saveStudentTermReport(payload);
+      const res = await saveStudentTermReport(payload);
       setFormData(payload);
-      setSaveSuccess(true);
       if (onSaved) onSaved(payload);
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (!res.syncedToCloud && isOnline) {
+        const writeFailure = getLastFirestoreWriteFailure();
+        setSaveError(
+          writeFailure?.message ||
+            'Saved locally on this device, but cloud database sync failed. Please check database permissions/quota and try again.'
+        );
+        return;
+      }
+      setSaveSuccess(true);
       setTimeout(() => {
         setSaveSuccess(false);
         onClose();
       }, 1000);
     } catch (err: any) {
       console.error('Error saving student term evaluation:', err);
-      setSaveError(err?.message || 'Failed to save student evaluation to database. Please try again.');
+      const writeFailure = getLastFirestoreWriteFailure();
+      setSaveError(
+        writeFailure?.message ||
+          err?.message ||
+          'Failed to save student evaluation to database. Please try again.'
+      );
     } finally {
       setIsSaving(false);
     }

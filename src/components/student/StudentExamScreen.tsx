@@ -83,6 +83,7 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
   const currentIndexRef = useRef(currentIndex);
   const tabSwitchCountRef = useRef(tabSwitchCount);
   const lastViolationAtRef = useRef<number>(0);
+  const lastSyncedDigestRef = useRef<string>('');
 
   useEffect(() => { answersRef.current = answers; }, [answers]);
   useEffect(() => { theoryAnswersRef.current = theoryAnswers; }, [theoryAnswers]);
@@ -385,10 +386,20 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
     });
   }, [attemptId, handleFinalSubmit, isSubmitting]);
 
-  // Live 20s heartbeat for Live Exam Hall Monitor
+  // Live 60s change-aware heartbeat for Live Exam Hall Monitor (skips write if state unchanged)
   useEffect(() => {
     const hb = window.setInterval(() => {
       if (hasSubmittedRef.current) return;
+      const digest = JSON.stringify({
+        a: answersRef.current,
+        t: theoryAnswersRef.current,
+        f: flaggedRef.current,
+        i: currentIndexRef.current,
+        s: tabSwitchCountRef.current
+      });
+      if (digest === lastSyncedDigestRef.current) return;
+      lastSyncedDigestRef.current = digest;
+
       const answeredTotal = questions.filter(
         q => Boolean(answersRef.current[q.id]) || Boolean(theoryAnswersRef.current[q.id]?.trim())
       ).length;
@@ -404,7 +415,7 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
         activeDeviceSessionId: deviceSessionId,
         deviceLockLabel
       });
-    }, 20000);
+    }, 60000);
     return () => clearInterval(hb);
   }, [attemptId, deviceLockLabel, deviceSessionId, exam.classGrade, exam.subjectName, exam.title, questions]);
 

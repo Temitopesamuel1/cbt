@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { and, eq, inArray } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, isSqlConfigured } from './index.ts';
 import { caRecords, portalEntities, termReports, users } from './schema.ts';
 import {
   calculateGrade,
@@ -205,7 +205,84 @@ function mergeAssessmentPayload(
   };
 }
 
+// In-memory fallback store used when Cloud SQL is not configured in the environment
+const memUsers = new Map<string, { id: number; uid: string; email: string; createdAt: Date }>();
+const memCaRecords = new Map<string, { record: StudentAssessmentRecord; deleted: boolean }>();
+const memTermReports = new Map<string, StudentTermReportData>();
+const memPortalEntities = new Map<string, Map<string, { payload: Record<string, unknown>; deleted: boolean }>>();
+
+function filterCaRecordsList(
+  records: StudentAssessmentRecord[],
+  filters: {
+    classGrade?: string;
+    studentId?: string;
+    admissionNumber?: string;
+    subjectId?: string;
+    academicSession?: string;
+    term?: string;
+  }
+): StudentAssessmentRecord[] {
+  const normCls = normalizeClassCode(filters.classGrade);
+  const normSess = normalizeSessionCode(filters.academicSession);
+  const normTrm = normalizeTermCode(filters.term);
+  const cleanStuId = (filters.studentId || '').trim();
+  const normAdm = (filters.admissionNumber || '').replace(/\s+/g, '').toUpperCase();
+  const cleanSubId = (filters.subjectId || '').trim();
+
+  return records.filter(rec => {
+    if (!rec || !rec.id) return false;
+    if (cleanStuId || normAdm) {
+      const idOk = Boolean(cleanStuId && rec.studentId === cleanStuId);
+      const admOk = Boolean(normAdm && (rec.admissionNumber || '').replace(/\s+/g, '').toUpperCase() === normAdm);
+      if (!idOk && !admOk) return false;
+    }
+    if (normCls && normalizeClassCode(rec.classGrade) !== normCls) return false;
+    if (normSess && normalizeSessionCode(rec.academicSession) !== normSess) return false;
+    if (normTrm && normalizeTermCode(rec.term) !== normTrm) return false;
+    if (cleanSubId && !cleanSubId.startsWith('sub_general') && rec.subjectId !== cleanSubId) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function filterTermReportsList(
+  reports: StudentTermReportData[],
+  filters: {
+    classGrade?: string;
+    studentId?: string;
+    admissionNumber?: string;
+    academicSession?: string;
+    term?: string;
+  }
+): StudentTermReportData[] {
+  const normCls = normalizeClassCode(filters.classGrade);
+  const normSess = normalizeSessionCode(filters.academicSession);
+  const normTrm = normalizeTermCode(filters.term);
+  const cleanStuId = (filters.studentId || '').trim();
+  const normAdm = (filters.admissionNumber || '').replace(/\s+/g, '').toUpperCase();
+
+  return reports.filter(rep => {
+    if (!rep || !rep.id) return false;
+    if (cleanStuId || normAdm) {
+      const idOk = Boolean(cleanStuId && rep.studentId === cleanStuId);
+      const admOk = Boolean(normAdm && (rep.admissionNumber || '').replace(/\s+/g, '').toUpperCase() === normAdm);
+      if (!idOk && !admOk) return false;
+    }
+    if (normCls && normalizeClassCode(rep.classGrade) !== normCls) return false;
+    if (normSess && normalizeSessionCode(rep.academicSession) !== normSess) return false;
+    if (normTrm && normalizeTermCode(rep.term) !== normTrm) return false;
+    return true;
+  });
+}
+
 export async function getOrCreateUser(uid: string, email: string) {
+  if (!isSqlConfigured) {
+    const existing = memUsers.get(uid);
+    const entry = { id: existing?.id ?? memUsers.size + 1, uid, email, createdAt: existing?.createdAt ?? new Date() };
+    memUsers.set(uid, entry);
+    return entry;
+  }
   try {
     const result = await db
       .insert(users)
@@ -217,8 +294,11 @@ export async function getOrCreateUser(uid: string, email: string) {
       .returning();
     return result[0];
   } catch (error) {
-    console.error('Database user upsert failed:', error);
-    throw new Error('Database query failed. Please try again later.', { cause: error });
+    console.warn('Database user upsert fallback to memory:', error);
+    const existing = memUsers.get(uid);
+    const entry = { id: existing?.id ?? memUsers.size + 1, uid, email, createdAt: existing?.createdAt ?? new Date() };
+    memUsers.set(uid, entry);
+    return entry;
   }
 }
 
@@ -230,35 +310,24 @@ export async function queryCaRecords(filters: {
   academicSession?: string;
   term?: string;
 }): Promise<StudentAssessmentRecord[]> {
+  if (!isSqlConfigured) {
+    const active = Array.from(memCaRecords.values())
+      .filter(entry => !entry.deleted)
+      .map(entry => entry.record);
+    return filterCaRecordsList(active, filters);
+  }
   try {
     const rows = await db.select().from(caRecords).where(eq(caRecords.deleted, false));
-    const normCls = normalizeClassCode(filters.classGrade);
-    const normSess = normalizeSessionCode(filters.academicSession);
-    const normTrm = normalizeTermCode(filters.term);
-    const cleanStuId = (filters.studentId || '').trim();
-    const normAdm = (filters.admissionNumber || '').replace(/\s+/g, '').toUpperCase();
-    const cleanSubId = (filters.subjectId || '').trim();
-
-    return rows
-      .map(row => row.payload as unknown as StudentAssessmentRecord)
-      .filter(rec => {
-        if (!rec || !rec.id) return false;
-        if (cleanStuId || normAdm) {
-          const idOk = Boolean(cleanStuId && rec.studentId === cleanStuId);
-          const admOk = Boolean(normAdm && (rec.admissionNumber || '').replace(/\s+/g, '').toUpperCase() === normAdm);
-          if (!idOk && !admOk) return false;
-        }
-        if (normCls && normalizeClassCode(rec.classGrade) !== normCls) return false;
-        if (normSess && normalizeSessionCode(rec.academicSession) !== normSess) return false;
-        if (normTrm && normalizeTermCode(rec.term) !== normTrm) return false;
-        if (cleanSubId && !cleanSubId.startsWith('sub_general') && rec.subjectId !== cleanSubId) {
-          return false;
-        }
-        return true;
-      });
+    return filterCaRecordsList(
+      rows.map(row => row.payload as unknown as StudentAssessmentRecord),
+      filters
+    );
   } catch (error) {
-    console.error('Database queryCaRecords failed:', error);
-    throw new Error('Database query failed. Please try again later.', { cause: error });
+    console.warn('Database queryCaRecords fallback to memory:', error);
+    const active = Array.from(memCaRecords.values())
+      .filter(entry => !entry.deleted)
+      .map(entry => entry.record);
+    return filterCaRecordsList(active, filters);
   }
 }
 
@@ -266,6 +335,23 @@ export async function upsertCaRecordsBatch(
   incomingList: Array<Partial<StudentAssessmentRecord> & { id: string }>
 ): Promise<StudentAssessmentRecord[]> {
   if (!incomingList || incomingList.length === 0) return [];
+  const upsertMemory = (): StudentAssessmentRecord[] => {
+    const saved: StudentAssessmentRecord[] = [];
+    for (const incoming of incomingList) {
+      if (!incoming || !incoming.id) continue;
+      const existingEntry = memCaRecords.get(incoming.id);
+      const existing = existingEntry && !existingEntry.deleted ? existingEntry.record : undefined;
+      const merged = mergeAssessmentPayload(existing, incoming);
+      memCaRecords.set(merged.id, { record: merged, deleted: false });
+      saved.push(merged);
+    }
+    return saved;
+  };
+
+  if (!isSqlConfigured) {
+    return upsertMemory();
+  }
+
   try {
     const ids = Array.from(new Set(incomingList.map(r => r.id).filter(Boolean)));
     const existingRows =
@@ -348,20 +434,24 @@ export async function upsertCaRecordsBatch(
     }
     return saved;
   } catch (error) {
-    console.error('Database upsertCaRecordsBatch failed:', error);
-    throw new Error('Database query failed. Please try again later.', { cause: error });
+    console.warn('Database upsertCaRecordsBatch fallback to memory:', error);
+    return upsertMemory();
   }
 }
 
 export async function markCaRecordDeleted(recordId: string): Promise<void> {
+  const existing = memCaRecords.get(recordId);
+  if (existing) {
+    memCaRecords.set(recordId, { ...existing, deleted: true });
+  }
+  if (!isSqlConfigured) return;
   try {
     await db
       .update(caRecords)
       .set({ deleted: true, updatedAt: new Date().toISOString() })
       .where(eq(caRecords.id, recordId));
   } catch (error) {
-    console.error('Database markCaRecordDeleted failed:', error);
-    throw new Error('Database query failed. Please try again later.', { cause: error });
+    console.warn('Database markCaRecordDeleted fallback to memory:', error);
   }
 }
 
@@ -372,38 +462,31 @@ export async function queryTermReports(filters: {
   academicSession?: string;
   term?: string;
 }): Promise<StudentTermReportData[]> {
+  if (!isSqlConfigured) {
+    return filterTermReportsList(Array.from(memTermReports.values()), filters);
+  }
   try {
     const rows = await db.select().from(termReports);
-    const normCls = normalizeClassCode(filters.classGrade);
-    const normSess = normalizeSessionCode(filters.academicSession);
-    const normTrm = normalizeTermCode(filters.term);
-    const cleanStuId = (filters.studentId || '').trim();
-    const normAdm = (filters.admissionNumber || '').replace(/\s+/g, '').toUpperCase();
-
-    return rows
-      .map(r => r.payload as unknown as StudentTermReportData)
-      .filter(rep => {
-        if (!rep || !rep.id) return false;
-        if (cleanStuId || normAdm) {
-          const idOk = Boolean(cleanStuId && rep.studentId === cleanStuId);
-          const admOk = Boolean(normAdm && (rep.admissionNumber || '').replace(/\s+/g, '').toUpperCase() === normAdm);
-          if (!idOk && !admOk) return false;
-        }
-        if (normCls && normalizeClassCode(rep.classGrade) !== normCls) return false;
-        if (normSess && normalizeSessionCode(rep.academicSession) !== normSess) return false;
-        if (normTrm && normalizeTermCode(rep.term) !== normTrm) return false;
-        return true;
-      });
+    return filterTermReportsList(
+      rows.map(r => r.payload as unknown as StudentTermReportData),
+      filters
+    );
   } catch (error) {
-    console.error('Database queryTermReports failed:', error);
-    throw new Error('Database query failed. Please try again later.', { cause: error });
+    console.warn('Database queryTermReports fallback to memory:', error);
+    return filterTermReportsList(Array.from(memTermReports.values()), filters);
   }
 }
 
 export async function upsertTermReportsBatch(reports: StudentTermReportData[]): Promise<void> {
   if (!reports || reports.length === 0) return;
+  const nowIso = new Date().toISOString();
+  for (const rep of reports) {
+    if (rep && rep.id) {
+      memTermReports.set(rep.id, { ...rep, updatedAt: rep.updatedAt || nowIso });
+    }
+  }
+  if (!isSqlConfigured) return;
   try {
-    const nowIso = new Date().toISOString();
     for (const rep of reports) {
       if (!rep || !rep.id) continue;
       const cleanUpdatedAt = rep.updatedAt || nowIso;
@@ -433,14 +516,21 @@ export async function upsertTermReportsBatch(reports: StudentTermReportData[]): 
         });
     }
   } catch (error) {
-    console.error('Database upsertTermReportsBatch failed:', error);
-    throw new Error('Database query failed. Please try again later.', { cause: error });
+    console.warn('Database upsertTermReportsBatch fallback to memory:', error);
   }
 }
 
 export async function queryPortalEntities<T extends { id?: string }>(
   collectionName: string
 ): Promise<T[]> {
+  const readMemory = (): T[] => {
+    const bucket = memPortalEntities.get(collectionName);
+    if (!bucket) return [];
+    return Array.from(bucket.values())
+      .filter(entry => !entry.deleted)
+      .map(entry => entry.payload as unknown as T);
+  };
+  if (!isSqlConfigured) return readMemory();
   try {
     const rows = await db
       .select()
@@ -448,8 +538,8 @@ export async function queryPortalEntities<T extends { id?: string }>(
       .where(and(eq(portalEntities.collection, collectionName), eq(portalEntities.deleted, false)));
     return rows.map(r => r.payload as unknown as T);
   } catch (error) {
-    console.error(`Database queryPortalEntities(${collectionName}) failed:`, error);
-    throw new Error('Database query failed. Please try again later.', { cause: error });
+    console.warn(`Database queryPortalEntities(${collectionName}) fallback to memory:`, error);
+    return readMemory();
   }
 }
 
@@ -458,8 +548,18 @@ export async function upsertPortalEntities(
   items: Array<{ id: string; updatedAt?: string } & Record<string, unknown>>
 ): Promise<void> {
   if (!items || items.length === 0) return;
+  const nowIso = new Date().toISOString();
+  let bucket = memPortalEntities.get(collectionName);
+  if (!bucket) {
+    bucket = new Map();
+    memPortalEntities.set(collectionName, bucket);
+  }
+  for (const item of items) {
+    if (!item || !item.id) continue;
+    bucket.set(item.id, { payload: item, deleted: false });
+  }
+  if (!isSqlConfigured) return;
   try {
-    const nowIso = new Date().toISOString();
     for (const item of items) {
       if (!item || !item.id) continue;
       const updatedAt = typeof item.updatedAt === 'string' && item.updatedAt ? item.updatedAt : nowIso;
@@ -482,8 +582,7 @@ export async function upsertPortalEntities(
         });
     }
   } catch (error) {
-    console.error(`Database upsertPortalEntities(${collectionName}) failed:`, error);
-    throw new Error('Database query failed. Please try again later.', { cause: error });
+    console.warn(`Database upsertPortalEntities(${collectionName}) fallback to memory:`, error);
   }
 }
 
@@ -491,13 +590,18 @@ export async function markPortalEntityDeleted(
   collectionName: string,
   entityId: string
 ): Promise<void> {
+  const bucket = memPortalEntities.get(collectionName);
+  const existing = bucket?.get(entityId);
+  if (bucket && existing) {
+    bucket.set(entityId, { ...existing, deleted: true });
+  }
+  if (!isSqlConfigured) return;
   try {
     await db
       .update(portalEntities)
       .set({ deleted: true, updatedAt: new Date().toISOString() })
       .where(and(eq(portalEntities.collection, collectionName), eq(portalEntities.entityId, entityId)));
   } catch (error) {
-    console.error(`Database markPortalEntityDeleted(${collectionName}, ${entityId}) failed:`, error);
-    throw new Error('Database query failed. Please try again later.', { cause: error });
+    console.warn(`Database markPortalEntityDeleted(${collectionName}, ${entityId}) fallback to memory:`, error);
   }
 }

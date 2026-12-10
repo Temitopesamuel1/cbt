@@ -183,19 +183,19 @@ export async function fetchCaRecordsFromCloudSql(
   if (filters.academicSession) params.set('academicSession', filters.academicSession);
   if (filters.term) params.set('term', filters.term);
   const qs = params.toString();
-  const data = await authedJsonFetch<{ records?: StudentAssessmentRecord[] }>(
+  const data = await authedJsonFetch<{ records?: StudentAssessmentRecord[]; durable?: boolean }>(
     `/api/ca-records${qs ? `?${qs}` : ''}`,
     getFirebaseToken
   );
-  return data && Array.isArray(data.records) ? data.records : null;
+  return data && data.durable === true && Array.isArray(data.records) ? data.records : null;
 }
 
 export async function saveCaRecordsToCloudSql(
   records: Array<Partial<StudentAssessmentRecord> & { id: string }>,
   getFirebaseToken: FirebaseTokenGetter
 ): Promise<StudentAssessmentRecord[] | null> {
-  if (!records || records.length === 0) return [];
-  const data = await authedJsonFetch<{ records?: StudentAssessmentRecord[] }>(
+  if (!records || records.length === 0) return null;
+  const data = await authedJsonFetch<{ records?: StudentAssessmentRecord[]; durable?: boolean }>(
     '/api/ca-records/batch',
     getFirebaseToken,
     {
@@ -204,19 +204,19 @@ export async function saveCaRecordsToCloudSql(
     },
     12000
   );
-  return data && Array.isArray(data.records) ? data.records : null;
+  return data && data.durable === true && Array.isArray(data.records) ? data.records : null;
 }
 
 export async function deleteCaRecordInCloudSql(
   recordId: string,
   getFirebaseToken: FirebaseTokenGetter
 ): Promise<boolean> {
-  const data = await authedJsonFetch<{ ok?: boolean }>(
+  const data = await authedJsonFetch<{ ok?: boolean; durable?: boolean }>(
     `/api/ca-records/${encodeURIComponent(recordId)}`,
     getFirebaseToken,
     { method: 'DELETE' }
   );
-  return Boolean(data?.ok);
+  return Boolean(data?.ok && data?.durable === true);
 }
 
 export async function fetchTermReportsFromCloudSql(
@@ -236,19 +236,19 @@ export async function fetchTermReportsFromCloudSql(
   if (filters.academicSession) params.set('academicSession', filters.academicSession);
   if (filters.term) params.set('term', filters.term);
   const qs = params.toString();
-  const data = await authedJsonFetch<{ reports?: StudentTermReportData[] }>(
+  const data = await authedJsonFetch<{ reports?: StudentTermReportData[]; durable?: boolean }>(
     `/api/term-reports${qs ? `?${qs}` : ''}`,
     getFirebaseToken
   );
-  return data && Array.isArray(data.reports) ? data.reports : null;
+  return data && data.durable === true && Array.isArray(data.reports) ? data.reports : null;
 }
 
 export async function saveTermReportsToCloudSql(
   reports: StudentTermReportData[],
   getFirebaseToken: FirebaseTokenGetter
 ): Promise<boolean> {
-  if (!reports || reports.length === 0) return true;
-  const data = await authedJsonFetch<{ savedCount?: number }>(
+  if (!reports || reports.length === 0) return false;
+  const data = await authedJsonFetch<{ savedCount?: number; durable?: boolean }>(
     '/api/term-reports/batch',
     getFirebaseToken,
     {
@@ -257,7 +257,7 @@ export async function saveTermReportsToCloudSql(
     },
     12000
   );
-  return Boolean(data && typeof data.savedCount === 'number');
+  return Boolean(data && data.durable === true && typeof data.savedCount === 'number');
 }
 
 export async function fetchPortalEntitiesFromCloudSql<T>(
@@ -272,11 +272,11 @@ export async function fetchPortalEntitiesFromCloudSql<T>(
     | 'settings',
   getFirebaseToken: FirebaseTokenGetter
 ): Promise<T[] | null> {
-  const data = await authedJsonFetch<{ items?: T[] }>(
+  const data = await authedJsonFetch<{ items?: T[]; durable?: boolean }>(
     `/api/portal/entities/${collection}`,
     getFirebaseToken
   );
-  return data && Array.isArray(data.items) ? data.items : null;
+  return data && data.durable === true && Array.isArray(data.items) ? data.items : null;
 }
 
 export async function savePortalEntitiesToCloudSql(
@@ -292,8 +292,8 @@ export async function savePortalEntitiesToCloudSql(
   items: Array<{ id: string } & Record<string, unknown>>,
   getFirebaseToken: FirebaseTokenGetter
 ): Promise<boolean> {
-  if (!items || items.length === 0) return true;
-  const data = await authedJsonFetch<{ savedCount?: number }>(
+  if (!items || items.length === 0) return false;
+  const data = await authedJsonFetch<{ savedCount?: number; durable?: boolean }>(
     `/api/portal/entities/${collection}/batch`,
     getFirebaseToken,
     {
@@ -302,7 +302,7 @@ export async function savePortalEntitiesToCloudSql(
     },
     12000
   );
-  return Boolean(data && typeof data.savedCount === 'number');
+  return Boolean(data && data.durable === true && typeof data.savedCount === 'number');
 }
 
 export async function deletePortalEntityInCloudSql(
@@ -318,10 +318,10 @@ export async function deletePortalEntityInCloudSql(
   id: string,
   getFirebaseToken: FirebaseTokenGetter
 ): Promise<boolean> {
-  const data = await authedJsonFetch<{ ok?: boolean }>(
+  const data = await authedJsonFetch<{ ok?: boolean; durable?: boolean }>(
     `/api/portal/entities/${collection}/${encodeURIComponent(id)}`,
     getFirebaseToken,
     { method: 'DELETE' }
   );
-  return Boolean(data?.ok);
+  return Boolean(data?.ok && data?.durable === true);
 }

@@ -67,9 +67,9 @@ import {
   fetchStudentAttempts,
   subscribeStudentAssessmentRecords,
   fetchSchoolSettings,
-  subscribeAttendanceRecords,
-  subscribeClassTimetables,
-  subscribeFeeRecords
+  fetchAttendanceRecords,
+  fetchClassTimetables,
+  fetchFeeRecords
 } from '../../services/firebase';
 import { StudentPracticeQuiz } from './StudentPracticeQuiz';
 import { StudentCumulativeTranscript } from './StudentCumulativeTranscript';
@@ -210,23 +210,22 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
       setStudentSubmissions(allSubs || []);
     });
 
-    // Force an authoritative server pull on mount and when tab regains focus or goes online
-    refreshFromServer(false);
+    // Fetch student's in-progress attempts on mount (published exams & submissions already stream live)
+    fetchStudentAttempts(currentStudent.id)
+      .then((allAttempts) => {
+        if (isMounted && allAttempts) {
+          setStudentAttempts(allAttempts);
+        }
+      })
+      .catch(() => {});
 
-    const onVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible') {
-        refreshFromServer(false);
-      }
-    };
     const onTimerOrExamEvent = () => {
       refreshFromServer(false);
     };
 
-    window.addEventListener('focus', onVisibilityOrFocus);
     window.addEventListener('online', onTimerOrExamEvent);
     window.addEventListener('prime_cbt_timer_restarted', onTimerOrExamEvent);
     window.addEventListener('prime_cbt_exams_updated', onTimerOrExamEvent);
-    document.addEventListener('visibilitychange', onVisibilityOrFocus);
 
     let bc: BroadcastChannel | null = null;
     try {
@@ -248,11 +247,9 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
       isMounted = false;
       unsubExams();
       unsubSubs();
-      window.removeEventListener('focus', onVisibilityOrFocus);
       window.removeEventListener('online', onTimerOrExamEvent);
       window.removeEventListener('prime_cbt_timer_restarted', onTimerOrExamEvent);
       window.removeEventListener('prime_cbt_exams_updated', onTimerOrExamEvent);
-      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
       if (bc) {
         try { bc.close(); } catch {}
       }
@@ -265,7 +262,9 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
       currentStudent.id,
       currentStudent.admissionNumber,
       updatedRecords => {
-        const enteredOnly = (updatedRecords || []).filter(hasTeacherEnteredSubjectScores);
+        const enteredOnly = (updatedRecords || []).filter(
+          r => hasTeacherEnteredSubjectScores(r) || Boolean(r.manualGradeEdit)
+        );
         setCaRecords(prev => {
           if (prev.length > 0 && enteredOnly.length !== prev.length) {
             setRecentSyncNotice('Faculty Gradebook Updated! Your marks have been synchronized live.');
@@ -279,29 +278,55 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
     return () => unsubscribe();
   }, [currentStudent.id, currentStudent.admissionNumber]);
 
-  // Live subscriptions for Attendance, Weekly Class Timetable, and Bursary Fee Ledger
+  // Cached one-time loads for Attendance, Weekly Class Timetable, and Bursary Fee Ledger + local sync events
   useEffect(() => {
-    const unsubAtt = subscribeAttendanceRecords(records => {
-      const relevant = (records || []).filter(
-        r => isClassMatch(currentStudent.classGrade, r.classGrade) && Boolean(r.entries?.[currentStudent.id])
-      );
-      setAttendanceRecords(relevant);
-    }, currentStudent.classGrade);
+    let active = true;
 
-    const unsubTt = subscribeClassTimetables(tables => {
-      const matching = (tables || []).filter(t => isClassMatch(currentStudent.classGrade, t.classGrade));
-      setClassTimetables(matching);
-    }, currentStudent.classGrade);
+    const loadAttendance = () => {
+      fetchAttendanceRecords(currentStudent.classGrade)
+        .then(records => {
+          if (!active) return;
+          const relevant = (records || []).filter(
+            r => isClassMatch(currentStudent.classGrade, r.classGrade) && Boolean(r.entries?.[currentStudent.id])
+          );
+          setAttendanceRecords(relevant);
+        })
+        .catch(() => {});
+    };
 
-    const unsubFees = subscribeFeeRecords(records => {
-      const mine = (records || []).filter(r => r.studentId === currentStudent.id);
-      setFeeRecords(mine);
-    }, currentStudent.id);
+    const loadTimetables = () => {
+      fetchClassTimetables(currentStudent.classGrade)
+        .then(tables => {
+          if (!active) return;
+          const matching = (tables || []).filter(t => isClassMatch(currentStudent.classGrade, t.classGrade));
+          setClassTimetables(matching);
+        })
+        .catch(() => {});
+    };
+
+    const loadFees = () => {
+      fetchFeeRecords(undefined, undefined, currentStudent.id)
+        .then(records => {
+          if (!active) return;
+          const mine = (records || []).filter(r => r.studentId === currentStudent.id);
+          setFeeRecords(mine);
+        })
+        .catch(() => {});
+    };
+
+    loadAttendance();
+    loadTimetables();
+    loadFees();
+
+    window.addEventListener('attendanceUpdated', loadAttendance);
+    window.addEventListener('timetablesUpdated', loadTimetables);
+    window.addEventListener('feeRecordsUpdated', loadFees);
 
     return () => {
-      unsubAtt();
-      unsubTt();
-      unsubFees();
+      active = false;
+      window.removeEventListener('attendanceUpdated', loadAttendance);
+      window.removeEventListener('timetablesUpdated', loadTimetables);
+      window.removeEventListener('feeRecordsUpdated', loadFees);
     };
   }, [currentStudent.id, currentStudent.classGrade]);
 
@@ -424,7 +449,7 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
     const targetTerm = normTerm(selectedCaTerm);
 
     return caRecords.filter(r => {
-      if (!hasTeacherEnteredSubjectScores(r)) return false;
+      if (!hasTeacherEnteredSubjectScores(r) && !r.manualGradeEdit) return false;
       const matchesSess = !targetSess || !r.academicSession || normSess(r.academicSession) === targetSess;
       const matchesTerm = selectedCaTerm === 'All Terms' || !r.term || normTerm(r.term) === targetTerm;
       return matchesSess && matchesTerm;

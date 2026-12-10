@@ -52,25 +52,17 @@ import {
   fetchStaffMembers,
   saveStaffMember,
   deleteStaffMember,
-  subscribeStaffMembers,
   fetchStudents,
   saveStudent,
   deleteStudent,
-  subscribeStudents,
   fetchSchoolClasses,
-  subscribeSchoolClasses,
   fetchSubjects,
   saveSubject,
-  subscribeSubjects,
   fetchSchoolSettings,
   saveSchoolSettings,
-  subscribeSchoolSettings,
   fetchExaminations,
-  subscribeExaminations,
   fetchSubmissions,
-  subscribeSubmissions,
   fetchAdmins,
-  subscribeAdmins,
   promoteStudentsClassBatch
 } from '../../services/firebase';
 import { compressImageFile } from '../../services/imageUtils';
@@ -228,14 +220,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const loadData = async (forceServer = false) => {
     setLoading(true);
     try {
-      const [adm, st, stu, cls, subs, ex, sett] = await Promise.all([
+      const [adm, st, stu, cls, subs, ex, sett, subms] = await Promise.all([
         fetchAdmins(forceServer),
         fetchStaffMembers(forceServer),
         fetchStudents(undefined, forceServer),
         fetchSchoolClasses(forceServer),
         fetchSubjects(forceServer),
         fetchExaminations(false, forceServer),
-        fetchSchoolSettings(forceServer)
+        fetchSchoolSettings(forceServer),
+        fetchSubmissions(undefined, undefined, forceServer)
       ]);
 
       if (adm) setAdmins(adm);
@@ -245,6 +238,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       if (subs) setSubjects(subs);
       if (ex) setExams(ex);
       if (sett) setSettings(sett);
+      if (subms) setSubmissions(subms);
     } catch (err) {
       console.warn('Admin load error:', err);
     } finally {
@@ -265,39 +259,40 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   }, [admins, isSuperAdminUser, activeTab]);
 
   useEffect(() => {
-    const unsubAdmins = subscribeAdmins((liveAdmins) => {
-      setAdmins(liveAdmins);
-    });
-    const unsubStaff = subscribeStaffMembers((liveStaff) => {
-      setStaffList(liveStaff);
-    });
-    const unsubStudents = subscribeStudents((liveStudents) => {
-      setStudents(liveStudents);
-    });
-    const unsubSubjects = subscribeSubjects((liveSubjects) => {
-      setSubjects(liveSubjects);
-    });
-    const unsubClasses = subscribeSchoolClasses((liveClasses) => {
-      setClasses(liveClasses);
-    });
-    const unsubExams = subscribeExaminations(false, (liveExams) => {
-      setExams(liveExams);
-    });
-    const unsubSettings = subscribeSchoolSettings((liveSettings) => {
-      setSettings(liveSettings);
-    });
-    const unsubSubmissions = subscribeSubmissions((liveSubmissions) => {
-      setSubmissions(liveSubmissions);
-    });
+    void loadData(false);
+
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleLocalSync = () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        void loadData(false);
+      }, 250);
+    };
+
+    const syncEvents = [
+      'adminsUpdated',
+      'staffUpdated',
+      'studentsUpdated',
+      'subjectsUpdated',
+      'classesUpdated',
+      'prime_cbt_exams_updated',
+      'schoolSettingsUpdated',
+      'submissionsUpdated'
+    ];
+    syncEvents.forEach(ev => window.addEventListener(ev, scheduleLocalSync));
+
+    let bc: BroadcastChannel | null = null;
+    try {
+      bc = new BroadcastChannel('prime_cbt_sync_channel');
+      bc.onmessage = () => scheduleLocalSync();
+    } catch {}
+
     return () => {
-      unsubAdmins();
-      unsubStaff();
-      unsubStudents();
-      unsubSubjects();
-      unsubClasses();
-      unsubExams();
-      unsubSettings();
-      unsubSubmissions();
+      if (syncTimer) clearTimeout(syncTimer);
+      syncEvents.forEach(ev => window.removeEventListener(ev, scheduleLocalSync));
+      if (bc) {
+        try { bc.close(); } catch {}
+      }
     };
   }, []);
 

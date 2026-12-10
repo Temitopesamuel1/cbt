@@ -224,6 +224,9 @@
         "examEntries": { "type": "array" },
         "isAutoSynced": { "type": "boolean" },
         "explicitlySaved": { "type": "boolean" },
+        "manualScoreEdit": { "type": "boolean" },
+        "manualGradeEdit": { "type": "boolean" },
+        "clearedComponents": { "type": "array" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["studentId", "subjectId", "classGrade", "academicSession", "term"]

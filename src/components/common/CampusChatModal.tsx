@@ -53,9 +53,9 @@ import {
   deleteChatMessageForMe,
   clearChatChannelForMe,
   markChatMessagesRead,
-  subscribeStaffMembers,
+  fetchStaffMembers,
   fetchStudents,
-  subscribeSchoolClasses
+  fetchSchoolClasses
 } from '../../services/firebase';
 import { DEFAULT_SCHOOL_CLASSES } from '../../data/initialSchoolData';
 
@@ -342,6 +342,7 @@ export const CampusChatModal: React.FC<CampusChatModalProps> = ({
   const inputRef = useRef<HTMLInputElement>(null);
   const typingTimeoutRef = useRef<number | null>(null);
   const lastTypingEmitRef = useRef<number>(0);
+  const markedReadIdsRef = useRef<Set<string>>(new Set());
 
   // Jump directly to notification channel when clicked
   useEffect(() => {
@@ -361,12 +362,12 @@ export const CampusChatModal: React.FC<CampusChatModalProps> = ({
     };
   }, [isOpen, activeChannelId, onActiveChannelChange]);
 
-  // Load & subscribe to directory & presence
+  // Load cached directory, subscribe to presence, and run 60s online presence heartbeat ONLY while chat modal is open
   useEffect(() => {
     if (!isOpen) return;
     let mounted = true;
 
-    const unsubStaff = subscribeStaffMembers((remoteStaff) => {
+    const buildStaffList = (remoteStaff: StaffMember[]) => {
       if (!mounted) return;
       const staffMap = new Map<string, StaffMember>();
       [...availableStaff, ...remoteStaff].forEach(st => {
@@ -375,39 +376,68 @@ export const CampusChatModal: React.FC<CampusChatModalProps> = ({
         staffMap.set(key, { ...st, password: '' });
       });
       setStaffDirectory(Array.from(staffMap.values()));
-    });
+    };
 
-    const unsubClasses = subscribeSchoolClasses((remoteClasses) => {
-      if (!mounted) return;
-      if (remoteClasses && remoteClasses.length > 0) {
-        setClassesDirectory(remoteClasses);
-      }
-    });
+    if (availableStaff.length > 0) {
+      buildStaffList([]);
+    } else {
+      fetchStaffMembers(false)
+        .then(buildStaffList)
+        .catch(() => {});
+    }
+
+    fetchSchoolClasses(false)
+      .then((remoteClasses) => {
+        if (mounted && remoteClasses && remoteClasses.length > 0) {
+          setClassesDirectory(remoteClasses);
+        }
+      })
+      .catch(() => {});
 
     const unsubPresence = subscribeChatPresence((map) => {
       if (mounted) setPresenceMap(map);
     });
 
-    fetchStudents()
-      .then((remoteStudents) => {
-        if (!mounted) return;
-        const stuMap = new Map<string, Student>();
-        [...availableStudents, ...remoteStudents].forEach(stu => {
-          const key = (stu.id || stu.admissionNumber || '').trim();
-          if (!key || key === currentUser.id) return;
-          stuMap.set(key, { ...stu, password: '', accessCode: '' });
-        });
-        setStudentDirectory(Array.from(stuMap.values()));
-      })
-      .catch(() => {});
+    const syncModalPresence = (online: boolean) => {
+      updateChatPresence({
+        userId: currentUser.id,
+        userName: currentUser.name,
+        role: currentUser.role,
+        isOnline: online,
+        lastSeen: new Date().toISOString()
+      });
+    };
+    syncModalPresence(true);
+    const presenceInterval = window.setInterval(() => {
+      if (!document.hidden) syncModalPresence(true);
+    }, 60_000);
+
+    const buildStudentList = (remoteStudents: Student[]) => {
+      if (!mounted) return;
+      const stuMap = new Map<string, Student>();
+      [...availableStudents, ...remoteStudents].forEach(stu => {
+        const key = (stu.id || stu.admissionNumber || '').trim();
+        if (!key || key === currentUser.id) return;
+        stuMap.set(key, { ...stu, password: '', accessCode: '' });
+      });
+      setStudentDirectory(Array.from(stuMap.values()));
+    };
+
+    if (availableStudents.length > 0) {
+      buildStudentList([]);
+    } else {
+      fetchStudents(undefined, false)
+        .then(buildStudentList)
+        .catch(() => {});
+    }
 
     return () => {
       mounted = false;
-      unsubStaff();
-      unsubClasses();
+      window.clearInterval(presenceInterval);
       unsubPresence();
+      syncModalPresence(false);
     };
-  }, [isOpen, currentUser.id, availableStaff, availableStudents]);
+  }, [isOpen, currentUser.id, currentUser.name, currentUser.role, availableStaff, availableStudents]);
 
   // Subscribe to ALL campus chats for live previews, unread badges, and Starred tab
   useEffect(() => {
@@ -418,13 +448,26 @@ export const CampusChatModal: React.FC<CampusChatModalProps> = ({
     return () => unsub();
   }, [isOpen]);
 
-  // Subscribe to currently selected conversation & mark incoming as read
+  // Subscribe to currently selected conversation & mark incoming as read (deduplicated)
   useEffect(() => {
     if (!isOpen || !activeChannelId) return;
     const unsub = subscribeChatMessages(activeChannelId, (msgs) => {
       const visible = msgs.filter(m => !(m.deletedFor || []).includes(currentUser.id));
       setMessages(visible);
-      markChatMessagesRead(visible, currentUser.id);
+
+      const newlyUnread = visible.filter(m => {
+        if (!m.id || m.senderId === currentUser.id) return false;
+        if ((m.readBy || []).includes(currentUser.id)) {
+          markedReadIdsRef.current.add(m.id);
+          return false;
+        }
+        if (markedReadIdsRef.current.has(m.id)) return false;
+        markedReadIdsRef.current.add(m.id);
+        return true;
+      });
+      if (newlyUnread.length > 0) {
+        markChatMessagesRead(newlyUnread, currentUser.id);
+      }
 
       setLastReadMap(prev => {
         const next = { ...prev, [activeChannelId]: Date.now() };

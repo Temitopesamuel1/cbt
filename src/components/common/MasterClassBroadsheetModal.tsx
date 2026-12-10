@@ -28,7 +28,8 @@ import {
   saveAssessmentBatch,
   saveTermReportsBatch,
   fetchStudentTermReport,
-  doesCaRecordBelongToStudent
+  doesCaRecordBelongToStudent,
+  getLastFirestoreWriteFailure
 } from '../../services/firebase';
 
 interface MasterClassBroadsheetModalProps {
@@ -75,11 +76,11 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
   const [searchQuery, setSearchQuery] = useState('');
   const [statusBanner, setStatusBanner] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
-  const loadMatrixData = async () => {
+  const loadMatrixData = async (forceServer = false) => {
     if (!classGrade) return;
     setLoading(true);
     try {
-      const data = await fetchClassAllAssessmentRecords(classGrade, academicSession, term, true);
+      const data = await fetchClassAllAssessmentRecords(classGrade, academicSession, term, forceServer);
       setRecords(data || []);
     } catch (err) {
       console.warn('Master broadsheet fetch error:', err);
@@ -91,7 +92,7 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
 
   useEffect(() => {
     if (isOpen) {
-      loadMatrixData();
+      void loadMatrixData(false);
     }
   }, [isOpen, classGrade, academicSession, term]);
 
@@ -290,8 +291,10 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
         });
       });
 
+      let caSynced = true;
       if (updatedCaRecords.length > 0) {
-        await saveAssessmentBatch(updatedCaRecords);
+        const caRes = await saveAssessmentBatch(updatedCaRecords);
+        caSynced = caRes.syncedToCloud;
       }
 
       // 2. Fetch existing termReports and batch-save noInClass, classAverage, overallPosition
@@ -323,14 +326,26 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
       }));
 
       const res = await saveTermReportsBatch(reportsToSave);
-      const msg = res.syncedToCloud
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const allSynced = res.syncedToCloud && caSynced;
+      if (!allSynced && isOnline) {
+        const writeFailure = getLastFirestoreWriteFailure();
+        const warnMsg =
+          writeFailure?.message ||
+          `Saved locally (${reportsToSave.length} reports), but cloud database sync failed. Please check Firestore rules/quota and retry.`;
+        setStatusBanner({ text: warnMsg, type: 'error' });
+        onSyncedNotice?.(warnMsg, 'error');
+        return;
+      }
+      const msg = allSynced
         ? `Synced ${updatedCaRecords.length} subject class averages & ${reportsToSave.length} student positions/averages to Official Reports!`
         : `Saved locally (${reportsToSave.length} reports). Cloud sync will finish automatically when online.`;
       setStatusBanner({ text: msg, type: 'success' });
       onSyncedNotice?.(msg, 'success');
     } catch (err) {
       console.error('Failed syncing master averages:', err);
-      const errMsg = 'Could not sync master averages to reports. Please retry.';
+      const writeFailure = getLastFirestoreWriteFailure();
+      const errMsg = writeFailure?.message || 'Could not sync master averages to reports. Please retry.';
       setStatusBanner({ text: errMsg, type: 'error' });
       onSyncedNotice?.(errMsg, 'error');
     } finally {
@@ -418,7 +433,7 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={loadMatrixData}
+              onClick={() => void loadMatrixData(true)}
               disabled={loading}
               className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
             >

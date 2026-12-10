@@ -40,10 +40,11 @@ import {
   saveAssessmentBatch,
   deleteAssessmentRecord,
   fetchSubjects,
+  fetchSchoolSettings,
   saveSchoolSettings,
-  subscribeSchoolSettings,
   publishResultVerificationRecord,
-  doesCaRecordBelongToStudent
+  doesCaRecordBelongToStudent,
+  getLastFirestoreWriteFailure
 } from '../../services/firebase';
 import { compressLogoFile } from '../../services/imageUtils';
 import { DEFAULT_SCHOOL_SETTINGS, DEFAULT_SUBJECTS } from '../../data/initialSchoolData';
@@ -249,17 +250,17 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
 
     if (settings) {
       applySettings(settings);
+    } else if (!disableLiveSettingsSync) {
+      fetchSchoolSettings(false)
+        .then(st => {
+          if (st) applySettings(st);
+        })
+        .catch(() => {});
     }
 
     if (disableLiveSettingsSync) {
       return;
     }
-
-    const unsubSettings = subscribeSchoolSettings((live) => {
-      if (live) {
-        applySettings(live);
-      }
-    });
 
     const handleSettingsUpdated = (e: Event) => {
       const detail = (e as CustomEvent<SchoolSettings>).detail;
@@ -267,7 +268,6 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     };
     window.addEventListener('schoolSettingsUpdated', handleSettingsUpdated);
     return () => {
-      unsubSettings();
       window.removeEventListener('schoolSettingsUpdated', handleSettingsUpdated);
     };
   }, [settings, disableLiveSettingsSync]);
@@ -471,7 +471,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     if (!cls) return;
 
     let active = true;
-    fetchClassAllAssessmentRecords(cls, sess, trm, true)
+    fetchClassAllAssessmentRecords(cls, sess, trm, false)
       .then((recs) => {
         if (!active || !Array.isArray(recs) || recs.length === 0) return;
         const perStudent = new Map<string, { sum: number; count: number }>();
@@ -944,40 +944,6 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     };
   }, [verificationMeta.verifyUrl]);
 
-  useEffect(() => {
-    if (totals.subjectsWithScores <= 0) return;
-    const key = `${verificationMeta.verificationId}|${verificationMeta.digest}|${Boolean(student.resultWithheld)}|${formData.studentName || student.fullName}`;
-    if (lastPublishedVerKeyRef.current === key) return;
-    lastPublishedVerKeyRef.current = key;
-
-    void publishResultVerificationRecord({
-      id: verificationMeta.verificationId,
-      studentId: student.id,
-      admissionNumber: verificationMeta.adm,
-      studentName: formData.studentName || student.fullName,
-      classGrade: formData.classGrade || student.classGrade,
-      academicSession: verificationMeta.sess,
-      term: verificationMeta.trm,
-      subjectCount: totals.subjectsWithScores,
-      grandTotal: totals.grandTotal,
-      averagePct: verificationMeta.avgNumeric,
-      digest: verificationMeta.digest,
-      withheld: Boolean(student.resultWithheld),
-      issuedAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    }).catch(() => {});
-  }, [
-    totals.subjectsWithScores,
-    totals.grandTotal,
-    verificationMeta,
-    student.id,
-    student.resultWithheld,
-    student.fullName,
-    student.classGrade,
-    formData.studentName,
-    formData.classGrade
-  ]);
-
   // Save ALL edited fields (Term Report + Subject CA Scores + School Header Settings)
   const handleSaveReport = async () => {
     setIsSaving(true);
@@ -989,7 +955,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         classAverage: formData.classAverage || computedClassAverage || autoClassAverage || '',
         updatedAt: new Date().toISOString()
       };
-      await saveStudentTermReport(reportToSave);
+      const reportRes = await saveStudentTermReport(reportToSave);
 
       // 2. Delete any explicitly removed saved rows
       for (const delId of removedRecordIds) {
@@ -998,6 +964,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       setRemovedRecordIds([]);
 
       // 3. Save any edited subject CA scores (only subjects with entered scores or manual grade edits)
+      let caSynced = true;
       if (editableRows && editableRows.length > 0) {
         const modifiedRecords = editableRows
           .filter(r => hasTeacherEnteredSubjectScores(r) || Boolean(r.manualGradeEdit))
@@ -1025,7 +992,8 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
             };
           });
         if (modifiedRecords.length > 0) {
-          await saveAssessmentBatch(modifiedRecords);
+          const caRes = await saveAssessmentBatch(modifiedRecords);
+          caSynced = caRes.syncedToCloud;
           setLiveCaRecords(modifiedRecords);
           dirtyRowKeysRef.current.clear();
         }
@@ -1071,12 +1039,47 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         });
       }
 
-      setSaveFeedback({ text: 'All report card edits, custom headings & subject scores synchronized to database!', type: 'success' });
+      const fullySynced = reportRes.syncedToCloud && caSynced;
+      if (fullySynced && totals.subjectsWithScores > 0) {
+        const key = `${verificationMeta.verificationId}|${verificationMeta.digest}|${Boolean(student.resultWithheld)}|${formData.studentName || student.fullName}`;
+        if (lastPublishedVerKeyRef.current !== key) {
+          lastPublishedVerKeyRef.current = key;
+          void publishResultVerificationRecord({
+            id: verificationMeta.verificationId,
+            studentId: student.id,
+            admissionNumber: verificationMeta.adm,
+            studentName: formData.studentName || student.fullName,
+            classGrade: formData.classGrade || student.classGrade,
+            academicSession: verificationMeta.sess,
+            term: verificationMeta.trm,
+            subjectCount: totals.subjectsWithScores,
+            grandTotal: totals.grandTotal,
+            averagePct: verificationMeta.avgNumeric,
+            digest: verificationMeta.digest,
+            withheld: Boolean(student.resultWithheld),
+            issuedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+          }).catch(() => {});
+        }
+      }
+
+      const writeFailure = !fullySynced ? getLastFirestoreWriteFailure() : null;
+      setSaveFeedback({
+        text: fullySynced
+          ? 'All report card edits, custom headings & subject scores synchronized to database!'
+          : writeFailure?.message ||
+            'Saved locally, but cloud database sync did not complete. Please check permissions/quota and click Save again.',
+        type: fullySynced ? 'success' : 'error'
+      });
       if (onSaved) onSaved(reportToSave);
-      setTimeout(() => setSaveFeedback(null), 3500);
+      setTimeout(() => setSaveFeedback(null), fullySynced ? 4000 : 8000);
     } catch (err) {
       console.error('Error saving report card:', err);
-      setSaveFeedback({ text: 'Failed to save report card changes. Check connection.', type: 'error' });
+      const writeFailure = getLastFirestoreWriteFailure();
+      setSaveFeedback({
+        text: writeFailure?.message || 'Failed to save report card changes. Check connection and database rules.',
+        type: 'error'
+      });
     } finally {
       setIsSaving(false);
     }

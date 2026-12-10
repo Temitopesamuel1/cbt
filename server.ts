@@ -24,6 +24,7 @@ import {
   upsertTermReportsBatch,
   verifySecretServer
 } from './src/db/portalStore.ts';
+import { isSqlConfigured } from './src/db/index.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
   requirePortalAuth,
@@ -239,7 +240,7 @@ app.get('/api/ca-records', requirePortalAuth, async (req: AuthRequest, res) => {
       term: qTerm
     });
 
-    res.json({ records });
+    res.json({ records, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed fetching CA records from Cloud SQL:', error);
     res.status(500).json({ error: 'Failed to retrieve assessment records.' });
@@ -254,7 +255,7 @@ app.post('/api/ca-records/batch', requirePortalAuth, async (req: AuthRequest, re
       : [];
 
     if (records.length === 0) {
-      res.json({ records: [], savedCount: 0 });
+      res.json({ records: [], savedCount: 0, durable: isSqlConfigured });
       return;
     }
 
@@ -278,7 +279,7 @@ app.post('/api/ca-records/batch', requirePortalAuth, async (req: AuthRequest, re
         : records;
 
     const saved = await upsertCaRecordsBatch(normalizedRecords);
-    res.json({ records: saved, savedCount: saved.length });
+    res.json({ records: saved, savedCount: saved.length, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed saving CA records batch to Cloud SQL:', error);
     res.status(500).json({ error: 'Failed to save assessment records.' });
@@ -298,7 +299,7 @@ app.delete('/api/ca-records/:id', requirePortalAuth, async (req: AuthRequest, re
       return;
     }
     await markCaRecordDeleted(id);
-    res.json({ ok: true });
+    res.json({ ok: true, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed deleting CA record in Cloud SQL:', error);
     res.status(500).json({ error: 'Failed to delete assessment record.' });
@@ -337,7 +338,7 @@ app.get('/api/term-reports', requirePortalAuth, async (req: AuthRequest, res) =>
       academicSession: qSess,
       term: qTerm
     });
-    res.json({ reports });
+    res.json({ reports, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed fetching term reports from Cloud SQL:', error);
     res.status(500).json({ error: 'Failed to retrieve terminal reports.' });
@@ -355,7 +356,7 @@ app.post('/api/term-reports/batch', requirePortalAuth, async (req: AuthRequest, 
     if (reports.length > 0) {
       await upsertTermReportsBatch(reports);
     }
-    res.json({ savedCount: reports.length });
+    res.json({ savedCount: reports.length, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed saving term reports to Cloud SQL:', error);
     res.status(500).json({ error: 'Failed to save terminal reports.' });
@@ -387,20 +388,20 @@ app.get('/api/portal/entities/:collection', requirePortalAuth, async (req: AuthR
     // Seed defaults lazily on first read when empty so new sessions bootstrap cleanly
     if (sanitized.length === 0) {
       if (collection === 'classes') {
-        res.json({ items: DEFAULT_SCHOOL_CLASSES });
+        res.json({ items: DEFAULT_SCHOOL_CLASSES, durable: isSqlConfigured });
         return;
       }
       if (collection === 'subjects') {
-        res.json({ items: DEFAULT_SUBJECTS });
+        res.json({ items: DEFAULT_SUBJECTS, durable: isSqlConfigured });
         return;
       }
       if (collection === 'settings') {
-        res.json({ items: [{ id: 'school', ...DEFAULT_SCHOOL_SETTINGS }] });
+        res.json({ items: [{ id: 'school', ...DEFAULT_SCHOOL_SETTINGS }], durable: isSqlConfigured });
         return;
       }
     }
 
-    res.json({ items: sanitized });
+    res.json({ items: sanitized, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed querying portal entities:', error);
     res.status(500).json({ error: 'Failed to retrieve school data.' });
@@ -427,7 +428,7 @@ app.post('/api/portal/entities/:collection/batch', requirePortalAuth, async (req
     }
 
     await upsertPortalEntities(collection, items);
-    res.json({ savedCount: items.length });
+    res.json({ savedCount: items.length, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed saving portal entities batch:', error);
     res.status(500).json({ error: 'Failed to save school data.' });
@@ -448,7 +449,7 @@ app.delete('/api/portal/entities/:collection/:id', requirePortalAuth, async (req
       return;
     }
     await markPortalEntityDeleted(collection, id);
-    res.json({ ok: true });
+    res.json({ ok: true, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed deleting portal entity:', error);
     res.status(500).json({ error: 'Failed to delete school record.' });
@@ -511,7 +512,7 @@ Please return a detailed JSON object containing:
 - assignment: An engaging homework task or diagram assignment.`;
 
       const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
+        model: 'gemini-4-hydrogen',
         contents: prompt,
         config: {
           responseMimeType: 'application/json',
@@ -626,6 +627,98 @@ Please return a detailed JSON object containing:
       createdAt: new Date().toISOString()
     }
   });
+});
+
+// Server-side Gemini AI Academic Advisor API
+app.post('/api/ai-advisor', async (req, res) => {
+  const {
+    fullName = 'Student',
+    classGrade = '',
+    admissionNumber = '',
+    subjectAverages = [],
+    caCount = 0,
+    submissionCount = 0,
+    overallAvg = 65
+  } = (req.body || {}) as {
+    fullName?: string;
+    classGrade?: string;
+    admissionNumber?: string;
+    subjectAverages?: Array<{ subject: string; average: number; evalCount: number }>;
+    caCount?: number;
+    submissionCount?: number;
+    overallAvg?: number;
+  };
+
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(200).json({ advice: null });
+    return;
+  }
+
+  try {
+    const ai = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        }
+      }
+    });
+
+    const prompt = `
+You are an elite University Academic Dean & Senior Pedagogical Advisor for West African / Nigerian secondary & university preparatory education.
+Evaluate the performance of candidate ${fullName} (Class: ${classGrade}, Admission No: ${admissionNumber}).
+
+Academic Profile Data:
+- Evaluated Subjects: ${JSON.stringify(subjectAverages)}
+- Continuous Assessment & CBT records: ${caCount} broad sheet records, ${submissionCount} exam submissions.
+- Overall Average: ${overallAvg}%
+
+Respond strictly in valid JSON with this exact schema (no markdown formatting, no code ticks):
+{
+  "executiveSummary": "A concise, motivating 2-3 sentence overview of the student's academic standing.",
+  "cgpaProjection": "Projected honors tier based on current grades (e.g. Distinction / First Class, Upper Credit).",
+  "strengths": [
+    { "subject": "Subject Name", "score": 85, "praise": "Specific reason why they excel here" }
+  ],
+  "weakAreas": [
+    { "subject": "Subject Name", "score": 45, "remedy": "Specific pedagogical remediation step" }
+  ],
+  "dailyStudyPlan": [
+    {
+      "day": "Monday",
+      "focusSubject": "Subject",
+      "recommendedTopic": "Topic",
+      "durationMinutes": 45,
+      "activity": "Step-by-step revision task"
+    }
+  ],
+  "examTips": [
+    "Practical test-taking tip 1",
+    "Practical test-taking tip 2",
+    "Practical test-taking tip 3"
+  ],
+  "motivationalQuote": "An inspiring academic quote"
+}
+`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json'
+      }
+    });
+
+    if (response.text) {
+      const parsed = JSON.parse(response.text.trim());
+      res.status(200).json({ advice: { ...parsed, isAiGenerated: true } });
+      return;
+    }
+  } catch (err) {
+    console.warn('Gemini AI advisor error, returning heuristic fallback signal:', err);
+  }
+
+  res.status(200).json({ advice: null });
 });
 
 async function startServer() {

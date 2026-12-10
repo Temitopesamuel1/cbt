@@ -1,4 +1,3 @@
-import { GoogleGenAI } from '@google/genai';
 import { Student, StudentAssessmentRecord, Submission, calculateGrade } from '../types/cbt';
 
 export interface AiAcademicAdvice {
@@ -59,66 +58,28 @@ export async function generateStudentAiRecommendations(
     ? Math.round(subjectAverages.reduce((acc, s) => acc + s.average, 0) / subjectAverages.length)
     : 65;
 
-  const apiKey =
-    (typeof process !== 'undefined' && process.env?.GEMINI_API_KEY) ||
-    (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_GEMINI_API_KEY) ||
-    '';
-
-  if (apiKey) {
-    try {
-      const ai = new GoogleGenAI({ apiKey });
-      const prompt = `
-You are an elite University Academic Dean & Senior Pedagogical Advisor for West African / Nigerian secondary & university preparatory education.
-Evaluate the performance of candidate ${student.fullName} (Class: ${student.classGrade}, Admission No: ${student.admissionNumber}).
-
-Academic Profile Data:
-- Evaluated Subjects: ${JSON.stringify(subjectAverages)}
-- Continuous Assessment & CBT records: ${caRecords.length} broad sheet records, ${submissions.length} exam submissions.
-- Overall Average: ${overallAvg}%
-
-Respond strictly in valid JSON with this exact schema (no markdown formatting, no code ticks):
-{
-  "executiveSummary": "A concise, motivating 2-3 sentence overview of the student's academic standing.",
-  "cgpaProjection": "Projected honors tier based on current grades (e.g. Distinction / First Class, Upper Credit).",
-  "strengths": [
-    { "subject": "Subject Name", "score": 85, "praise": "Specific reason why they excel here" }
-  ],
-  "weakAreas": [
-    { "subject": "Subject Name", "score": 45, "remedy": "Specific pedagogical remediation step" }
-  ],
-  "dailyStudyPlan": [
-    {
-      "day": "Monday",
-      "focusSubject": "Subject",
-      "recommendedTopic": "Topic",
-      "durationMinutes": 45,
-      "activity": "Step-by-step revision task"
-    }
-  ],
-  "examTips": [
-    "Practical test-taking tip 1",
-    "Practical test-taking tip 2",
-    "Practical test-taking tip 3"
-  ],
-  "motivationalQuote": "An inspiring academic quote"
-}
-`;
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json'
-        }
-      });
-
-      if (response.text) {
-        const parsed = JSON.parse(response.text.trim()) as AiAcademicAdvice;
-        return { ...parsed, isAiGenerated: true };
+  try {
+    const res = await fetch('/api/ai-advisor', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: student.fullName,
+        classGrade: student.classGrade,
+        admissionNumber: student.admissionNumber,
+        subjectAverages,
+        caCount: caRecords.length,
+        submissionCount: submissions.length,
+        overallAvg
+      })
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { advice?: AiAcademicAdvice | null };
+      if (data?.advice) {
+        return { ...data.advice, isAiGenerated: true };
       }
-    } catch (err) {
-      console.warn('Gemini API query fallback to smart heuristic advisor:', err);
     }
+  } catch (err) {
+    console.warn('Server AI advisor fallback to smart heuristic advisor:', err);
   }
 
   // Smart Heuristic Advisor Fallback (always reliable, immediate, zero latency)

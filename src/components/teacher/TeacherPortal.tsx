@@ -83,7 +83,6 @@ import {
 } from '../../types/cbt';
 import {
   fetchExaminations,
-  subscribeExaminations,
   saveExamination,
   deleteExamination,
   deleteExaminationsBatch,
@@ -94,22 +93,17 @@ import {
   fetchStudents,
   saveStudent,
   deleteStudent,
-  subscribeStudents,
   fetchSchoolClasses,
   saveSchoolClass,
   deleteSchoolClass,
-  subscribeSchoolClasses,
   fetchSubjects,
   saveSubject,
   deleteSubject,
-  subscribeSubjects,
-  subscribeStaffMembers,
+  fetchStaffMembers,
   updateTeacherProfile,
   fetchSchoolSettings,
   saveSchoolSettings,
-  subscribeSchoolSettings,
   fetchSubmissions,
-  subscribeSubmissions,
   logoutTeacher,
   reconcileExamTargetComponentInBroadsheet,
   renumberExamQuestions,
@@ -407,29 +401,58 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   // Search query
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Initial Load
-  const loadAllData = async () => {
+  // Initial / on-demand institutional data load (cached unless forceServer=true)
+  const loadAllData = async (forceServer = false) => {
     setLoading(true);
     try {
-      const [fetchedExams, fetchedClasses, fetchedSubjects, fetchedStudents, fetchedSettings] =
-        await Promise.all([
-          fetchExaminations(false),
-          fetchSchoolClasses(),
-          fetchSubjects(),
-          fetchStudents(),
-          fetchSchoolSettings()
-        ]);
+      const [
+        fetchedStaff,
+        fetchedExams,
+        fetchedClasses,
+        fetchedSubjects,
+        fetchedStudents,
+        fetchedSettings,
+        fetchedSubmissions
+      ] = await Promise.all([
+        fetchStaffMembers(forceServer),
+        fetchExaminations(false, forceServer),
+        fetchSchoolClasses(forceServer),
+        fetchSubjects(forceServer),
+        fetchStudents(undefined, forceServer),
+        fetchSchoolSettings(forceServer),
+        fetchSubmissions(undefined, undefined, forceServer)
+      ]);
+
+      if (fetchedStaff && fetchedStaff.length > 0) {
+        const targetId = activeStaff?.id || teacherStaff?.id;
+        const targetUnique = (activeStaff?.uniqueId || teacherStaff?.uniqueId || '').toUpperCase();
+        const targetEmail = (activeStaff?.email || teacherEmail || '').toLowerCase();
+        const matched = fetchedStaff.find(
+          s =>
+            (targetId && s.id === targetId) ||
+            (targetUnique && s.uniqueId?.toUpperCase() === targetUnique) ||
+            (targetEmail && s.email?.toLowerCase() === targetEmail)
+        );
+        if (matched) {
+          setActiveStaff(matched);
+          try {
+            sessionStorage.setItem('prime_edutech_active_teacher', JSON.stringify(matched));
+          } catch {}
+          if (onProfileUpdated) {
+            onProfileUpdated(matched);
+          }
+        }
+      }
 
       if (fetchedExams) {
         setExams(fetchedExams);
-        if (fetchedExams.length > 0 && !selectedExamId) {
-          setSelectedExamId(fetchedExams[0].id);
-        }
+        setSelectedExamId(prev => prev || fetchedExams[0]?.id || '');
       }
       if (fetchedClasses) setClasses(fetchedClasses);
       if (fetchedSubjects) setSubjects(fetchedSubjects);
       if (fetchedStudents) setStudents(fetchedStudents);
       if (fetchedSettings) setSettings(fetchedSettings);
+      if (fetchedSubmissions) setSubmissions(fetchedSubmissions);
     } catch (err) {
       console.warn('Teacher data load warning:', err);
     } finally {
@@ -438,60 +461,39 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   };
 
   useEffect(() => {
-    const unsubStaff = subscribeStaffMembers((liveStaff) => {
-      const targetId = activeStaff?.id || teacherStaff?.id;
-      const targetUnique = (activeStaff?.uniqueId || teacherStaff?.uniqueId || '').toUpperCase();
-      const targetEmail = (activeStaff?.email || teacherEmail || '').toLowerCase();
+    void loadAllData(false);
 
-      const matched = liveStaff.find(
-        s => (targetId && s.id === targetId) ||
-             (targetUnique && s.uniqueId?.toUpperCase() === targetUnique) ||
-             (targetEmail && s.email?.toLowerCase() === targetEmail)
-      );
-      if (matched) {
-        setActiveStaff(matched);
-        try {
-          sessionStorage.setItem('prime_edutech_active_teacher', JSON.stringify(matched));
-        } catch {}
-        if (onProfileUpdated) {
-          onProfileUpdated(matched);
-        }
-      }
-    });
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleLocalSync = () => {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        void loadAllData(false);
+      }, 250);
+    };
 
-    const unsubSubjects = subscribeSubjects((liveSubjects) => {
-      setSubjects(liveSubjects);
-    });
+    const syncEvents = [
+      'staffUpdated',
+      'subjectsUpdated',
+      'classesUpdated',
+      'prime_cbt_exams_updated',
+      'studentsUpdated',
+      'schoolSettingsUpdated',
+      'submissionsUpdated'
+    ];
+    syncEvents.forEach(ev => window.addEventListener(ev, scheduleLocalSync));
 
-    const unsubClasses = subscribeSchoolClasses((liveClasses) => {
-      setClasses(liveClasses);
-    });
-
-    const unsubExams = subscribeExaminations(false, (liveExams) => {
-      setExams(liveExams);
-      setSelectedExamId(prev => prev || liveExams[0]?.id || '');
-    });
-
-    const unsubStudents = subscribeStudents((liveStudents) => {
-      setStudents(liveStudents);
-    });
-
-    const unsubSettings = subscribeSchoolSettings((liveSettings) => {
-      setSettings(liveSettings);
-    });
-
-    const unsubSubmissions = subscribeSubmissions((liveSubmissions) => {
-      setSubmissions(liveSubmissions);
-    });
+    let bc: BroadcastChannel | null = null;
+    try {
+      bc = new BroadcastChannel('prime_cbt_sync_channel');
+      bc.onmessage = () => scheduleLocalSync();
+    } catch {}
 
     return () => {
-      unsubStaff();
-      unsubSubjects();
-      unsubClasses();
-      unsubExams();
-      unsubStudents();
-      unsubSettings();
-      unsubSubmissions();
+      if (syncTimer) clearTimeout(syncTimer);
+      syncEvents.forEach(ev => window.removeEventListener(ev, scheduleLocalSync));
+      if (bc) {
+        try { bc.close(); } catch {}
+      }
     };
   }, []);
 
@@ -1521,6 +1523,17 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadAllData(true)}
+                disabled={loading}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                title="Refresh Exams, Submissions & Class Data"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-slate-600 ${loading ? 'animate-spin' : ''}`} />
+                <span className="hidden md:inline">Refresh</span>
+              </button>
+
               <button
                 onClick={() => setShowCampusChat(true)}
                 className="px-3 py-1.5 rounded-lg text-xs font-bold bg-blue-50 text-blue-900 hover:bg-blue-100 border border-blue-200 flex items-center gap-1.5 cursor-pointer"
@@ -4492,7 +4505,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           onClose={() => setTimerResetModalExam(null)}
           exam={timerResetModalExam}
           students={students}
-          onTimerRestarted={loadAllData}
+          onTimerRestarted={() => void loadAllData(true)}
         />
       )}
 
@@ -4507,7 +4520,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           submissions={authorizedSubmissions}
           initialSubmission={theoryInitialSubmission}
           graderName={activeStaff?.fullName || teacherEmail}
-          onGraded={() => loadAllData()}
+          onGraded={() => void loadAllData(true)}
           showNotification={showToast}
         />
       )}
