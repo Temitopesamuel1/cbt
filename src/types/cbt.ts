@@ -344,16 +344,48 @@ export function getTargetComponentMax(
 }
 
 export const DEFAULT_GRADE_SCALE: GradeScaleItem[] = [
-  { grade: 'A1', minScore: 75, maxScore: 100, gradePoint: 5.0, remark: 'Excellent' },
-  { grade: 'B2', minScore: 70, maxScore: 74, gradePoint: 4.0, remark: 'Very Good' },
-  { grade: 'B3', minScore: 65, maxScore: 69, gradePoint: 3.5, remark: 'Good' },
-  { grade: 'C4', minScore: 60, maxScore: 64, gradePoint: 3.0, remark: 'Credit' },
-  { grade: 'C5', minScore: 55, maxScore: 59, gradePoint: 2.5, remark: 'Credit' },
-  { grade: 'C6', minScore: 50, maxScore: 54, gradePoint: 2.0, remark: 'Credit' },
-  { grade: 'D7', minScore: 45, maxScore: 49, gradePoint: 1.5, remark: 'Pass' },
-  { grade: 'E8', minScore: 40, maxScore: 44, gradePoint: 1.0, remark: 'Pass' },
-  { grade: 'F9', minScore: 0,  maxScore: 39, gradePoint: 0.0, remark: 'Fail' }
+  { grade: 'A', minScore: 75, maxScore: 100, gradePoint: 5.0, remark: 'Excellent' },
+  { grade: 'B', minScore: 65, maxScore: 74, gradePoint: 4.0, remark: 'Very Good' },
+  { grade: 'C', minScore: 50, maxScore: 64, gradePoint: 3.0, remark: 'Credit' },
+  { grade: 'D', minScore: 45, maxScore: 49, gradePoint: 2.0, remark: 'Pass' },
+  { grade: 'E', minScore: 40, maxScore: 44, gradePoint: 1.0, remark: 'Fair' },
+  { grade: 'F', minScore: 0,  maxScore: 39, gradePoint: 0.0, remark: 'Fail' }
 ];
+
+const LEGACY_DEFAULT_GRADE_SET = new Set(['A1', 'B2', 'B3', 'C4', 'C5', 'C6', 'D7', 'E8', 'F9']);
+
+export function resolveGradingScale(raw?: GradeScaleItem[] | null): GradeScaleItem[] {
+  if (!Array.isArray(raw) || raw.length === 0) return DEFAULT_GRADE_SCALE;
+  const normalizedGrades = raw.map(item => (item?.grade || '').trim().toUpperCase());
+  const isLegacyNineGradeScale =
+    raw.length === 9 && normalizedGrades.every(g => LEGACY_DEFAULT_GRADE_SET.has(g));
+  if (isLegacyNineGradeScale) return DEFAULT_GRADE_SCALE;
+  return raw;
+}
+
+export function normalizeDisplayGrade(grade?: string, fallbackPct?: number, manualGradeEdit?: boolean): string {
+  const clean = (grade || '').trim().toUpperCase();
+  if (manualGradeEdit && clean) return clean;
+  if (!clean) {
+    return typeof fallbackPct === 'number' ? calculateGrade(fallbackPct).grade : '';
+  }
+  if (clean === 'A1') return 'A';
+  if (clean === 'B2' || clean === 'B3') return 'B';
+  if (clean === 'C4' || clean === 'C5' || clean === 'C6') return 'C';
+  if (clean === 'D7') return 'D';
+  if (clean === 'E8') return 'E';
+  if (clean === 'F9') return 'F';
+  return clean;
+}
+
+export function getGradeColorClass(grade?: string): string {
+  const g = (grade || '').trim().toUpperCase();
+  if (g.startsWith('A')) return 'text-emerald-700 bg-emerald-50';
+  if (g.startsWith('B')) return 'text-blue-700 bg-blue-50';
+  if (g.startsWith('C')) return 'text-teal-700 bg-teal-50';
+  if (g.startsWith('D') || g.startsWith('E')) return 'text-amber-700 bg-amber-50';
+  return 'text-rose-700 bg-rose-50';
+}
 
 export type BuiltInMusicPresetKey =
   | 'royal_anthem'
@@ -509,14 +541,17 @@ export interface StudentAssessmentRecord {
   testScore: number;       // Compatible alias for firstCaScore
   examScore: number;       // Term's Exam (0 - 50)
   totalScore: number;      // 0 - 100
-  grade: string;           // A, B, C, D, E, F9
-  remark: string;          // EXCELLENT, V.GOOD, GOOD, FAIR, FAIL
-  classAverage?: number;   // e.g. 62.6%
+  grade: string;           // A, B, C, D, E, F (editable)
+  remark: string;          // EXCELLENT, V.GOOD, CREDIT, PASS, FAIR, FAIL
+  classAverage?: number;   // Computed class average (%)
   teacherSignature?: string; // e.g. "Signed"
   cbtSubmissionId?: string;
   examEntries?: CbtExamEntry[]; // Individual CBT sittings (1st Exam, 2nd Exam, etc.) preserved separately
   isAutoSynced?: boolean;
   explicitlySaved?: boolean;
+  manualScoreEdit?: boolean;
+  manualGradeEdit?: boolean;
+  clearedComponents?: Array<'assignment' | 'first_ca' | 'second_ca' | 'exam'>;
   teacherComment?: string;
   updatedAt: string;
 }
@@ -800,16 +835,26 @@ export interface TeacherUser {
   role: 'teacher' | 'admin';
 }
 
-export function calculateGrade(percentage: number): { grade: string; remark: string; color: string } {
-  if (percentage >= 75) return { grade: 'A1', remark: 'Excellent', color: 'text-emerald-700 bg-emerald-50' };
-  if (percentage >= 70) return { grade: 'B2', remark: 'Very Good', color: 'text-blue-700 bg-blue-50' };
-  if (percentage >= 65) return { grade: 'B3', remark: 'Good', color: 'text-blue-700 bg-blue-50' };
-  if (percentage >= 60) return { grade: 'C4', remark: 'Credit', color: 'text-teal-700 bg-teal-50' };
-  if (percentage >= 55) return { grade: 'C5', remark: 'Credit', color: 'text-teal-700 bg-teal-50' };
-  if (percentage >= 50) return { grade: 'C6', remark: 'Credit', color: 'text-teal-700 bg-teal-50' };
-  if (percentage >= 45) return { grade: 'D7', remark: 'Pass', color: 'text-amber-700 bg-amber-50' };
-  if (percentage >= 40) return { grade: 'E8', remark: 'Pass', color: 'text-amber-700 bg-amber-50' };
-  return { grade: 'F9', remark: 'Fail', color: 'text-rose-700 bg-rose-50' };
+export function calculateGrade(
+  percentage: number,
+  customScale?: GradeScaleItem[] | null
+): { grade: string; remark: string; color: string } {
+  const scale = resolveGradingScale(customScale);
+  const rounded = Math.round(Number(percentage) || 0);
+  const matched = scale.find(item => rounded >= item.minScore && rounded <= item.maxScore);
+  if (matched) {
+    return {
+      grade: matched.grade,
+      remark: matched.remark,
+      color: getGradeColorClass(matched.grade)
+    };
+  }
+  if (percentage >= 75) return { grade: 'A', remark: 'Excellent', color: 'text-emerald-700 bg-emerald-50' };
+  if (percentage >= 65) return { grade: 'B', remark: 'Very Good', color: 'text-blue-700 bg-blue-50' };
+  if (percentage >= 50) return { grade: 'C', remark: 'Credit', color: 'text-teal-700 bg-teal-50' };
+  if (percentage >= 45) return { grade: 'D', remark: 'Pass', color: 'text-amber-700 bg-amber-50' };
+  if (percentage >= 40) return { grade: 'E', remark: 'Fair', color: 'text-amber-700 bg-amber-50' };
+  return { grade: 'F', remark: 'Fail', color: 'text-rose-700 bg-rose-50' };
 }
 
 // Generate intelligent academic revision recommendations based on topics
@@ -871,16 +916,17 @@ export function generateTopicRevisionInsights(detailedResults: QuestionResultDet
 }
 
 // Grade Point Calculation (5.00 University GPA scale)
-export function calculateGradePoint(percentage: number): number {
-  if (percentage >= 75) return 5.0; // A1
-  if (percentage >= 70) return 4.0; // B2
-  if (percentage >= 65) return 3.5; // B3
-  if (percentage >= 60) return 3.0; // C4
-  if (percentage >= 55) return 2.5; // C5
-  if (percentage >= 50) return 2.0; // C6
-  if (percentage >= 45) return 1.5; // D7
-  if (percentage >= 40) return 1.0; // E8
-  return 0.0; // F9
+export function calculateGradePoint(percentage: number, customScale?: GradeScaleItem[] | null): number {
+  const scale = resolveGradingScale(customScale);
+  const rounded = Math.round(Number(percentage) || 0);
+  const matched = scale.find(item => rounded >= item.minScore && rounded <= item.maxScore);
+  if (matched) return Number(matched.gradePoint) || 0;
+  if (percentage >= 75) return 5.0; // A
+  if (percentage >= 65) return 4.0; // B
+  if (percentage >= 50) return 3.0; // C
+  if (percentage >= 45) return 2.0; // D
+  if (percentage >= 40) return 1.0; // E
+  return 0.0; // F
 }
 
 export function getAcademicStanding(cgpa: number): { title: string; color: string; badge: string } {

@@ -14,7 +14,8 @@ import {
   GradeScaleItem,
   DEFAULT_CA_WEIGHTS,
   DEFAULT_GRADE_SCALE,
-  resolveCaWeights
+  resolveCaWeights,
+  resolveGradingScale
 } from '../../types/cbt';
 import { saveSchoolSettings } from '../../services/firebase';
 
@@ -39,9 +40,7 @@ export const AdminGradingScaleTab: React.FC<AdminGradingScaleTabProps> = ({
   );
 
   const [gradingScale, setGradingScale] = useState<GradeScaleItem[]>(
-    settings.gradingScale && settings.gradingScale.length > 0
-      ? settings.gradingScale
-      : DEFAULT_GRADE_SCALE
+    () => resolveGradingScale(settings.gradingScale)
   );
 
   const [saving, setSaving] = useState(false);
@@ -64,11 +63,7 @@ export const AdminGradingScaleTab: React.FC<AdminGradingScaleTabProps> = ({
     setPassMark(settings.passMarkPercentage ?? 50);
     setImmediateResult(settings.allowImmediateResultViewing ?? true);
     setCaWeights(resolveCaWeights(settings.caWeights));
-    setGradingScale(
-      settings.gradingScale && settings.gradingScale.length > 0
-        ? settings.gradingScale
-        : DEFAULT_GRADE_SCALE
-    );
+    setGradingScale(resolveGradingScale(settings.gradingScale));
   }, [settings]);
 
   const totalCaMax = (caWeights.assignmentMax ?? 10) + (caWeights.firstCaMax ?? 20) + (caWeights.secondCaMax ?? 20);
@@ -93,7 +88,12 @@ export const AdminGradingScaleTab: React.FC<AdminGradingScaleTabProps> = ({
       const copy = [...prev];
       copy[index] = {
         ...copy[index],
-        [field]: field === 'minScore' || field === 'maxScore' || field === 'gradePoint' ? Number(value) : value
+        [field]:
+          field === 'minScore' || field === 'maxScore' || field === 'gradePoint'
+            ? Number(value)
+            : field === 'grade'
+            ? String(value).toUpperCase().slice(0, 4)
+            : value
       };
       return copy;
     });
@@ -150,7 +150,7 @@ export const AdminGradingScaleTab: React.FC<AdminGradingScaleTabProps> = ({
           </div>
           <h2 className="text-xl font-black text-slate-900">Academic Policies, CA Broadsheet Weights & Grading Scale</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Configure how continuous assessments and CBT exams are scored, aggregated into 100 marks, and mapped to WAEC grades (A1 - F9) and the 5.0 CGPA scale.
+            Configure how continuous assessments and CBT exams are scored, aggregated into 100 marks, and mapped to letter grades (A - F) and the 5.0 CGPA scale.
           </p>
         </div>
 
@@ -373,10 +373,10 @@ export const AdminGradingScaleTab: React.FC<AdminGradingScaleTabProps> = ({
           <div className="mb-4">
             <h3 className="text-xs font-black uppercase tracking-wider text-slate-500 flex items-center gap-2">
               <Award className="w-4 h-4 text-amber-600" />
-              <span>3. Standard Secondary School Grading Scale (WAEC/NECO Standard)</span>
+              <span>3. Standard Secondary School Grading Scale (A - F Letter Grades)</span>
             </h3>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              Edit the score range thresholds, 5.0 CGPA scale points, and institutional remarks for every letter grade.
+              Edit letter grades, score range thresholds, 5.0 CGPA scale points, and institutional remarks.
             </p>
           </div>
 
@@ -393,11 +393,15 @@ export const AdminGradingScaleTab: React.FC<AdminGradingScaleTabProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
                 {gradingScale.map((item, idx) => (
-                  <tr key={item.grade} className="hover:bg-slate-50/80">
+                  <tr key={idx} className="hover:bg-slate-50/80">
                     <td className="py-2.5 px-3 font-mono font-black text-sm text-slate-900">
-                      <span className="inline-block px-2.5 py-0.5 rounded bg-slate-900 text-amber-300">
-                        {item.grade}
-                      </span>
+                      <input
+                        type="text"
+                        maxLength={4}
+                        value={item.grade}
+                        onChange={(e) => handleGradeScaleChange(idx, 'grade', e.target.value)}
+                        className="w-16 px-2.5 py-1 text-center rounded-lg bg-slate-900 text-amber-300 font-mono font-black uppercase border border-slate-700 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      />
                     </td>
                     <td className="py-2.5 px-3">
                       <input

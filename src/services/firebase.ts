@@ -92,18 +92,48 @@ import {
   DEFAULT_STAFF,
   DEFAULT_ADMINS
 } from '../data/initialSchoolData';
+import {
+  idbGet,
+  idbSet,
+  safeLocalStorageSet,
+  compactMessagesForLocalStorage
+} from './localDb';
+import {
+  clearCloudSqlPortalSession,
+  deleteCaRecordInCloudSql,
+  deletePortalEntityInCloudSql,
+  fetchCaRecordsFromCloudSql,
+  fetchPortalEntitiesFromCloudSql,
+  fetchTermReportsFromCloudSql,
+  hasCloudSqlPortalSession,
+  loginPortalToCloudSql,
+  saveCaRecordsToCloudSql,
+  savePortalEntitiesToCloudSql,
+  saveTermReportsToCloudSql
+} from './cloudSqlClient';
+
+export { clearCloudSqlPortalSession };
 
 const app = initializeApp(firebaseConfig);
 
+const isBrowserEnv = typeof window !== 'undefined' && typeof document !== 'undefined';
+
 let dbInstance: Firestore;
 try {
-  // memoryLocalCache avoids multi-tab IndexedDB lease locks and WebChannel long-polling probe hangs;
-  // synchronous localStorage + durable dirty outboxes handle offline persistence and instant hydration.
+  // memoryLocalCache avoids multi-tab IndexedDB lease locks;
+  // experimentalForceLongPolling in browsers avoids WebChannel streaming stalls behind proxies/iframes
+  // that trigger the 10-second "Could not reach Cloud Firestore backend" timeout.
   dbInstance = initializeFirestore(
     app,
     {
       ignoreUndefinedProperties: true,
-      localCache: memoryLocalCache()
+      localCache: memoryLocalCache(),
+      ...(isBrowserEnv
+        ? {
+            experimentalForceLongPolling: true,
+            experimentalLongPollingOptions: { timeoutSeconds: 8 }
+          }
+        : {})
     },
     firebaseConfig.firestoreDatabaseId
   );
@@ -113,6 +143,129 @@ try {
 export const db = dbInstance;
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+
+const getFirebaseIdToken = async (): Promise<string | null> => {
+  try {
+    return auth.currentUser ? await auth.currentUser.getIdToken() : null;
+  } catch {
+    return null;
+  }
+};
+
+let lastCloudSqlSnapshotSyncAt = 0;
+let inFlightCloudSqlSnapshotSync: Promise<void> | null = null;
+
+export async function syncDeviceSnapshotToCloudSql(
+  roleHint?: 'admin' | 'teacher' | 'student',
+  force = false
+): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const hasSession = await hasCloudSqlPortalSession(getFirebaseIdToken).catch(() => false);
+  if (!hasSession) return;
+
+  const now = Date.now();
+  if (!force && now - lastCloudSqlSnapshotSyncAt < 60_000) return;
+  if (inFlightCloudSqlSnapshotSync) return inFlightCloudSqlSnapshotSync;
+
+  inFlightCloudSqlSnapshotSync = (async () => {
+    try {
+      await ensureDurableCaHydrated().catch(() => {});
+
+      if (roleHint === 'student') {
+        const dirtyCa = Array.from(pendingCaRecordSaves.values()).filter(
+          r => Boolean(r.isAutoSynced) && !r.manualScoreEdit
+        );
+        if (dirtyCa.length > 0) {
+          const saved = await saveCaRecordsToCloudSql(dirtyCa, getFirebaseIdToken).catch(() => null);
+          if (saved && saved.length > 0) {
+            clearConfirmedDirtyCaRecords(dirtyCa);
+          }
+        }
+        return;
+      }
+
+      // Admin & Teacher snapshot hydration: push locally cached/dirty CA scores, reports, & roster to Cloud SQL
+      const localCaMap = new Map<string, StudentAssessmentRecord>();
+      readLocalCaRecords().forEach(r => {
+        if (r?.id) localCaMap.set(r.id, r);
+      });
+      pendingCaRecordSaves.forEach((r, id) => {
+        if (r && id) localCaMap.set(id, pickNewerRecord(localCaMap.get(id), r));
+      });
+      const caList = Array.from(localCaMap.values());
+      for (let i = 0; i < caList.length; i += 150) {
+        const chunk = caList.slice(i, i + 150);
+        const saved = await saveCaRecordsToCloudSql(chunk, getFirebaseIdToken).catch(() => null);
+        if (saved && saved.length > 0) {
+          clearConfirmedDirtyCaRecords(chunk);
+        }
+      }
+
+      // Term reports
+      const termReportMap = new Map<string, StudentTermReportData>();
+      try {
+        const allRaw = localStorage.getItem('prime_term_reports_all');
+        const parsed = allRaw
+          ? JSON.parse(allRaw)
+          : await idbGet<StudentTermReportData[]>('prime_term_reports_all');
+        if (Array.isArray(parsed)) {
+          parsed.forEach(rep => {
+            if (rep?.id) termReportMap.set(rep.id, rep);
+          });
+        }
+      } catch {}
+      pendingTermReportSaves.forEach((rep, id) => {
+        if (rep && id) termReportMap.set(id, rep);
+      });
+      const reportList = Array.from(termReportMap.values());
+      if (reportList.length > 0) {
+        const ok = await saveTermReportsToCloudSql(reportList, getFirebaseIdToken).catch(() => false);
+        if (ok) clearConfirmedDirtyTermReports(reportList);
+      }
+
+      // Roster & school entities
+      const pushEntities = async (
+        col: 'admins' | 'staff' | 'students' | 'subjects' | 'classes' | 'examinations' | 'submissions' | 'settings',
+        items: Array<{ id: string } & Record<string, unknown>>
+      ) => {
+        if (!items || items.length === 0) return;
+        for (let i = 0; i < items.length; i += 200) {
+          await savePortalEntitiesToCloudSql(col, items.slice(i, i + 200), getFirebaseIdToken).catch(() => false);
+        }
+      };
+
+      const settingsRaw = (() => {
+        try {
+          const s = localStorage.getItem('prime_edutech_school_settings');
+          return s ? (JSON.parse(s) as SchoolSettings) : null;
+        } catch {
+          return null;
+        }
+      })();
+
+      await Promise.all([
+        pushEntities('admins', readLocalAdminsList() as unknown as Array<{ id: string } & Record<string, unknown>>),
+        pushEntities('staff', readLocalStaffList() as unknown as Array<{ id: string } & Record<string, unknown>>),
+        pushEntities('classes', readLocalClassesList() as unknown as Array<{ id: string } & Record<string, unknown>>),
+        pushEntities('subjects', readLocalSubjectsList() as unknown as Array<{ id: string } & Record<string, unknown>>),
+        pushEntities('students', readLocalStudentsList() as unknown as Array<{ id: string } & Record<string, unknown>>),
+        pushEntities('examinations', readLocalExaminations() as unknown as Array<{ id: string } & Record<string, unknown>>),
+        pushEntities('submissions', readLocalSubmissionsList().filter(s => Boolean(s.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
+        settingsRaw
+          ? pushEntities('settings', [{ id: 'school', ...(settingsRaw as unknown as Record<string, unknown>) }])
+          : Promise.resolve()
+      ]);
+
+      lastCloudSqlSnapshotSyncAt = Date.now();
+    } catch {
+      // Best-effort silent background mirror
+    } finally {
+      inFlightCloudSqlSnapshotSync = null;
+    }
+  })();
+
+  return inFlightCloudSqlSnapshotSync;
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -140,7 +293,48 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export const FIRESTORE_UPGRADE_URL =
+  'https://console.firebase.google.com/project/sacred-handler-38phd/firestore/databases/ai-studio-primecbtpractice-04b8cb97-2db7-4c39-a5cf-d6203d6d046e/data?openUpgradeDialog=true';
+
+let lastQuotaExhaustedAt = 0;
+let lastQuotaBannerDispatchAt = 0;
+
+export function isQuotaExceededError(error: unknown): boolean {
+  const code = (error as { code?: string })?.code?.toLowerCase() || '';
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    code === 'resource-exhausted' ||
+    msg.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('free daily read units')
+  );
+}
+
+export function isFirestoreQuotaExhausted(): boolean {
+  return lastQuotaExhaustedAt > 0 && Date.now() - lastQuotaExhaustedAt < 60_000;
+}
+
+export function reportFirestoreQuotaIfNeeded(error: unknown): boolean {
+  if (!isQuotaExceededError(error)) return false;
+  const now = Date.now();
+  lastQuotaExhaustedAt = now;
+  if (typeof window !== 'undefined' && now - lastQuotaBannerDispatchAt > 15_000) {
+    lastQuotaBannerDispatchAt = now;
+    window.dispatchEvent(
+      new CustomEvent('firestoreQuotaExceeded', {
+        detail: {
+          upgradeUrl: FIRESTORE_UPGRADE_URL,
+          resetInfo: 'Daily free-tier quota resets at midnight Pacific Time'
+        }
+      })
+    );
+  }
+  return true;
+}
+
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null): never {
+  reportFirestoreQuotaIfNeeded(error);
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -161,24 +355,108 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   throw new Error(JSON.stringify(errInfo));
 }
 
-export async function testConnection(): Promise<boolean> {
+let inFlightConnectionTest: Promise<boolean> | null = null;
+let lastConnectionResult: boolean | null = null;
+let lastConnectionCheckedAt = 0;
+
+export async function testConnection(forceFresh = false): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    lastConnectionResult = false;
+    lastConnectionCheckedAt = Date.now();
     return false;
   }
-  try {
-    await Promise.race([
-      getDocFromServer(doc(db, 'test', 'connection')),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('connection timeout')), 5000))
-    ]);
-    return true;
-  } catch (error) {
-    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('client is offline') || msg.includes('unavailable') || msg.includes('respond') || msg.includes('timeout')) {
-      console.warn('Firebase client operating with cached persistence while reconnecting.');
-      return false;
-    }
-    return true;
+  if (isFirestoreQuotaExhausted()) {
+    lastConnectionResult = false;
+    lastConnectionCheckedAt = Date.now();
+    return false;
   }
+  const now = Date.now();
+  if (!forceFresh && lastConnectionResult !== null && now - lastConnectionCheckedAt < 15_000) {
+    return lastConnectionResult;
+  }
+  if (inFlightConnectionTest) {
+    return inFlightConnectionTest;
+  }
+
+  inFlightConnectionTest = (async () => {
+    try {
+      await Promise.race([
+        getDocFromServer(doc(db, 'test', 'connection')),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('connection timeout')), 4000))
+      ]);
+      lastConnectionResult = true;
+      lastConnectionCheckedAt = Date.now();
+      return true;
+    } catch (error) {
+      if (reportFirestoreQuotaIfNeeded(error)) {
+        console.warn('Firestore daily free-tier quota reached; operating safely from cached records.');
+        lastConnectionResult = false;
+        lastConnectionCheckedAt = Date.now();
+        return false;
+      }
+      const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+      if (msg.includes('client is offline') || msg.includes('unavailable') || msg.includes('respond') || msg.includes('timeout')) {
+        console.warn('Firebase client operating with cached persistence while reconnecting.');
+        lastConnectionResult = false;
+        lastConnectionCheckedAt = Date.now();
+        return false;
+      }
+      lastConnectionResult = true;
+      lastConnectionCheckedAt = Date.now();
+      return true;
+    } finally {
+      inFlightConnectionTest = null;
+    }
+  })();
+
+  return inFlightConnectionTest;
+}
+
+// Guards onSnapshot watch streams so Firestore never starts a 10-second stalled Listen channel
+// when offline, blocked, or quota-exhausted; automatically attaches once online/healthy.
+function attachGuardedSnapshot(startFn: () => () => void): () => void {
+  let disposed = false;
+  let innerUnsub: (() => void) | null = null;
+
+  const stopInner = () => {
+    if (innerUnsub) {
+      try {
+        innerUnsub();
+      } catch {}
+      innerUnsub = null;
+    }
+  };
+
+  const tryStart = async (forceProbe = false) => {
+    if (disposed || innerUnsub) return;
+    const healthy = await testConnection(forceProbe).catch(() => false);
+    if (disposed || innerUnsub || !healthy || isFirestoreQuotaExhausted()) return;
+    try {
+      innerUnsub = startFn();
+    } catch {}
+  };
+
+  void tryStart(false);
+
+  const onOnline = () => {
+    void tryStart(true);
+  };
+  const onQuota = () => {
+    stopInner();
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', onOnline);
+    window.addEventListener('firestoreQuotaExceeded', onQuota);
+  }
+
+  return () => {
+    disposed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('firestoreQuotaExceeded', onQuota);
+    }
+    stopInner();
+  };
 }
 
 // Deeply strip undefined properties so Firestore setDoc/updateDoc never throws
@@ -208,6 +486,10 @@ async function commitFirestoreFast(
   timeoutMs = 3500
 ): Promise<void> {
   const guarded = writePromise.catch((error: unknown) => {
+    if (reportFirestoreQuotaIfNeeded(error)) {
+      console.warn(`Firestore ${operationType} cached locally (quota limit) for ${path}.`);
+      return;
+    }
     const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
     if (
       msg.includes('offline') ||
@@ -241,9 +523,17 @@ const pickNewerAdmin = (existing: AdminUser | undefined, incoming: AdminUser): A
   const tExisting = new Date(existing.updatedAt || existing.createdAt || 0).getTime() || 0;
   const tIncoming = new Date(incoming.updatedAt || incoming.createdAt || 0).getTime() || 0;
   if (tIncoming >= tExisting) {
-    return { ...existing, ...incoming };
+    return {
+      ...existing,
+      ...incoming,
+      passcode: incoming.passcode || existing.passcode
+    };
   }
-  return { ...incoming, ...existing };
+  return {
+    ...incoming,
+    ...existing,
+    passcode: existing.passcode || incoming.passcode
+  };
 };
 
 function readLocalAdminsList(): AdminUser[] {
@@ -269,14 +559,15 @@ function writeLocalAdminsList(list: AdminUser[]) {
 export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
   const path = 'admins';
   const mergedMap = new Map<string, AdminUser>();
+  const deleted = getTombstoneSet(DELETED_ADMINS_KEY);
 
   try {
-    const [, snapshot] = await Promise.all([
+    const [, snapshot, sqlAdmins] = await Promise.all([
       fetchCloudSyncState(forceServer).catch(() => null),
-      fetchCollectionAuthoritative(path, forceServer)
+      isFirestoreQuotaExhausted() ? Promise.resolve(null) : fetchCollectionAuthoritative(path, forceServer).catch(() => null),
+      fetchPortalEntitiesFromCloudSql<AdminUser>('admins', getFirebaseIdToken).catch(() => null)
     ]);
-    const deleted = getTombstoneSet(DELETED_ADMINS_KEY);
-    const isAuthoritative = !snapshot.metadata.fromCache;
+    const isAuthoritative = Boolean(snapshot && !snapshot.metadata.fromCache) || Array.isArray(sqlAdmins);
 
     if (!isAuthoritative) {
       readLocalAdminsList().forEach(a => {
@@ -284,13 +575,29 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
           mergedMap.set(a.id, a);
         }
       });
+    } else {
+      // Preserve local passcodes on matching IDs so stripped SQL payloads don't erase local hashes
+      readLocalAdminsList().forEach(a => {
+        if (!deleted.has(a.id) && !pendingAdminDeletes.has(a.id)) {
+          mergedMap.set(a.id, a);
+        }
+      });
     }
 
-    snapshot.forEach(docSnap => {
-      if (deleted.has(docSnap.id) || pendingAdminDeletes.has(docSnap.id)) return;
-      const fAdmin = { id: docSnap.id, ...docSnap.data() } as AdminUser;
-      mergedMap.set(fAdmin.id, pickNewerAdmin(mergedMap.get(fAdmin.id), fAdmin));
-    });
+    if (Array.isArray(sqlAdmins)) {
+      sqlAdmins.forEach(sa => {
+        if (!sa?.id || deleted.has(sa.id) || pendingAdminDeletes.has(sa.id)) return;
+        mergedMap.set(sa.id, pickNewerAdmin(mergedMap.get(sa.id), sa));
+      });
+    }
+
+    if (snapshot) {
+      snapshot.forEach(docSnap => {
+        if (deleted.has(docSnap.id) || pendingAdminDeletes.has(docSnap.id)) return;
+        const fAdmin = { id: docSnap.id, ...docSnap.data() } as AdminUser;
+        mergedMap.set(fAdmin.id, pickNewerAdmin(mergedMap.get(fAdmin.id), fAdmin));
+      });
+    }
 
     pendingAdminSaves.forEach((pAdmin, id) => {
       if (!deleted.has(id) && !pendingAdminDeletes.has(id)) {
@@ -303,13 +610,12 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
     if (!hasMain) {
       const mainAdmin = DEFAULT_ADMINS[0];
       mergedMap.set(mainAdmin.id, mainAdmin);
-      if (isAuthoritative) {
+      if (snapshot && !snapshot.metadata.fromCache) {
         setDoc(doc(db, 'admins', mainAdmin.id), sanitizeFirestoreData(mainAdmin), { merge: true }).catch(() => {});
       }
     }
   } catch (error) {
     console.warn('Firestore fetchAdmins notice (using cache):', error);
-    const deleted = getTombstoneSet(DELETED_ADMINS_KEY);
     readLocalAdminsList().forEach(a => {
       if (!deleted.has(a.id) && !pendingAdminDeletes.has(a.id)) {
         mergedMap.set(a.id, a);
@@ -361,6 +667,12 @@ export async function saveAdmin(admin: AdminUser): Promise<AdminUser> {
   invalidateCollectionCache('admins');
   broadcastEntitySync('adminsUpdated', 'ADMINS_UPDATED', { admin: dataToSave, adminId });
 
+  void savePortalEntitiesToCloudSql(
+    'admins',
+    [dataToSave as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
   const writePromise = Promise.all([
     setDoc(doc(db, 'admins', adminId), dataToSave, { merge: true }),
     clearCloudDeletion('deletedAdminIds', adminId)
@@ -392,6 +704,8 @@ export async function deleteAdmin(adminId: string): Promise<void> {
 
   invalidateCollectionCache('admins');
   broadcastEntitySync('adminsUpdated', 'ADMINS_UPDATED', { adminId, deleted: true });
+
+  void deletePortalEntityInCloudSql('admins', adminId, getFirebaseIdToken).catch(() => false);
 
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'admins', adminId)),
@@ -445,10 +759,9 @@ export function subscribeAdmins(callback: (admins: AdminUser[]) => void): () => 
   emitMerged();
   const releaseSyncState = retainSyncStateListener();
 
-  let unsubFirestore: (() => void) | null = null;
-  try {
-    unsubFirestore = onSnapshot(
-      collection(db, 'admins'),
+  const unsubFirestore = attachGuardedSnapshot(() =>
+    onSnapshot(
+      query(collection(db, 'admins'), limit(150)),
       { includeMetadataChanges: true },
       snapshot => {
         hasAnyRemote = true;
@@ -463,10 +776,11 @@ export function subscribeAdmins(callback: (admins: AdminUser[]) => void): () => 
         emitMerged();
       },
       err => {
+        reportFirestoreQuotaIfNeeded(err);
         console.warn('Admins snapshot listener fallback:', err);
       }
-    );
-  } catch {}
+    )
+  );
 
   const onSync = () => emitMerged();
   if (typeof window !== 'undefined') {
@@ -532,7 +846,19 @@ export async function verifyAdminLogin(
     admins = [...DEFAULT_ADMINS, ...admins];
   }
 
-  const matched = admins.find(a => a.email.toLowerCase() === cleanEmail);
+  let matched = admins.find(a => a.email.toLowerCase() === cleanEmail);
+  let sqlLoginSucceeded = false;
+
+  if (!matched) {
+    const sqlRes = await loginPortalToCloudSql(
+      { role: 'admin', identifier: cleanEmail, password: cleanPasscode },
+      getFirebaseIdToken
+    );
+    if (sqlRes.ok && sqlRes.admin) {
+      matched = sqlRes.admin;
+      sqlLoginSucceeded = true;
+    }
+  }
 
   if (!matched) {
     const attempt = recordFailedLoginAttempt(rateKey);
@@ -570,38 +896,57 @@ export async function verifyAdminLogin(
     };
   }
 
-  // Check hashed or legacy password
-  if (matched.passcode) {
+  // Check hashed or legacy password (skip local check only when verified directly by Cloud SQL above)
+  if (matched.passcode && !sqlLoginSucceeded) {
     const check = await verifySecret(cleanPasscode, matched.passcode);
     if (!check.valid) {
-      const attempt = recordFailedLoginAttempt(rateKey);
-      void recordSecurityAuditLog({
-        actorId: matched.id,
-        actorName: matched.fullName,
-        actorRole: matched.role === 'super_admin' ? 'super_admin' : 'admin',
-        action: 'Invalid Admin Security Key',
-        category: 'auth',
-        severity: attempt.locked ? 'critical' : 'warning',
-        targetLabel: matched.email,
-        details: `Invalid passcode attempt #${attempt.failures} for administrator ${matched.email}.`
-      });
-      return {
-        success: false,
-        lockedSeconds: attempt.locked ? attempt.remainingSeconds : undefined,
-        error: attempt.locked
-          ? `Too many invalid attempts. Account sign-in temporarily locked for ${attempt.remainingSeconds} seconds.`
-          : 'Invalid Administrative Security Key / Password. Please check your credentials.'
-      };
+      // Fallback: if local cache had an older passcode, check Cloud SQL authoritative admin credential
+      const sqlRetry = await loginPortalToCloudSql(
+        { role: 'admin', identifier: cleanEmail, password: cleanPasscode },
+        getFirebaseIdToken
+      );
+      if (sqlRetry.ok && sqlRetry.admin) {
+        matched = { ...matched, ...sqlRetry.admin, passcode: await hashSecret(cleanPasscode) };
+        sqlLoginSucceeded = true;
+      } else {
+        const attempt = recordFailedLoginAttempt(rateKey);
+        void recordSecurityAuditLog({
+          actorId: matched.id,
+          actorName: matched.fullName,
+          actorRole: matched.role === 'super_admin' ? 'super_admin' : 'admin',
+          action: 'Invalid Admin Security Key',
+          category: 'auth',
+          severity: attempt.locked ? 'critical' : 'warning',
+          targetLabel: matched.email,
+          details: `Invalid passcode attempt #${attempt.failures} for administrator ${matched.email}.`
+        });
+        return {
+          success: false,
+          lockedSeconds: attempt.locked ? attempt.remainingSeconds : undefined,
+          error: attempt.locked
+            ? `Too many invalid attempts. Account sign-in temporarily locked for ${attempt.remainingSeconds} seconds.`
+            : 'Invalid Administrative Security Key / Password. Please check your credentials.'
+        };
+      }
     }
   }
 
   clearLoginRateLimit(rateKey);
 
+  // Issue Cloud SQL portal session token & mirror browser snapshot
+  if (!sqlLoginSucceeded) {
+    await loginPortalToCloudSql(
+      { role: 'admin', identifier: cleanEmail, password: cleanPasscode },
+      getFirebaseIdToken
+    );
+  }
+  void syncDeviceSnapshotToCloudSql('admin');
+
   // Update last login and transparently migrate legacy plaintext passcode to salted hash
   const upgradedPasscode =
     matched.passcode && !isHashedSecret(matched.passcode)
       ? await hashSecret(cleanPasscode)
-      : matched.passcode;
+      : (matched.passcode || (await hashSecret(cleanPasscode)));
 
   const updatedAdmin: AdminUser = {
     ...matched,
@@ -641,6 +986,8 @@ export async function signInAdminWithGoogle(): Promise<{
       };
     }
 
+    await loginPortalToCloudSql({ role: 'admin', identifier: email }, getFirebaseIdToken);
+
     let admins: AdminUser[] = [];
     try {
       admins = await fetchAdmins();
@@ -654,6 +1001,7 @@ export async function signInAdminWithGoogle(): Promise<{
     const matched = admins.find(a => a.email.toLowerCase() === email);
     if (!matched) {
       await fbSignOut(auth).catch(() => {});
+      clearCloudSqlPortalSession();
       void recordSecurityAuditLog({
         actorId: email,
         actorName: cred.user.displayName || email,
@@ -672,6 +1020,7 @@ export async function signInAdminWithGoogle(): Promise<{
 
     if (matched.status === 'suspended') {
       await fbSignOut(auth).catch(() => {});
+      clearCloudSqlPortalSession();
       return {
         success: false,
         error: `Administrator account "${matched.fullName}" is currently suspended.`
@@ -679,6 +1028,7 @@ export async function signInAdminWithGoogle(): Promise<{
     }
 
     clearLoginRateLimit(`admin:${email}`);
+    void syncDeviceSnapshotToCloudSql('admin');
     const updatedAdmin: AdminUser = {
       ...matched,
       lastLoginAt: new Date().toISOString()
@@ -789,13 +1139,15 @@ function writeDirtyCaRecordsStorage(mapObj: Record<string, StudentAssessmentReco
     const keys = Object.keys(mapObj);
     if (keys.length === 0) {
       localStorage.removeItem(DIRTY_CA_RECORDS_KEY);
+      void idbSet(DIRTY_CA_RECORDS_KEY, {});
     } else {
-      localStorage.setItem(DIRTY_CA_RECORDS_KEY, JSON.stringify(mapObj));
+      safeLocalStorageSet(DIRTY_CA_RECORDS_KEY, JSON.stringify(mapObj), 'critical');
+      void idbSet(DIRTY_CA_RECORDS_KEY, mapObj);
     }
   } catch {}
 }
 
-// Hydrate any unsynced CA records from localStorage so page refreshes never lose logged scores
+// Hydrate any unsynced CA records from localStorage & IndexedDB so page refreshes never lose logged scores
 (function hydratePendingCaOutbox() {
   try {
     const storedDirty = readDirtyCaRecordsStorage();
@@ -969,7 +1321,19 @@ function invalidateCloudSyncStateCache() {
 
 const collectionSnapshotCache = new Map<string, { snapshot: QuerySnapshot<DocumentData>; fetchedAt: number }>();
 const inFlightCollectionQueries = new Map<string, Promise<QuerySnapshot<DocumentData>>>();
-const COLLECTION_CACHE_TTL_MS = 6000;
+const COLLECTION_CACHE_TTL_MS = 15000;
+const COLLECTION_DOC_LIMITS: Record<string, number> = {
+  admins: 150,
+  teachers: 500,
+  classes: 200,
+  subjects: 250,
+  students: 2000,
+  examinations: 500,
+  submissions: 1500,
+  caRecords: 1500,
+  termReports: 800,
+  lesson_notes: 500
+};
 
 function invalidateCollectionCache(collectionPath?: string) {
   if (collectionPath) {
@@ -986,13 +1350,16 @@ async function getDocServerWithFallback(
   timeoutMs = 3500
 ): Promise<DocumentSnapshot<DocumentData>> {
   const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-  if (!isOnline) return getDoc(ref);
+  if (!isOnline || isFirestoreQuotaExhausted()) return getDoc(ref);
   try {
     return await Promise.race([
       getDocFromServer(ref),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('getDoc timeout')), timeoutMs))
     ]);
-  } catch {
+  } catch (err) {
+    if (reportFirestoreQuotaIfNeeded(err)) {
+      throw err;
+    }
     return getDoc(ref);
   }
 }
@@ -1002,13 +1369,16 @@ async function getDocsServerWithFallback(
   timeoutMs = 4500
 ): Promise<QuerySnapshot<DocumentData>> {
   const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-  if (!isOnline) return getDocs(qRef);
+  if (!isOnline || isFirestoreQuotaExhausted()) return getDocs(qRef);
   try {
     return await Promise.race([
       getDocsFromServer(qRef),
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error('getDocs timeout')), timeoutMs))
     ]);
-  } catch {
+  } catch (err) {
+    if (reportFirestoreQuotaIfNeeded(err)) {
+      throw err;
+    }
     return getDocs(qRef);
   }
 }
@@ -1037,6 +1407,7 @@ async function fetchCloudSyncState(forceServer = false): Promise<CloudSyncState 
         return data;
       }
     } catch (err) {
+      reportFirestoreQuotaIfNeeded(err);
       console.warn('Cloud syncState fetch notice:', err);
     } finally {
       inFlightCloudSyncStatePromise = null;
@@ -1064,13 +1435,18 @@ async function fetchCollectionAuthoritative(
   }
 
   const colRef = collection(db, collectionPath);
+  const maxLimit = COLLECTION_DOC_LIMITS[collectionPath] || 1000;
+  const boundedQ = query(colRef, limit(maxLimit));
   const loadPromise = (async (): Promise<QuerySnapshot<DocumentData>> => {
     try {
       const snap = forceServer
-        ? await getDocsServerWithFallback(colRef, 3500)
-        : await getDocs(colRef);
+        ? await getDocsServerWithFallback(boundedQ, 3500)
+        : await getDocs(boundedQ);
       collectionSnapshotCache.set(collectionPath, { snapshot: snap, fetchedAt: Date.now() });
       return snap;
+    } catch (err) {
+      reportFirestoreQuotaIfNeeded(err);
+      throw err;
     } finally {
       inFlightCollectionQueries.delete(collectionPath);
     }
@@ -1097,6 +1473,7 @@ async function recordCloudDeletion(field: DeletionField, ids: string[]): Promise
       { merge: true }
     );
   } catch (err) {
+    reportFirestoreQuotaIfNeeded(err);
     console.warn(`Cloud tombstone sync warning (${field}):`, err);
   }
 }
@@ -1116,6 +1493,7 @@ async function clearCloudDeletion(field: DeletionField, id: string): Promise<voi
       { merge: true }
     );
   } catch (err) {
+    reportFirestoreQuotaIfNeeded(err);
     console.warn(`Cloud tombstone clear warning (${field}):`, err);
   }
 }
@@ -1138,43 +1516,54 @@ async function clearCloudDeletionsBatch(field: DeletionField, ids: string[]): Pr
       );
     }
   } catch (err) {
+    reportFirestoreQuotaIfNeeded(err);
     console.warn(`Cloud batch tombstone clear warning (${field}):`, err);
   }
 }
 
 let syncStateUnsub: (() => void) | null = null;
 let syncStateSubscribers = 0;
+let lastSyncSignatureByField: Record<string, string> = {};
 
 function retainSyncStateListener(): () => void {
   syncStateSubscribers++;
   if (!syncStateUnsub) {
-    try {
-      syncStateUnsub = onSnapshot(
+    syncStateUnsub = attachGuardedSnapshot(() =>
+      onSnapshot(
         doc(db, 'settings', 'syncState'),
-        { includeMetadataChanges: true },
+        { includeMetadataChanges: false },
         snap => {
-          if (snap.exists()) {
-            const syncData = snap.data() as CloudSyncState;
-            cloudSyncStateCache = syncData;
-            cloudSyncStateFetchedAt = Date.now();
-            applyCloudSyncState(syncData);
-            if (typeof window !== 'undefined') {
-              window.dispatchEvent(new CustomEvent('adminsUpdated', { detail: { type: 'SYNC_STATE' } }));
-              window.dispatchEvent(new CustomEvent('prime_cbt_exams_updated', { detail: { type: 'SYNC_STATE' } }));
-              window.dispatchEvent(new CustomEvent('staffUpdated', { detail: { type: 'SYNC_STATE' } }));
-              window.dispatchEvent(new CustomEvent('classesUpdated', { detail: { type: 'SYNC_STATE' } }));
-              window.dispatchEvent(new CustomEvent('subjectsUpdated', { detail: { type: 'SYNC_STATE' } }));
-              window.dispatchEvent(new CustomEvent('studentsUpdated', { detail: { type: 'SYNC_STATE' } }));
-              window.dispatchEvent(new CustomEvent('caRecordsUpdated', { detail: { type: 'SYNC_STATE' } }));
-              window.dispatchEvent(new CustomEvent('lessonNotesUpdated', { detail: { type: 'SYNC_STATE' } }));
-            }
+          if (!snap.exists()) return;
+          const syncData = snap.data() as CloudSyncState;
+          cloudSyncStateCache = syncData;
+          cloudSyncStateFetchedAt = Date.now();
+          applyCloudSyncState(syncData);
+          if (typeof window !== 'undefined') {
+            const pairs: Array<[DeletionField, string]> = [
+              ['deletedAdminIds', 'adminsUpdated'],
+              ['deletedExamIds', 'prime_cbt_exams_updated'],
+              ['deletedStaffIds', 'staffUpdated'],
+              ['deletedClassIds', 'classesUpdated'],
+              ['deletedSubjectIds', 'subjectsUpdated'],
+              ['deletedStudentIds', 'studentsUpdated'],
+              ['deletedCaRecordIds', 'caRecordsUpdated'],
+              ['deletedLessonNoteIds', 'lessonNotesUpdated']
+            ];
+            pairs.forEach(([field, eventName]) => {
+              const sig = JSON.stringify(syncData[field] || []);
+              if (lastSyncSignatureByField[field] !== undefined && lastSyncSignatureByField[field] !== sig) {
+                window.dispatchEvent(new CustomEvent(eventName, { detail: { type: 'SYNC_STATE' } }));
+              }
+              lastSyncSignatureByField[field] = sig;
+            });
           }
         },
         err => {
+          reportFirestoreQuotaIfNeeded(err);
           console.warn('SyncState listener fallback:', err);
         }
-      );
-    } catch {}
+      )
+    );
   }
 
   return () => {
@@ -1196,12 +1585,24 @@ const pickNewerStaff = (existing: StaffMember | undefined, incoming: StaffMember
   const tExisting = new Date(existing.updatedAt || existing.createdAt || 0).getTime() || 0;
   const tIncoming = new Date(incoming.updatedAt || incoming.createdAt || 0).getTime() || 0;
   if (tIncoming > tExisting) {
-    return { ...existing, ...incoming };
+    return {
+      ...existing,
+      ...incoming,
+      password: incoming.password || existing.password
+    };
   }
   if (tExisting > tIncoming) {
-    return { ...incoming, ...existing };
+    return {
+      ...incoming,
+      ...existing,
+      password: existing.password || incoming.password
+    };
   }
-  return { ...existing, ...incoming };
+  return {
+    ...existing,
+    ...incoming,
+    password: incoming.password || existing.password
+  };
 };
 
 function readLocalStaffList(): StaffMember[] {
@@ -1228,26 +1629,34 @@ function writeLocalStaffList(list: StaffMember[]) {
 export async function fetchStaffMembers(forceServer = false): Promise<StaffMember[]> {
   const path = 'teachers';
   const mergedMap = new Map<string, StaffMember>();
+  const deleted = getTombstoneSet(DELETED_STAFF_KEY);
 
   try {
-    const [, snapshot] = await Promise.all([
+    const [, snapshot, sqlStaff] = await Promise.all([
       fetchCloudSyncState(forceServer).catch(() => null),
-      fetchCollectionAuthoritative(path, forceServer)
+      isFirestoreQuotaExhausted() ? Promise.resolve(null) : fetchCollectionAuthoritative(path, forceServer).catch(() => null),
+      fetchPortalEntitiesFromCloudSql<StaffMember>('staff', getFirebaseIdToken).catch(() => null)
     ]);
-    const deleted = getTombstoneSet(DELETED_STAFF_KEY);
-    const isAuthoritative = !snapshot.metadata.fromCache;
+    const isAuthoritative = Boolean(snapshot && !snapshot.metadata.fromCache) || Array.isArray(sqlStaff);
 
-    if (!isAuthoritative) {
-      readLocalStaffList().forEach(s => {
-        if (!deleted.has(s.id) && !pendingStaffDeletes.has(s.id)) mergedMap.set(s.id, s);
+    readLocalStaffList().forEach(s => {
+      if (!deleted.has(s.id) && !pendingStaffDeletes.has(s.id)) mergedMap.set(s.id, s);
+    });
+
+    if (Array.isArray(sqlStaff)) {
+      sqlStaff.forEach(ss => {
+        if (!ss?.id || deleted.has(ss.id) || pendingStaffDeletes.has(ss.id)) return;
+        mergedMap.set(ss.id, pickNewerStaff(mergedMap.get(ss.id), ss));
       });
     }
 
-    snapshot.forEach(docSnap => {
-      if (deleted.has(docSnap.id) || pendingStaffDeletes.has(docSnap.id)) return;
-      const fStaff = { id: docSnap.id, ...docSnap.data() } as StaffMember;
-      mergedMap.set(fStaff.id, pickNewerStaff(mergedMap.get(fStaff.id), fStaff));
-    });
+    if (snapshot) {
+      snapshot.forEach(docSnap => {
+        if (deleted.has(docSnap.id) || pendingStaffDeletes.has(docSnap.id)) return;
+        const fStaff = { id: docSnap.id, ...docSnap.data() } as StaffMember;
+        mergedMap.set(fStaff.id, pickNewerStaff(mergedMap.get(fStaff.id), fStaff));
+      });
+    }
 
     pendingStaffSaves.forEach((pStaff, id) => {
       if (!deleted.has(id) && !pendingStaffDeletes.has(id)) {
@@ -1260,7 +1669,6 @@ export async function fetchStaffMembers(forceServer = false): Promise<StaffMembe
     }
   } catch (error) {
     console.warn('Fallback to cached staff roster:', error);
-    const deleted = getTombstoneSet(DELETED_STAFF_KEY);
     readLocalStaffList().forEach(s => {
       if (!deleted.has(s.id) && !pendingStaffDeletes.has(s.id)) mergedMap.set(s.id, s);
     });
@@ -1319,6 +1727,12 @@ export async function saveStaffMember(staff: StaffMember): Promise<StaffMember> 
   // 2. Broadcast real-time update immediately across portals & tabs
   broadcastEntitySync('staffUpdated', 'STAFF_UPDATED', { staff: cleanStaff, staffId: cleanStaff.id });
 
+  void savePortalEntitiesToCloudSql(
+    'staff',
+    [cleanStaff as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
   // 3. Persist to Firestore cleanly and clear tombstone if any
   const writePromise = Promise.all([
     setDoc(doc(db, 'teachers', cleanStaff.id), cleanStaff, { merge: true }),
@@ -1348,6 +1762,8 @@ export async function deleteStaffMember(staffId: string): Promise<void> {
 
   invalidateCollectionCache('teachers');
   broadcastEntitySync('staffUpdated', 'STAFF_UPDATED', { staffId, deleted: true });
+
+  void deletePortalEntityInCloudSql('staff', staffId, getFirebaseIdToken).catch(() => false);
 
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'teachers', staffId)),
@@ -1398,10 +1814,9 @@ export function subscribeStaffMembers(callback: (staff: StaffMember[]) => void):
 
   const releaseSyncState = retainSyncStateListener();
 
-  let unsubFirestore: (() => void) | null = null;
-  try {
-    unsubFirestore = onSnapshot(
-      collection(db, 'teachers'),
+  const unsubFirestore = attachGuardedSnapshot(() =>
+    onSnapshot(
+      query(collection(db, 'teachers'), limit(500)),
       { includeMetadataChanges: true },
       snapshot => {
         hasAnyRemote = true;
@@ -1416,12 +1831,11 @@ export function subscribeStaffMembers(callback: (staff: StaffMember[]) => void):
         emitMerged();
       },
       err => {
+        reportFirestoreQuotaIfNeeded(err);
         console.warn('Staff snapshot listener fallback:', err);
       }
-    );
-  } catch (err) {
-    console.warn('Unable to attach staff snapshot:', err);
-  }
+    )
+  );
 
   const onSync = () => emitMerged();
   if (typeof window !== 'undefined') {
@@ -1484,24 +1898,49 @@ export async function authenticateStaffWithCredentials(
   } catch {}
 
   // 2. Query Firestore to get latest profile, password & assigned subjects
-  try {
-    const qCode = query(collection(db, path), where('uniqueId', '==', cleanUpper));
-    const snapCode = await getDocs(qCode);
-    if (!snapCode.empty) {
-      const docSnap = snapCode.docs[0];
-      const remote = { ...(docSnap.data() as StaffMember), id: docSnap.id };
-      matchedStaff = pickNewerStaff(matchedStaff || undefined, remote);
-    } else {
-      const qEmail = query(collection(db, path), where('email', '==', cleanLower));
-      const snapEmail = await getDocs(qEmail);
-      if (!snapEmail.empty) {
-        const docSnap = snapEmail.docs[0];
+  if (!isFirestoreQuotaExhausted()) {
+    try {
+      const qCode = query(collection(db, path), where('uniqueId', '==', cleanUpper));
+      const snapCode = await getDocs(qCode);
+      if (!snapCode.empty) {
+        const docSnap = snapCode.docs[0];
         const remote = { ...(docSnap.data() as StaffMember), id: docSnap.id };
         matchedStaff = pickNewerStaff(matchedStaff || undefined, remote);
+      } else {
+        const qEmail = query(collection(db, path), where('email', '==', cleanLower));
+        const snapEmail = await getDocs(qEmail);
+        if (!snapEmail.empty) {
+          const docSnap = snapEmail.docs[0];
+          const remote = { ...(docSnap.data() as StaffMember), id: docSnap.id };
+          matchedStaff = pickNewerStaff(matchedStaff || undefined, remote);
+        }
       }
+    } catch (err) {
+      reportFirestoreQuotaIfNeeded(err);
+      console.warn('Teacher lookup from Firestore failed, checking Cloud SQL & local staff:', err);
     }
-  } catch (err) {
-    console.warn('Teacher lookup from Firestore failed, checking local default staff:', err);
+  }
+
+  // 2b. Authoritative Cloud SQL lookup / verification when not yet matched locally or via Firestore
+  let sqlStaffVerified = false;
+  if (!matchedStaff) {
+    const sqlLogin = await loginPortalToCloudSql(
+      { role: 'teacher', identifier: trimmed, password: providedPassword },
+      getFirebaseIdToken
+    );
+    if (sqlLogin.requiresPassword) {
+      return {
+        success: false,
+        requiresPassword: true,
+        error: providedPassword
+          ? (sqlLogin.error || 'Incorrect security password. Please re-enter your password.')
+          : 'Please enter your account password to verify your login.'
+      };
+    }
+    if (sqlLogin.ok && sqlLogin.staff) {
+      matchedStaff = sqlLogin.staff;
+      sqlStaffVerified = true;
+    }
   }
 
   // 3. Fallback to default staff roster (only if not deleted and not bootstrapped)
@@ -1552,7 +1991,7 @@ export async function authenticateStaffWithCredentials(
   }
 
   // Password verification (supports salted hash + auto-upgrades legacy plaintext):
-  if (matchedStaff.password && matchedStaff.password.trim().length > 0) {
+  if (matchedStaff.password && matchedStaff.password.trim().length > 0 && !sqlStaffVerified) {
     if (!providedPassword || providedPassword.trim().length === 0) {
       return {
         success: false,
@@ -1562,24 +2001,35 @@ export async function authenticateStaffWithCredentials(
     }
     const check = await verifySecret(providedPassword.trim(), matchedStaff.password);
     if (!check.valid) {
-      const attempt = recordFailedLoginAttempt(rateKey);
-      void recordSecurityAuditLog({
-        actorId: matchedStaff.uniqueId || matchedStaff.id,
-        actorName: matchedStaff.fullName,
-        actorRole: 'teacher',
-        action: 'Teacher Password Mismatch',
-        category: 'auth',
-        severity: attempt.locked ? 'critical' : 'warning',
-        targetLabel: matchedStaff.uniqueId,
-        details: `Failed password attempt #${attempt.failures} on faculty account ${matchedStaff.fullName}.`
-      });
-      return {
-        success: false,
-        requiresPassword: true,
-        error: attempt.locked
-          ? `Too many incorrect attempts. Sign-in temporarily locked for ${attempt.remainingSeconds} seconds.`
-          : 'Incorrect security password. Please re-enter your password.'
-      };
+      // Fallback: check Cloud SQL in case password was updated from another device
+      const sqlRetry = await loginPortalToCloudSql(
+        { role: 'teacher', identifier: trimmed, password: providedPassword },
+        getFirebaseIdToken
+      );
+      if (sqlRetry.ok && sqlRetry.staff) {
+        const migratedHash = await hashSecret(providedPassword.trim());
+        matchedStaff = { ...matchedStaff, ...sqlRetry.staff, password: migratedHash };
+        sqlStaffVerified = true;
+      } else {
+        const attempt = recordFailedLoginAttempt(rateKey);
+        void recordSecurityAuditLog({
+          actorId: matchedStaff.uniqueId || matchedStaff.id,
+          actorName: matchedStaff.fullName,
+          actorRole: 'teacher',
+          action: 'Teacher Password Mismatch',
+          category: 'auth',
+          severity: attempt.locked ? 'critical' : 'warning',
+          targetLabel: matchedStaff.uniqueId,
+          details: `Failed password attempt #${attempt.failures} on faculty account ${matchedStaff.fullName}.`
+        });
+        return {
+          success: false,
+          requiresPassword: true,
+          error: attempt.locked
+            ? `Too many incorrect attempts. Sign-in temporarily locked for ${attempt.remainingSeconds} seconds.`
+            : 'Incorrect security password. Please re-enter your password.'
+        };
+      }
     }
     clearLoginRateLimit(rateKey);
     if (check.needsMigration) {
@@ -1587,6 +2037,13 @@ export async function authenticateStaffWithCredentials(
       updateTeacherProfile(matchedStaff.id, { password: migrated }).catch(() => {});
       matchedStaff = { ...matchedStaff, password: migrated };
     }
+    if (!sqlStaffVerified) {
+      await loginPortalToCloudSql(
+        { role: 'teacher', identifier: trimmed, password: providedPassword },
+        getFirebaseIdToken
+      );
+    }
+    void syncDeviceSnapshotToCloudSql('teacher');
     void recordSecurityAuditLog({
       actorId: matchedStaff.uniqueId || matchedStaff.id,
       actorName: matchedStaff.fullName,
@@ -1601,6 +2058,13 @@ export async function authenticateStaffWithCredentials(
   }
 
   clearLoginRateLimit(rateKey);
+  if (!sqlStaffVerified) {
+    await loginPortalToCloudSql(
+      { role: 'teacher', identifier: trimmed, password: providedPassword },
+      getFirebaseIdToken
+    );
+  }
+  void syncDeviceSnapshotToCloudSql('teacher');
   void recordSecurityAuditLog({
     actorId: matchedStaff.uniqueId || matchedStaff.id,
     actorName: matchedStaff.fullName,
@@ -1616,7 +2080,7 @@ export async function authenticateStaffWithCredentials(
   return {
     success: true,
     staff: matchedStaff,
-    isFirstTime: true
+    isFirstTime: !sqlStaffVerified
   };
 }
 
@@ -1633,19 +2097,25 @@ export async function signInTeacherWithGoogle(): Promise<StaffAuthResult> {
       };
     }
 
-    const qEmail = query(collection(db, 'teachers'), where('email', '==', email));
-    const snap = await getDocsServerWithFallback(qEmail, 3000).catch(() => getDocs(qEmail));
+    await loginPortalToCloudSql({ role: 'teacher', identifier: email }, getFirebaseIdToken);
+
     let matched: StaffMember | null = null;
-    if (!snap.empty) {
-      const d = snap.docs[0];
-      matched = { ...(d.data() as StaffMember), id: d.id };
-    } else {
+    if (!isFirestoreQuotaExhausted()) {
+      const qEmail = query(collection(db, 'teachers'), where('email', '==', email));
+      const snap = await getDocsServerWithFallback(qEmail, 3000).catch(() => getDocs(qEmail).catch(() => null));
+      if (snap && !snap.empty) {
+        const d = snap.docs[0];
+        matched = { ...(d.data() as StaffMember), id: d.id };
+      }
+    }
+    if (!matched) {
       const staff = await fetchStaffMembers();
       matched = staff.find(s => s.email.trim().toLowerCase() === email) || null;
     }
 
     if (!matched) {
       await fbSignOut(auth).catch(() => {});
+      clearCloudSqlPortalSession();
       return {
         success: false,
         error: `Google account "${email}" is not linked to any active Faculty Staff profile.`
@@ -1654,6 +2124,7 @@ export async function signInTeacherWithGoogle(): Promise<StaffAuthResult> {
 
     if (matched.status !== 'active') {
       await fbSignOut(auth).catch(() => {});
+      clearCloudSqlPortalSession();
       return {
         success: false,
         error: `Faculty account "${matched.fullName}" is currently marked as ${matched.status}.`
@@ -1661,6 +2132,7 @@ export async function signInTeacherWithGoogle(): Promise<StaffAuthResult> {
     }
 
     clearLoginRateLimit(`teacher:${email}`);
+    void syncDeviceSnapshotToCloudSql('teacher');
     void recordSecurityAuditLog({
       actorId: matched.uniqueId || matched.id,
       actorName: matched.fullName,
@@ -1734,6 +2206,12 @@ export async function updateTeacherProfile(staffId: string, updates: Partial<Sta
   // 2. Broadcast immediately across all portals & tabs
   broadcastEntitySync('staffUpdated', 'STAFF_UPDATED', { staff: mergedStaff, staffId });
 
+  void savePortalEntitiesToCloudSql(
+    'staff',
+    [mergedStaff as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
   // 3. Persist to Firestore
   const writePromise = setDoc(doc(db, 'teachers', staffId), cleanUpdates, { merge: true }).then(() => {
     const curr = pendingStaffSaves.get(staffId);
@@ -1747,6 +2225,7 @@ export async function updateTeacherProfile(staffId: string, updates: Partial<Sta
 }
 
 export async function logoutTeacher(): Promise<void> {
+  clearCloudSqlPortalSession();
   try {
     await fbSignOut(auth);
   } catch (e) {
@@ -1781,14 +2260,15 @@ function writeLocalClassesList(list: SchoolClass[]) {
 export async function fetchSchoolClasses(forceServer = false): Promise<SchoolClass[]> {
   const path = 'classes';
   const mergedMap = new Map<string, SchoolClass>();
+  const deleted = getTombstoneSet(DELETED_CLASSES_KEY);
 
   try {
-    const [, snapshot] = await Promise.all([
+    const [, snapshot, sqlClasses] = await Promise.all([
       fetchCloudSyncState(forceServer).catch(() => null),
-      fetchCollectionAuthoritative(path, forceServer)
+      isFirestoreQuotaExhausted() ? Promise.resolve(null) : fetchCollectionAuthoritative(path, forceServer).catch(() => null),
+      fetchPortalEntitiesFromCloudSql<SchoolClass>('classes', getFirebaseIdToken).catch(() => null)
     ]);
-    const deleted = getTombstoneSet(DELETED_CLASSES_KEY);
-    const isAuthoritative = !snapshot.metadata.fromCache;
+    const isAuthoritative = Boolean(snapshot && !snapshot.metadata.fromCache) || Array.isArray(sqlClasses);
 
     if (!isAuthoritative) {
       readLocalClassesList().forEach(c => {
@@ -1796,11 +2276,20 @@ export async function fetchSchoolClasses(forceServer = false): Promise<SchoolCla
       });
     }
 
-    snapshot.forEach(docSnap => {
-      if (deleted.has(docSnap.id) || pendingClassDeletes.has(docSnap.id)) return;
-      const fc = { id: docSnap.id, ...docSnap.data() } as SchoolClass;
-      mergedMap.set(fc.id, { ...(mergedMap.get(fc.id) || {}), ...fc });
-    });
+    if (Array.isArray(sqlClasses)) {
+      sqlClasses.forEach(sc => {
+        if (!sc?.id || deleted.has(sc.id) || pendingClassDeletes.has(sc.id)) return;
+        mergedMap.set(sc.id, { ...(mergedMap.get(sc.id) || {}), ...sc });
+      });
+    }
+
+    if (snapshot) {
+      snapshot.forEach(docSnap => {
+        if (deleted.has(docSnap.id) || pendingClassDeletes.has(docSnap.id)) return;
+        const fc = { id: docSnap.id, ...docSnap.data() } as SchoolClass;
+        mergedMap.set(fc.id, { ...(mergedMap.get(fc.id) || {}), ...fc });
+      });
+    }
 
     pendingClassSaves.forEach((pc, id) => {
       if (!deleted.has(id) && !pendingClassDeletes.has(id)) mergedMap.set(id, pc);
@@ -1811,7 +2300,6 @@ export async function fetchSchoolClasses(forceServer = false): Promise<SchoolCla
     }
   } catch (error) {
     console.warn('Fallback to cached school classes:', error);
-    const deleted = getTombstoneSet(DELETED_CLASSES_KEY);
     readLocalClassesList().forEach(c => {
       if (!deleted.has(c.id) && !pendingClassDeletes.has(c.id)) mergedMap.set(c.id, c);
     });
@@ -1846,6 +2334,12 @@ export async function saveSchoolClass(c: SchoolClass): Promise<void> {
   invalidateCollectionCache('classes');
   broadcastEntitySync('classesUpdated', 'CLASSES_UPDATED', { classObj: cleanClass, classId: cleanClass.id });
 
+  void savePortalEntitiesToCloudSql(
+    'classes',
+    [cleanClass as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
   const writePromise = Promise.all([
     setDoc(doc(db, 'classes', cleanClass.id), cleanClass, { merge: true }),
     clearCloudDeletion('deletedClassIds', cleanClass.id)
@@ -1872,6 +2366,8 @@ export async function deleteSchoolClass(classId: string): Promise<void> {
 
   invalidateCollectionCache('classes');
   broadcastEntitySync('classesUpdated', 'CLASSES_UPDATED', { classId, deleted: true });
+
+  void deletePortalEntityInCloudSql('classes', classId, getFirebaseIdToken).catch(() => false);
 
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'classes', classId)),
@@ -1914,10 +2410,9 @@ export function subscribeSchoolClasses(callback: (classes: SchoolClass[]) => voi
   emitMerged();
   const releaseSyncState = retainSyncStateListener();
 
-  let unsubFirestore: (() => void) | null = null;
-  try {
-    unsubFirestore = onSnapshot(
-      collection(db, 'classes'),
+  const unsubFirestore = attachGuardedSnapshot(() =>
+    onSnapshot(
+      query(collection(db, 'classes'), limit(200)),
       { includeMetadataChanges: true },
       snapshot => {
         hasAnyRemote = true;
@@ -1932,10 +2427,11 @@ export function subscribeSchoolClasses(callback: (classes: SchoolClass[]) => voi
         emitMerged();
       },
       err => {
+        reportFirestoreQuotaIfNeeded(err);
         console.warn('Classes snapshot fallback:', err);
       }
-    );
-  } catch {}
+    )
+  );
 
   const onSync = () => emitMerged();
   if (typeof window !== 'undefined') {
@@ -1988,14 +2484,15 @@ function writeLocalSubjectsList(list: Subject[]) {
 export async function fetchSubjects(forceServer = false): Promise<Subject[]> {
   const path = 'subjects';
   const mergedMap = new Map<string, Subject>();
+  const deleted = getTombstoneSet(DELETED_SUBJECTS_KEY);
 
   try {
-    const [, snapshot] = await Promise.all([
+    const [, snapshot, sqlSubjects] = await Promise.all([
       fetchCloudSyncState(forceServer).catch(() => null),
-      fetchCollectionAuthoritative(path, forceServer)
+      isFirestoreQuotaExhausted() ? Promise.resolve(null) : fetchCollectionAuthoritative(path, forceServer).catch(() => null),
+      fetchPortalEntitiesFromCloudSql<Subject>('subjects', getFirebaseIdToken).catch(() => null)
     ]);
-    const deleted = getTombstoneSet(DELETED_SUBJECTS_KEY);
-    const isAuthoritative = !snapshot.metadata.fromCache;
+    const isAuthoritative = Boolean(snapshot && !snapshot.metadata.fromCache) || Array.isArray(sqlSubjects);
 
     if (!isAuthoritative) {
       readLocalSubjectsList().forEach(s => {
@@ -2003,11 +2500,20 @@ export async function fetchSubjects(forceServer = false): Promise<Subject[]> {
       });
     }
 
-    snapshot.forEach(docSnap => {
-      if (deleted.has(docSnap.id) || pendingSubjectDeletes.has(docSnap.id)) return;
-      const fs = { id: docSnap.id, ...docSnap.data() } as Subject;
-      mergedMap.set(fs.id, { ...(mergedMap.get(fs.id) || {}), ...fs });
-    });
+    if (Array.isArray(sqlSubjects)) {
+      sqlSubjects.forEach(ss => {
+        if (!ss?.id || deleted.has(ss.id) || pendingSubjectDeletes.has(ss.id)) return;
+        mergedMap.set(ss.id, { ...(mergedMap.get(ss.id) || {}), ...ss });
+      });
+    }
+
+    if (snapshot) {
+      snapshot.forEach(docSnap => {
+        if (deleted.has(docSnap.id) || pendingSubjectDeletes.has(docSnap.id)) return;
+        const fs = { id: docSnap.id, ...docSnap.data() } as Subject;
+        mergedMap.set(fs.id, { ...(mergedMap.get(fs.id) || {}), ...fs });
+      });
+    }
 
     pendingSubjectSaves.forEach((ps, id) => {
       if (!deleted.has(id) && !pendingSubjectDeletes.has(id)) mergedMap.set(id, ps);
@@ -2018,7 +2524,6 @@ export async function fetchSubjects(forceServer = false): Promise<Subject[]> {
     }
   } catch (error) {
     console.warn('Fallback to cached subjects:', error);
-    const deleted = getTombstoneSet(DELETED_SUBJECTS_KEY);
     readLocalSubjectsList().forEach(s => {
       if (!deleted.has(s.id) && !pendingSubjectDeletes.has(s.id)) mergedMap.set(s.id, s);
     });
@@ -2053,6 +2558,12 @@ export async function saveSubject(sub: Subject): Promise<void> {
   invalidateCollectionCache('subjects');
   broadcastEntitySync('subjectsUpdated', 'SUBJECTS_UPDATED', { subject: cleanSub, subjectId: cleanSub.id });
 
+  void savePortalEntitiesToCloudSql(
+    'subjects',
+    [cleanSub as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
   const writePromise = Promise.all([
     setDoc(doc(db, 'subjects', cleanSub.id), cleanSub, { merge: true }),
     clearCloudDeletion('deletedSubjectIds', cleanSub.id)
@@ -2079,6 +2590,8 @@ export async function deleteSubject(subjectId: string): Promise<void> {
 
   invalidateCollectionCache('subjects');
   broadcastEntitySync('subjectsUpdated', 'SUBJECTS_UPDATED', { subjectId, deleted: true });
+
+  void deletePortalEntityInCloudSql('subjects', subjectId, getFirebaseIdToken).catch(() => false);
 
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'subjects', subjectId)),
@@ -2121,10 +2634,9 @@ export function subscribeSubjects(callback: (subjects: Subject[]) => void): () =
   emitMerged();
   const releaseSyncState = retainSyncStateListener();
 
-  let unsubFirestore: (() => void) | null = null;
-  try {
-    unsubFirestore = onSnapshot(
-      collection(db, 'subjects'),
+  const unsubFirestore = attachGuardedSnapshot(() =>
+    onSnapshot(
+      query(collection(db, 'subjects'), limit(250)),
       { includeMetadataChanges: true },
       snapshot => {
         hasAnyRemote = true;
@@ -2139,10 +2651,11 @@ export function subscribeSubjects(callback: (subjects: Subject[]) => void): () =
         emitMerged();
       },
       err => {
+        reportFirestoreQuotaIfNeeded(err);
         console.warn('Subjects snapshot fallback:', err);
       }
-    );
-  } catch {}
+    )
+  );
 
   const onSync = () => emitMerged();
   if (typeof window !== 'undefined') {
@@ -2218,12 +2731,22 @@ export async function fetchSchoolSettings(forceServer = false): Promise<SchoolSe
   const promise = (async () => {
     try {
       const ref = doc(db, 'settings', 'school');
-      const snap = forceServer
-        ? await getDocServerWithFallback(ref, 3500)
-        : await getDoc(ref);
+      const [snap, sqlSettings] = await Promise.all([
+        isFirestoreQuotaExhausted()
+          ? Promise.resolve(null)
+          : (forceServer ? getDocServerWithFallback(ref, 3500) : getDoc(ref)).catch(() => null),
+        fetchPortalEntitiesFromCloudSql<SchoolSettings & { id?: string }>('settings', getFirebaseIdToken).catch(() => null)
+      ]);
 
-      if (snap.exists()) {
-        const data = snap.data() as SchoolSettings;
+      const sqlRecord = Array.isArray(sqlSettings)
+        ? (sqlSettings.find(s => s.id === 'school') || sqlSettings[0])
+        : null;
+
+      if ((snap && snap.exists()) || sqlRecord) {
+        const fbData = snap && snap.exists() ? (snap.data() as SchoolSettings) : undefined;
+        const fbTs = fbData ? new Date(fbData.updatedAt || 0).getTime() || 0 : 0;
+        const sqlTs = sqlRecord ? new Date(sqlRecord.updatedAt || 0).getTime() || 0 : 0;
+        const data = (sqlTs >= fbTs && sqlRecord ? sqlRecord : fbData) as SchoolSettings;
         if (!data.schoolName || data.schoolName === 'PRIME EDUTECH') {
           const merged = normalizeSchoolSettingsData({
             ...data,
@@ -2303,6 +2826,12 @@ export async function saveSchoolSettings(settings: SchoolSettings): Promise<void
 
   broadcastEntitySync('schoolSettingsUpdated', 'SCHOOL_SETTINGS_UPDATED', cleanSettings);
 
+  void savePortalEntitiesToCloudSql(
+    'settings',
+    [{ id: 'school', ...(cleanSettings as unknown as Record<string, unknown>) }],
+    getFirebaseIdToken
+  ).catch(() => false);
+
   const writePromise = setDoc(doc(db, 'settings', 'school'), cleanSettings, { merge: true }).then(() => {
     if (pendingSchoolSettingsSave?.updatedAt === cleanSettings.updatedAt) {
       pendingSchoolSettingsSave = null;
@@ -2328,11 +2857,10 @@ export function subscribeSchoolSettings(callback: (settings: SchoolSettings) => 
 
   emitLocal();
 
-  let unsubFirestore: (() => void) | null = null;
-  try {
-    unsubFirestore = onSnapshot(
+  const unsubFirestore = attachGuardedSnapshot(() =>
+    onSnapshot(
       doc(db, 'settings', 'school'),
-      { includeMetadataChanges: true },
+      { includeMetadataChanges: false },
       snap => {
         if (!snap.exists()) return;
         const remote = normalizeSchoolSettingsData(snap.data() as SchoolSettings);
@@ -2349,10 +2877,11 @@ export function subscribeSchoolSettings(callback: (settings: SchoolSettings) => 
         callback(current);
       },
       err => {
+        reportFirestoreQuotaIfNeeded(err);
         console.warn('School settings snapshot fallback:', err);
       }
-    );
-  } catch {}
+    )
+  );
 
   const onSync = () => emitLocal();
   if (typeof window !== 'undefined') {
@@ -2369,7 +2898,7 @@ export function subscribeSchoolSettings(callback: (settings: SchoolSettings) => 
   } catch {}
 
   return () => {
-    if (unsubFirestore) unsubFirestore();
+    unsubFirestore();
     if (typeof window !== 'undefined') {
       window.removeEventListener('schoolSettingsUpdated', onSync);
       window.removeEventListener('storage', onSync);
@@ -2439,15 +2968,16 @@ export async function fetchExaminations(
   forceServer = false
 ): Promise<Examination[]> {
   const path = 'examinations';
+  const latestDeleted = getDeletedExamIds();
+  const mergedMap: Record<string, Examination> = {};
 
   try {
-    const [, snapshot] = await Promise.all([
+    const [, snapshot, sqlExams] = await Promise.all([
       fetchCloudSyncState(forceServer).catch(() => null),
-      fetchCollectionAuthoritative(path, forceServer)
+      isFirestoreQuotaExhausted() ? Promise.resolve(null) : fetchCollectionAuthoritative(path, forceServer).catch(() => null),
+      fetchPortalEntitiesFromCloudSql<Examination>('examinations', getFirebaseIdToken).catch(() => null)
     ]);
-    const isAuthoritative = !snapshot.metadata.fromCache;
-    const latestDeleted = getDeletedExamIds();
-    const mergedMap: Record<string, Examination> = {};
+    const isAuthoritative = Boolean(snapshot && !snapshot.metadata.fromCache) || Array.isArray(sqlExams);
 
     if (!isAuthoritative) {
       readLocalExaminations().forEach(e => {
@@ -2457,12 +2987,22 @@ export async function fetchExaminations(
       });
     }
 
-    snapshot.forEach(docSnap => {
-      if (!latestDeleted.has(docSnap.id) && !pendingExamDeletes.has(docSnap.id)) {
-        const remoteExam = { id: docSnap.id, ...docSnap.data() } as Examination;
-        mergedMap[docSnap.id] = pickNewerExam(mergedMap[docSnap.id], remoteExam);
-      }
-    });
+    if (Array.isArray(sqlExams)) {
+      sqlExams.forEach(se => {
+        if (se?.id && !latestDeleted.has(se.id) && !pendingExamDeletes.has(se.id)) {
+          mergedMap[se.id] = pickNewerExam(mergedMap[se.id], se);
+        }
+      });
+    }
+
+    if (snapshot) {
+      snapshot.forEach(docSnap => {
+        if (!latestDeleted.has(docSnap.id) && !pendingExamDeletes.has(docSnap.id)) {
+          const remoteExam = { id: docSnap.id, ...docSnap.data() } as Examination;
+          mergedMap[docSnap.id] = pickNewerExam(mergedMap[docSnap.id], remoteExam);
+        }
+      });
+    }
 
     pendingExamSaves.forEach((pExam, id) => {
       if (!latestDeleted.has(id) && !pendingExamDeletes.has(id)) {
@@ -2556,10 +3096,9 @@ export function subscribeExaminations(
   const releaseSyncState = retainSyncStateListener();
 
   let syncedStateOnCache = false;
-  let unsubFirestore: (() => void) | null = null;
-  try {
-    unsubFirestore = onSnapshot(
-      collection(db, 'examinations'),
+  const unsubFirestore = attachGuardedSnapshot(() =>
+    onSnapshot(
+      query(collection(db, 'examinations'), limit(500)),
       { includeMetadataChanges: true },
       snapshot => {
         hasAnyRemote = true;
@@ -2580,12 +3119,11 @@ export function subscribeExaminations(
         emitMerged();
       },
       err => {
+        reportFirestoreQuotaIfNeeded(err);
         console.warn('Examinations real-time listener fallback:', err);
       }
-    );
-  } catch (err) {
-    console.warn('Unable to attach examinations snapshot:', err);
-  }
+    )
+  );
 
   const onSync = () => emitMerged();
   if (typeof window !== 'undefined') {
@@ -2679,6 +3217,12 @@ export async function saveExamination(exam: Examination): Promise<void> {
   // 2. Broadcast immediately to student portals and all browser tabs
   broadcastExamSync('EXAM_SAVED', { examId: cleanExam.id, status: cleanExam.status });
 
+  void savePortalEntitiesToCloudSql(
+    'examinations',
+    [cleanExam as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
   // 3. Sync directly to Firestore and remove any cloud deletion tombstone
   const path = `examinations/${cleanExam.id}`;
   const writePromise = Promise.all([
@@ -2723,6 +3267,8 @@ export async function deleteExamination(examId: string): Promise<void> {
   invalidateCollectionCache('examinations');
   broadcastExamSync('EXAM_DELETED', { examId });
 
+  void deletePortalEntityInCloudSql('examinations', examId, getFirebaseIdToken).catch(() => false);
+
   const path = `examinations/${examId}`;
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'examinations', examId)),
@@ -2758,6 +3304,10 @@ export async function deleteExaminationsBatch(examIds: string[]): Promise<void> 
   // Broadcast mass deletion immediately
   invalidateCollectionCache('examinations');
   broadcastExamSync('EXAMS_BATCH_DELETED', { examIds });
+
+  examIds.forEach(id => {
+    void deletePortalEntityInCloudSql('examinations', id, getFirebaseIdToken).catch(() => false);
+  });
 
   const delPromise = Promise.all([
     ...examIds.map(async (id) => {
@@ -2858,8 +3408,7 @@ export async function fetchStudentAttempts(studentId: string): Promise<ExamAttem
 
   try {
     const q = query(collection(db, 'attempts'), where('studentId', '==', studentId));
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-    const snap = isOnline ? await getDocsFromServer(q).catch(() => getDocs(q)) : await getDocs(q);
+    const snap = await getDocsServerWithFallback(q, 3500).catch(() => getDocs(q));
     snap.forEach(d => {
       const data = { id: d.id, ...d.data() } as ExamAttempt;
       map.set(d.id, data);
@@ -3374,7 +3923,12 @@ function readLocalChannelMessages(channelId: string): ChatMessage[] {
 
 function writeLocalChannelMessages(channelId: string, msgs: ChatMessage[]) {
   try {
-    localStorage.setItem(`prime_cbt_chat_${channelId}`, JSON.stringify(msgs));
+    void idbSet(`prime_cbt_chat_${channelId}`, msgs.slice(0, 250));
+    safeLocalStorageSet(
+      `prime_cbt_chat_${channelId}`,
+      JSON.stringify(compactMessagesForLocalStorage(msgs, 50)),
+      'normal'
+    );
   } catch {}
 }
 
@@ -3391,7 +3945,7 @@ function mergeSortedMessages(a: ChatMessage[], b: ChatMessage[], descending = fa
 export async function fetchChatMessages(channelId: string): Promise<ChatMessage[]> {
   const cached = readLocalChannelMessages(channelId);
   try {
-    const q = query(collection(db, 'chat_messages'), where('channelId', '==', channelId));
+    const q = query(collection(db, 'chat_messages'), where('channelId', '==', channelId), limit(150));
     const snapshot = await getDocs(q);
     if (!snapshot.empty) {
       const msgs: ChatMessage[] = [];
@@ -3403,6 +3957,7 @@ export async function fetchChatMessages(channelId: string): Promise<ChatMessage[
       return sorted;
     }
   } catch (e) {
+    reportFirestoreQuotaIfNeeded(e);
     console.warn('Chat fetch fallback:', e);
   }
   return cached;
@@ -3415,10 +3970,9 @@ export function subscribeChatMessages(
   // Emit cached immediately for instant zero-lag WhatsApp UI
   onUpdate(readLocalChannelMessages(channelId));
 
-  let unsubFirestore = () => {};
-  try {
-    const q = query(collection(db, 'chat_messages'), where('channelId', '==', channelId));
-    unsubFirestore = onSnapshot(
+  const q = query(collection(db, 'chat_messages'), where('channelId', '==', channelId), limit(150));
+  const unsubFirestore = attachGuardedSnapshot(() =>
+    onSnapshot(
       q,
       (snapshot) => {
         const remote: ChatMessage[] = [];
@@ -3430,12 +3984,11 @@ export function subscribeChatMessages(
         onUpdate(merged);
       },
       (err) => {
+        reportFirestoreQuotaIfNeeded(err);
         console.warn('Real-time channel subscription fallback:', err);
       }
-    );
-  } catch (e) {
-    console.warn('Unable to attach channel snapshot:', e);
-  }
+    )
+  );
 
   const handleLocalSync = () => {
     onUpdate(readLocalChannelMessages(channelId));
@@ -3480,28 +4033,29 @@ export function subscribeAllChatMessages(
 
   onUpdate(readMaster());
 
-  let unsubFirestore = () => {};
-  try {
-    unsubFirestore = onSnapshot(
-      collection(db, 'chat_messages'),
+  const unsubFirestore = attachGuardedSnapshot(() =>
+    onSnapshot(
+      query(collection(db, 'chat_messages'), limit(80)),
       (snapshot) => {
         const remote: ChatMessage[] = [];
         snapshot.forEach(docSnap => {
           remote.push({ id: docSnap.id, ...docSnap.data() } as ChatMessage);
         });
-        const merged = mergeSortedMessages(readMaster(), remote, true).slice(0, 1000);
-        try {
-          localStorage.setItem('prime_cbt_all_campus_chats', JSON.stringify(merged));
-        } catch {}
+        const merged = mergeSortedMessages(readMaster(), remote, true).slice(0, 250);
+        void idbSet('prime_cbt_all_campus_chats', merged);
+        safeLocalStorageSet(
+          'prime_cbt_all_campus_chats',
+          JSON.stringify(compactMessagesForLocalStorage(merged, 60)),
+          'normal'
+        );
         onUpdate(merged);
       },
       (err) => {
+        reportFirestoreQuotaIfNeeded(err);
         console.warn('Master chat subscription fallback:', err);
       }
-    );
-  } catch (e) {
-    console.warn('Unable to attach master chat snapshot:', e);
-  }
+    )
+  );
 
   const handleLocalSync = () => {
     onUpdate(readMaster());
@@ -3822,10 +4376,9 @@ export function subscribeChatPresence(
 
   onUpdate(readCache());
 
-  let unsubFirestore = () => {};
-  try {
-    unsubFirestore = onSnapshot(
-      collection(db, 'chat_presence'),
+  const unsubFirestore = attachGuardedSnapshot(() =>
+    onSnapshot(
+      query(collection(db, 'chat_presence'), limit(400)),
       (snapshot) => {
         const byUser: Record<string, ChatPresence> = {};
         const byDocId: Record<string, ChatPresence> = {};
@@ -3841,9 +4394,11 @@ export function subscribeChatPresence(
         } catch {}
         onUpdate(byUser);
       },
-      () => {}
-    );
-  } catch {}
+      (err) => {
+        reportFirestoreQuotaIfNeeded(err);
+      }
+    )
+  );
 
   let bc: BroadcastChannel | null = null;
   try {
@@ -3904,7 +4459,7 @@ export async function fetchAllChatMessagesForAdmin(): Promise<ChatMessage[]> {
   } catch {}
 
   try {
-    const snapshot = await getDocs(collection(db, 'chat_messages'));
+    const snapshot = await getDocs(query(collection(db, 'chat_messages'), limit(500)));
     if (!snapshot.empty) {
       const msgs: ChatMessage[] = [];
       snapshot.forEach(docSnap => {
@@ -3917,6 +4472,7 @@ export async function fetchAllChatMessagesForAdmin(): Promise<ChatMessage[]> {
       return sorted;
     }
   } catch (e) {
+    reportFirestoreQuotaIfNeeded(e);
     console.warn('Master chat fetch fallback:', e);
   }
 
@@ -4053,9 +4609,19 @@ const pickNewerStudent = (existing: Student | undefined, incoming: Student): Stu
   const tExisting = new Date(existing.updatedAt || existing.registeredAt || 0).getTime() || 0;
   const tIncoming = new Date(incoming.updatedAt || incoming.registeredAt || 0).getTime() || 0;
   if (tIncoming >= tExisting) {
-    return { ...existing, ...incoming };
+    return {
+      ...existing,
+      ...incoming,
+      password: incoming.password || existing.password,
+      parentPin: incoming.parentPin || existing.parentPin
+    };
   }
-  return { ...incoming, ...existing };
+  return {
+    ...incoming,
+    ...existing,
+    password: existing.password || incoming.password,
+    parentPin: existing.parentPin || incoming.parentPin
+  };
 };
 
 function readLocalStudentsList(): Student[] {
@@ -4075,51 +4641,61 @@ function readLocalStudentsList(): Student[] {
 
 function writeLocalStudentsList(list: Student[]) {
   try {
-    localStorage.setItem(SAVED_STUDENTS_KEY, JSON.stringify(list));
+    void idbSet(SAVED_STUDENTS_KEY, list);
+    safeLocalStorageSet(SAVED_STUDENTS_KEY, JSON.stringify(list), 'critical');
   } catch {}
 }
 
 export async function fetchStudents(classGrade?: string, forceServer = false): Promise<Student[]> {
   const path = 'students';
   const mergedMap = new Map<string, Student>();
+  const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
 
   try {
-    const queryPromise = classGrade
-      ? (forceServer
-          ? getDocsServerWithFallback(query(collection(db, path), where('classGrade', '==', classGrade)), 3500)
-          : getDocs(query(collection(db, path), where('classGrade', '==', classGrade))))
-      : fetchCollectionAuthoritative(path, forceServer);
+    const queryPromise = isFirestoreQuotaExhausted()
+      ? Promise.resolve(null)
+      : (classGrade
+          ? (forceServer
+              ? getDocsServerWithFallback(query(collection(db, path), where('classGrade', '==', classGrade)), 3500)
+              : getDocs(query(collection(db, path), where('classGrade', '==', classGrade))))
+          : fetchCollectionAuthoritative(path, forceServer)
+        ).catch(() => null);
 
-    const [, snapshot] = await Promise.all([
+    const [, snapshot, sqlStudents] = await Promise.all([
       fetchCloudSyncState(forceServer).catch(() => null),
-      queryPromise
+      queryPromise,
+      fetchPortalEntitiesFromCloudSql<Student>('students', getFirebaseIdToken).catch(() => null)
     ]);
 
-    const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
-    const isAuthoritative = !snapshot.metadata.fromCache;
+    const isAuthoritative = Boolean(snapshot && !snapshot.metadata.fromCache) || Array.isArray(sqlStudents);
 
-    if (!isAuthoritative) {
-      readLocalStudentsList().forEach(s => {
-        if (!deleted.has(s.id) && !pendingStudentDeletes.has(s.id)) mergedMap.set(s.id, s);
-      });
-    } else if (classGrade) {
-      readLocalStudentsList().forEach(s => {
-        if (s.classGrade !== classGrade && !deleted.has(s.id) && !pendingStudentDeletes.has(s.id)) {
-          mergedMap.set(s.id, s);
-        }
+    readLocalStudentsList().forEach(s => {
+      if (!deleted.has(s.id) && !pendingStudentDeletes.has(s.id)) mergedMap.set(s.id, s);
+    });
+
+    if (Array.isArray(sqlStudents)) {
+      sqlStudents.forEach(ss => {
+        if (!ss?.id || deleted.has(ss.id) || pendingStudentDeletes.has(ss.id)) return;
+        const accessCode =
+          ss.accessCode && ss.accessCode.trim() !== ''
+            ? ss.accessCode.trim().toUpperCase()
+            : deriveDeterministicStudentAccessCode(ss.id);
+        mergedMap.set(ss.id, pickNewerStudent(mergedMap.get(ss.id), { ...ss, accessCode }));
       });
     }
 
-    snapshot.forEach(docSnap => {
-      if (deleted.has(docSnap.id) || pendingStudentDeletes.has(docSnap.id)) return;
-      const data = docSnap.data() as Student;
-      const accessCode =
-        data.accessCode && data.accessCode.trim() !== ''
-          ? data.accessCode.trim().toUpperCase()
-          : deriveDeterministicStudentAccessCode(docSnap.id);
-      const fStu: Student = { ...data, id: docSnap.id, accessCode };
-      mergedMap.set(fStu.id, pickNewerStudent(mergedMap.get(fStu.id), fStu));
-    });
+    if (snapshot) {
+      snapshot.forEach(docSnap => {
+        if (deleted.has(docSnap.id) || pendingStudentDeletes.has(docSnap.id)) return;
+        const data = docSnap.data() as Student;
+        const accessCode =
+          data.accessCode && data.accessCode.trim() !== ''
+            ? data.accessCode.trim().toUpperCase()
+            : deriveDeterministicStudentAccessCode(docSnap.id);
+        const fStu: Student = { ...data, id: docSnap.id, accessCode };
+        mergedMap.set(fStu.id, pickNewerStudent(mergedMap.get(fStu.id), fStu));
+      });
+    }
 
     pendingStudentSaves.forEach((ps, id) => {
       if (!deleted.has(id) && !pendingStudentDeletes.has(id)) {
@@ -4132,7 +4708,6 @@ export async function fetchStudents(classGrade?: string, forceServer = false): P
     }
   } catch (error) {
     console.warn('Fallback to cached students directory:', error);
-    const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
     readLocalStudentsList().forEach(s => {
       if (!deleted.has(s.id) && !pendingStudentDeletes.has(s.id)) mergedMap.set(s.id, s);
     });
@@ -4220,6 +4795,12 @@ export async function saveStudent(student: Student): Promise<Student> {
   invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { student: cleanStudent, studentId: cleanStudent.id });
 
+  void savePortalEntitiesToCloudSql(
+    'students',
+    [cleanStudent as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
   const writePromise = Promise.all([
     setDoc(doc(db, 'students', cleanStudent.id), cleanStudent, { merge: true }),
     clearCloudDeletion('deletedStudentIds', cleanStudent.id)
@@ -4280,7 +4861,13 @@ export async function saveStudentsBatch(
   invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { count: cleanList.length });
 
-  let syncedToCloud = true;
+  const sqlBatchPromise = savePortalEntitiesToCloudSql(
+    'students',
+    cleanList as unknown as Array<{ id: string } & Record<string, unknown>>,
+    getFirebaseIdToken
+  ).catch(() => false);
+
+  let syncedToCloud = false;
   try {
     const commitBatch = async () => {
       const CHUNK_SIZE = 350;
@@ -4295,7 +4882,13 @@ export async function saveStudentsBatch(
       await clearCloudDeletionsBatch('deletedStudentIds', cleanList.map(s => s.id));
     };
 
-    await commitFirestoreFast(commitBatch(), OperationType.WRITE, 'students/batch', 15000);
+    const [, sqlOk] = await Promise.all([
+      isFirestoreQuotaExhausted()
+        ? Promise.resolve()
+        : commitFirestoreFast(commitBatch(), OperationType.WRITE, 'students/batch', 15000).catch(() => {}),
+      sqlBatchPromise
+    ]);
+    syncedToCloud = Boolean(sqlOk) || !isFirestoreQuotaExhausted();
     cleanList.forEach(s => {
       const curr = pendingStudentSaves.get(s.id);
       if (curr && curr.updatedAt === s.updatedAt) {
@@ -4304,7 +4897,7 @@ export async function saveStudentsBatch(
     });
   } catch (err) {
     console.warn('Batch student cloud write warning (saved locally):', err);
-    syncedToCloud = false;
+    syncedToCloud = await sqlBatchPromise;
   }
 
   return { savedCount: cleanList.length, syncedToCloud, students: cleanList };
@@ -4348,6 +4941,8 @@ export async function deleteStudent(studentId: string): Promise<void> {
 
   invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { studentId, deleted: true });
+
+  void deletePortalEntityInCloudSql('students', studentId, getFirebaseIdToken).catch(() => false);
 
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'students', studentId)),
@@ -4396,10 +4991,9 @@ export function subscribeStudents(callback: (students: Student[]) => void): () =
   emitMerged();
   const releaseSyncState = retainSyncStateListener();
 
-  let unsubFirestore: (() => void) | null = null;
-  try {
-    unsubFirestore = onSnapshot(
-      collection(db, 'students'),
+  const unsubFirestore = attachGuardedSnapshot(() =>
+    onSnapshot(
+      query(collection(db, 'students'), limit(2000)),
       { includeMetadataChanges: true },
       snapshot => {
         hasAnyRemote = true;
@@ -4422,10 +5016,11 @@ export function subscribeStudents(callback: (students: Student[]) => void): () =
         emitMerged();
       },
       err => {
+        reportFirestoreQuotaIfNeeded(err);
         console.warn('Students snapshot listener fallback:', err);
       }
-    );
-  } catch {}
+    )
+  );
 
   const onSync = () => emitMerged();
   if (typeof window !== 'undefined') {
@@ -4454,6 +5049,97 @@ export function subscribeStudents(callback: (students: Student[]) => void): () =
   };
 }
 
+// Single-document student listener for Student Portal session sync (1 doc read instead of full school roster)
+export function subscribeSingleStudent(
+  studentId: string,
+  callback: (student: Student | null) => void
+): () => void {
+  if (!studentId) {
+    callback(null);
+    return () => {};
+  }
+  const emitLocal = () => {
+    const localMatch = readLocalStudentsList().find(s => s.id === studentId) || null;
+    if (localMatch) callback(localMatch);
+  };
+  emitLocal();
+
+  const unsub = attachGuardedSnapshot(() =>
+    onSnapshot(
+      doc(db, 'students', studentId),
+      { includeMetadataChanges: false },
+      snap => {
+        if (!snap.exists()) return;
+        const data = snap.data() as Student;
+        const normalized: Student = {
+          ...data,
+          id: snap.id,
+          accessCode:
+            data.accessCode && data.accessCode.trim() !== ''
+              ? data.accessCode.trim().toUpperCase()
+              : deriveDeterministicStudentAccessCode(snap.id)
+        };
+        callback(normalized);
+      },
+      err => {
+        reportFirestoreQuotaIfNeeded(err);
+      }
+    )
+  );
+
+  const onSync = () => emitLocal();
+  if (typeof window !== 'undefined') {
+    window.addEventListener('studentsUpdated', onSync);
+  }
+  return () => {
+    if (unsub) unsub();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('studentsUpdated', onSync);
+    }
+  };
+}
+
+// Single-document teacher listener for Faculty Portal session sync
+export function subscribeSingleStaffMember(
+  staffId: string,
+  callback: (staff: StaffMember | null) => void
+): () => void {
+  if (!staffId) {
+    callback(null);
+    return () => {};
+  }
+  const emitLocal = () => {
+    const localMatch = readLocalStaffList().find(s => s.id === staffId) || null;
+    if (localMatch) callback(localMatch);
+  };
+  emitLocal();
+
+  const unsub = attachGuardedSnapshot(() =>
+    onSnapshot(
+      doc(db, 'teachers', staffId),
+      { includeMetadataChanges: false },
+      snap => {
+        if (!snap.exists()) return;
+        callback({ id: snap.id, ...snap.data() } as StaffMember);
+      },
+      err => {
+        reportFirestoreQuotaIfNeeded(err);
+      }
+    )
+  );
+
+  const onSync = () => emitLocal();
+  if (typeof window !== 'undefined') {
+    window.addEventListener('staffUpdated', onSync);
+  }
+  return () => {
+    if (unsub) unsub();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('staffUpdated', onSync);
+    }
+  };
+}
+
 // Student Authentication via Unique Passcode (e.g. PRM-4821)
 export async function authenticateStudentByCode(rawCode: string): Promise<Student | null> {
   const cleanCode = rawCode.trim().toUpperCase();
@@ -4461,12 +5147,9 @@ export async function authenticateStudentByCode(rawCode: string): Promise<Studen
 
   const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
   const path = 'students';
-  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
   try {
     const qCode = query(collection(db, path), where('accessCode', '==', cleanCode));
-    const snapCode = isOnline
-      ? await getDocsFromServer(qCode).catch(() => getDocs(qCode))
-      : await getDocs(qCode);
+    const snapCode = await getDocsServerWithFallback(qCode, 3500).catch(() => getDocs(qCode));
     if (!snapCode.empty) {
       for (const docSnap of snapCode.docs) {
         if (deleted.has(docSnap.id)) continue;
@@ -4478,9 +5161,7 @@ export async function authenticateStudentByCode(rawCode: string): Promise<Studen
     }
 
     const qAdm = query(collection(db, path), where('admissionNumber', '==', cleanCode));
-    const snapAdm = isOnline
-      ? await getDocsFromServer(qAdm).catch(() => getDocs(qAdm))
-      : await getDocs(qAdm);
+    const snapAdm = await getDocsServerWithFallback(qAdm, 3500).catch(() => getDocs(qAdm));
     if (!snapAdm.empty) {
       for (const docSnap of snapAdm.docs) {
         if (deleted.has(docSnap.id)) continue;
@@ -4515,12 +5196,9 @@ export async function authenticateStudent(
   const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
 
   const path = 'students';
-  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
   try {
     const q = query(collection(db, path), where('admissionNumber', '==', cleanAdm));
-    const snapshot = isOnline
-      ? await getDocsFromServer(q).catch(() => getDocs(q))
-      : await getDocs(q);
+    const snapshot = await getDocsServerWithFallback(q, 3500).catch(() => getDocs(q));
     if (!snapshot.empty) {
       for (const docSnap of snapshot.docs) {
         if (deleted.has(docSnap.id)) continue;
@@ -4555,6 +5233,13 @@ export async function authenticateStudent(
 // Asynchronously bootstrap school data ONCE on fresh database; never re-seeds deleted items
 export async function ensureInitialSchoolData(): Promise<void> {
   try {
+    if (
+      isFirestoreQuotaExhausted() ||
+      (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+      lastConnectionResult === false
+    ) {
+      return;
+    }
     if (isSchoolBootstrapped()) {
       void fetchCloudSyncState(false).catch(() => null);
       return;
@@ -4652,11 +5337,8 @@ export async function createExamAttempt(attempt: ExamAttempt): Promise<void> {
 
 export async function getExamAttempt(attemptId: string): Promise<ExamAttempt | null> {
   try {
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
     const docRef = doc(db, 'attempts', attemptId);
-    const snap = isOnline
-      ? await getDocFromServer(docRef).catch(() => getDoc(docRef))
-      : await getDoc(docRef);
+    const snap = await getDocServerWithFallback(docRef, 3500).catch(() => getDoc(docRef));
     if (snap.exists()) {
       const data = { id: snap.id, ...snap.data() } as ExamAttempt;
       try {
@@ -4728,12 +5410,11 @@ export function subscribeExamAttempts(
   examId?: string
 ): () => void {
   const colRef = examId
-    ? query(collection(db, 'attempts'), where('examId', '==', examId))
-    : collection(db, 'attempts');
+    ? query(collection(db, 'attempts'), where('examId', '==', examId), limit(500))
+    : query(collection(db, 'attempts'), limit(500));
 
-  let unsub: (() => void) | null = null;
-  try {
-    unsub = onSnapshot(
+  const unsub = attachGuardedSnapshot(() =>
+    onSnapshot(
       colRef,
       { includeMetadataChanges: true },
       snapshot => {
@@ -4747,16 +5428,35 @@ export function subscribeExamAttempts(
         callback(list);
       },
       err => {
+        reportFirestoreQuotaIfNeeded(err);
         console.warn('Live exam monitor snapshot warning:', err);
       }
-    );
-  } catch (err) {
-    console.warn('Live exam monitor subscription failed:', err);
-  }
+    )
+  );
 
   return () => {
     if (unsub) unsub();
   };
+}
+
+export function subscribeSingleExamAttempt(
+  attemptId: string,
+  callback: (attempt: ExamAttempt | null) => void
+): () => void {
+  if (!attemptId) return () => {};
+  return attachGuardedSnapshot(() =>
+    onSnapshot(
+      doc(db, 'attempts', attemptId),
+      { includeMetadataChanges: false },
+      snap => {
+        if (!snap.exists()) return;
+        callback({ id: snap.id, ...snap.data() } as ExamAttempt);
+      },
+      err => {
+        reportFirestoreQuotaIfNeeded(err);
+      }
+    )
+  );
 }
 
 export async function extendExamAttemptTime(attemptId: string, extraMinutes: number): Promise<ExamAttempt | null> {
@@ -4880,7 +5580,8 @@ function writeLocalSubmissionsList(list: Submission[]) {
   const filtered = list.filter(s => s && (!s.id || (!deleted.has(s.id) && !pendingSubmissionDeletes.has(s.id))));
   inMemorySubmissionsCache = filtered;
   try {
-    localStorage.setItem('prime_cbt_submissions', JSON.stringify(compactSubmissionsForStorage(filtered)));
+    void idbSet('prime_cbt_submissions', filtered.slice(0, 200));
+    safeLocalStorageSet('prime_cbt_submissions', JSON.stringify(compactSubmissionsForStorage(filtered)), 'normal');
   } catch {}
 }
 
@@ -4965,18 +5666,31 @@ export async function saveSubmission(submission: Submission): Promise<string> {
 
   broadcastExamSync('SUBMISSIONS_UPDATED', { examId: cleanSub.examId, studentId: cleanSub.studentId, submissionId: subId });
 
+  const sqlSubSave = savePortalEntitiesToCloudSql(
+    'submissions',
+    [cleanSub as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
   try {
-    await commitFirestoreFast(
-      Promise.all([
-        setDoc(doc(db, path, subId), cleanSub, { merge: true }),
-        clearCloudDeletion('deletedSubmissionIds', subId)
-      ]).then(() => {
-        pendingSubmissionSaves.delete(subId);
-      }),
-      OperationType.WRITE,
-      `${path}/${subId}`,
-      3500
-    );
+    await Promise.all([
+      isFirestoreQuotaExhausted()
+        ? Promise.resolve()
+        : commitFirestoreFast(
+            Promise.all([
+              setDoc(doc(db, path, subId), cleanSub, { merge: true }),
+              clearCloudDeletion('deletedSubmissionIds', subId)
+            ]).then(() => {
+              pendingSubmissionSaves.delete(subId);
+            }),
+            OperationType.WRITE,
+            `${path}/${subId}`,
+            3500
+          ),
+      sqlSubSave.then(ok => {
+        if (ok) pendingSubmissionSaves.delete(subId);
+      })
+    ]);
   } catch (error) {
     console.warn('Submission Firestore write queued offline:', error);
   }
@@ -5020,11 +5734,13 @@ function recalculateCaComponentsFromEntries(
 }
 
 // Auto-fill CBT score into the student's Continuous Assessment / Terminal Report Sheet record
-// Routes into 1st CA, 2nd CA, or Term's Exam based on exam.targetCaComponent while preserving all sittings separately
+// Routes into 1st CA, 2nd CA, or Term's Exam based on exam.targetCaComponent while preserving all sittings and manual CA scores safely
 export async function syncCbtSubmissionToReportSheet(
   submission: Submission,
   exam?: Examination
 ): Promise<{ scaledExamScore: number; examMax: number; targetCaComponent: CbtTargetComponent }> {
+  await ensureDurableCaHydrated();
+
   const cachedLocalExam = !exam && !submission.targetCaComponent && submission.examId
     ? readLocalExaminations().find(e => e.id === submission.examId)
     : undefined;
@@ -5083,16 +5799,33 @@ export async function syncCbtSubmissionToReportSheet(
     resolvedSubjectId = `sub_${(submission.subject || 'general').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
   }
 
-  const normSubjName = (submission.subject || '').trim().toLowerCase();
+  const normSubjKey = normalizeCaSubjectKey(submission.subject);
   const normAdm = (submission.admissionNumber || '').trim().toUpperCase();
-  const existing = existingPool.find(r => {
-    const sameStudent = submission.studentId && r.studentId
-      ? r.studentId === submission.studentId
-      : Boolean(normAdm && (r.admissionNumber || '').trim().toUpperCase() === normAdm);
+  const targetSessCode = normalizeSessionCode(submission.academicSession || settings.academicSession);
+  const targetTermCode = normalizeTermCode(submission.term || settings.currentTerm);
+
+  // Search BOTH server-merged existingPool AND all local/dirty CA caches (resilient across classGrade formatting/offline)
+  const localCandidates = [
+    ...readLocalCaRecords(),
+    ...Array.from(pendingCaRecordSaves.values())
+  ];
+  const combinedCandidates = [...existingPool, ...localCandidates];
+
+  let existing: StudentAssessmentRecord | undefined;
+  combinedCandidates.forEach(r => {
+    if (!r) return;
+    const sameStudent = doesCaRecordBelongToStudent(r, submission.studentId, submission.admissionNumber);
+    if (!sameStudent) return;
+    const rSubjKey = normalizeCaSubjectKey(r.subjectName || resolveSubjectNameFromLocal(r.subjectId));
     const sameSubject =
       (resolvedSubjectId && r.subjectId === resolvedSubjectId) ||
-      (normSubjName && (r.subjectName || '').trim().toLowerCase() === normSubjName);
-    return sameStudent && sameSubject;
+      (normSubjKey && rSubjKey && rSubjKey === normSubjKey);
+    if (!sameSubject) return;
+    const sameSess = !targetSessCode || !r.academicSession || normalizeSessionCode(r.academicSession) === targetSessCode;
+    const sameTerm = !targetTermCode || !r.term || normalizeTermCode(r.term) === targetTermCode;
+    if (sameSess && sameTerm) {
+      existing = pickNewerRecord(existing, r);
+    }
   });
 
   const recordId =
@@ -5173,6 +5906,7 @@ export async function syncCbtSubmissionToReportSheet(
   const totalScore = Math.min(maxTotal, assignmentScore + firstCaScore + secondCaScore + examScore);
   const pct = maxTotal > 0 ? Math.round((totalScore / maxTotal) * 100) : totalScore;
   const gradeInfo = calculateGrade(pct);
+  const nowIso = new Date().toISOString();
 
   const record: StudentAssessmentRecord = {
     id: recordId,
@@ -5196,12 +5930,88 @@ export async function syncCbtSubmissionToReportSheet(
     cbtSubmissionId: subId,
     examEntries: nextEntries,
     isAutoSynced: true,
+    explicitlySaved: true,
+    manualScoreEdit: existing?.manualScoreEdit,
+    clearedComponents: existing?.clearedComponents,
     teacherComment: existing?.teacherComment || '',
     teacherSignature: existing?.teacherSignature || 'Signed',
-    updatedAt: new Date().toISOString()
+    updatedAt: nowIso
   };
 
-  await saveAssessmentRecord(record);
+  if (existing) {
+    await saveAssessmentRecord(record);
+  } else {
+    // No existing local/fetched baseline found (e.g. student submitted from a device while server read quota was reached):
+    // Persist locally immediately, and write ONLY CBT-targeted fields to Firestore via { merge: true }
+    // so untouched teacher Assignment/1st CA/2nd CA scores already in Firestore are NEVER overwritten with 0.
+    const cleanLocal = normalizeCleanCaRecord(record);
+    stageCaRecordsIntoOutbox([cleanLocal]);
+    flushCaStorageImmediately();
+    broadcastEntitySync('caRecordsUpdated', 'CA_RECORDS_UPDATED', {
+      recordIds: [cleanLocal.id],
+      count: 1
+    });
+
+    const partialPatch: Record<string, unknown> = {
+      id: cleanLocal.id,
+      studentId: cleanLocal.studentId,
+      studentName: cleanLocal.studentName,
+      admissionNumber: cleanLocal.admissionNumber,
+      classGrade: cleanLocal.classGrade,
+      subjectId: cleanLocal.subjectId,
+      subjectName: cleanLocal.subjectName,
+      academicSession: cleanLocal.academicSession,
+      term: cleanLocal.term,
+      cbtSubmissionId: subId,
+      examEntries: nextEntries,
+      isAutoSynced: true,
+      explicitlySaved: true,
+      updatedAt: nowIso
+    };
+    if (affectedComponents.has('first_ca')) {
+      partialPatch.firstCaScore = firstCaScore;
+      partialPatch.testScore = firstCaScore;
+    }
+    if (affectedComponents.has('second_ca')) {
+      partialPatch.secondCaScore = secondCaScore;
+      partialPatch.projectScore = secondCaScore;
+    }
+    if (affectedComponents.has('exam')) {
+      partialPatch.examScore = examScore;
+    }
+
+    const sqlSyncTask = saveCaRecordsToCloudSql(
+      [partialPatch as Partial<StudentAssessmentRecord> & { id: string }],
+      getFirebaseIdToken
+    ).catch(() => null);
+
+    const firestoreTask = isFirestoreQuotaExhausted()
+      ? Promise.resolve(false)
+      : setDoc(doc(db, 'caRecords', cleanLocal.id), sanitizeFirestoreData(partialPatch), { merge: true })
+          .then(() => true)
+          .catch(err => {
+            reportFirestoreQuotaIfNeeded(err);
+            // Partial patch stays queued in dirty outbox; leave full cleanLocal only if offline
+            if (!isRetryableNetworkError(err)) {
+              console.warn('Partial CBT sync notice:', err);
+            }
+            return false;
+          });
+
+    const [savedSql, savedFs] = await Promise.all([sqlSyncTask, firestoreTask]);
+    if (savedSql && savedSql.length > 0) {
+      const localMap = ensureLocalCaRecordsMap();
+      savedSql.forEach(sRec => {
+        if (sRec?.id) {
+          localMap.set(sRec.id, pickNewerRecord(localMap.get(sRec.id), sRec));
+        }
+      });
+      flushCaStorageImmediately();
+    }
+    if ((savedSql && savedSql.length > 0) || savedFs) {
+      clearConfirmedDirtyCaRecords([cleanLocal]);
+    }
+  }
   return { scaledExamScore: scaledScore, examMax: componentMax, targetCaComponent: targetComponent };
 }
 
@@ -5269,13 +6079,20 @@ export async function reconcileExamTargetComponentInBroadsheet(
 
       const batchWrite = (async () => {
         const list = Array.from(patchedById.values());
-        for (let i = 0; i < list.length; i += 350) {
-          const chunk = list.slice(i, i + 350);
-          const batch = writeBatch(db);
-          chunk.forEach(s => {
-            if (s.id) batch.set(doc(db, 'submissions', s.id), s, { merge: true });
-          });
-          await batch.commit();
+        await savePortalEntitiesToCloudSql(
+          'submissions',
+          list as unknown as Array<{ id: string } & Record<string, unknown>>,
+          getFirebaseIdToken
+        ).catch(() => false);
+        if (!isFirestoreQuotaExhausted()) {
+          for (let i = 0; i < list.length; i += 350) {
+            const chunk = list.slice(i, i + 350);
+            const batch = writeBatch(db);
+            chunk.forEach(s => {
+              if (s.id) batch.set(doc(db, 'submissions', s.id), s, { merge: true });
+            });
+            await batch.commit();
+          }
         }
         list.forEach(s => {
           if (s.id) pendingSubmissionSaves.delete(s.id);
@@ -5469,10 +6286,10 @@ export async function reconcileExamTargetComponentInBroadsheet(
 export async function fetchSubmissions(examId?: string, studentId?: string, forceServer = false): Promise<Submission[]> {
   const path = 'submissions';
   const mergedMap = new Map<string, Submission>();
+  const deleted = getTombstoneSet(DELETED_SUBMISSIONS_KEY);
 
   const matches = (s: Submission) => {
-    const delSet = getTombstoneSet(DELETED_SUBMISSIONS_KEY);
-    if (s.id && (delSet.has(s.id) || pendingSubmissionDeletes.has(s.id))) return false;
+    if (s.id && (deleted.has(s.id) || pendingSubmissionDeletes.has(s.id))) return false;
     if (examId && s.examId !== examId) return false;
     if (studentId && s.studentId !== studentId) return false;
     return true;
@@ -5496,13 +6313,15 @@ export async function fetchSubmissions(examId?: string, studentId?: string, forc
       q = collection(db, path);
     }
 
-    const [, snapshot] = await Promise.all([
+    const [, snapshot, sqlSubs] = await Promise.all([
       fetchCloudSyncState(forceServer).catch(() => null),
-      forceServer ? getDocsServerWithFallback(q, 3500) : getDocs(q)
+      isFirestoreQuotaExhausted()
+        ? Promise.resolve(null)
+        : (forceServer ? getDocsServerWithFallback(q, 3500) : getDocs(q)).catch(() => null),
+      fetchPortalEntitiesFromCloudSql<Submission>('submissions', getFirebaseIdToken).catch(() => null)
     ]);
-    const deleted = getTombstoneSet(DELETED_SUBMISSIONS_KEY);
 
-    const isAuthoritative = !snapshot.metadata.fromCache;
+    const isAuthoritative = Boolean(snapshot && !snapshot.metadata.fromCache) || Array.isArray(sqlSubs);
     if (!isAuthoritative) {
       allLocal.forEach(s => {
         if (matches(s)) mergedMap.set(s.id || `${s.studentId}_${s.examId}_${s.submittedAt}`, s);
@@ -5510,12 +6329,23 @@ export async function fetchSubmissions(examId?: string, studentId?: string, forc
     }
 
     const remoteSubs: Submission[] = [];
-    snapshot.forEach(docSnap => {
-      if (deleted.has(docSnap.id) || pendingSubmissionDeletes.has(docSnap.id)) return;
-      const sub = { id: docSnap.id, ...docSnap.data() } as Submission;
-      remoteSubs.push(sub);
-      mergedMap.set(sub.id || `${sub.studentId}_${sub.examId}_${sub.submittedAt}`, sub);
-    });
+    if (Array.isArray(sqlSubs)) {
+      sqlSubs.forEach(sub => {
+        if (!sub || (sub.id && (deleted.has(sub.id) || pendingSubmissionDeletes.has(sub.id)))) return;
+        if (!matches(sub)) return;
+        remoteSubs.push(sub);
+        mergedMap.set(sub.id || `${sub.studentId}_${sub.examId}_${sub.submittedAt}`, sub);
+      });
+    }
+
+    if (snapshot) {
+      snapshot.forEach(docSnap => {
+        if (deleted.has(docSnap.id) || pendingSubmissionDeletes.has(docSnap.id)) return;
+        const sub = { id: docSnap.id, ...docSnap.data() } as Submission;
+        remoteSubs.push(sub);
+        mergedMap.set(sub.id || `${sub.studentId}_${sub.examId}_${sub.submittedAt}`, sub);
+      });
+    }
 
     pendingSubmissionSaves.forEach((ps, id) => {
       if (!deleted.has(id) && !pendingSubmissionDeletes.has(id) && matches(ps)) {
@@ -5528,11 +6358,10 @@ export async function fetchSubmissions(examId?: string, studentId?: string, forc
       const pendingMatching = Array.from(pendingSubmissionSaves.values()).filter(
         ps => matches(ps) && !remoteSubs.some(rs => rs.id === ps.id)
       );
-      writeLocalSubmissionsList([...pendingMatching, ...remoteSubs, ...preserved]);
+      writeLocalSubmissionsList([...pendingMatching, ...Array.from(mergedMap.values()), ...preserved]);
     }
   } catch (error) {
     console.warn('Submissions fetch fallback to local cache:', error);
-    const deleted = getTombstoneSet(DELETED_SUBMISSIONS_KEY);
     allLocal.forEach(s => {
       if (matches(s)) mergedMap.set(s.id || `${s.studentId}_${s.examId}_${s.submittedAt}`, s);
     });
@@ -5588,10 +6417,9 @@ export function subscribeStudentSubmissions(
   emit();
   const releaseSyncState = retainSyncStateListener();
 
-  let unsub: (() => void) | null = null;
-  try {
-    const q = query(collection(db, 'submissions'), where('studentId', '==', studentId));
-    unsub = onSnapshot(
+  const q = query(collection(db, 'submissions'), where('studentId', '==', studentId), limit(300));
+  const unsub = attachGuardedSnapshot(() =>
+    onSnapshot(
       q,
       { includeMetadataChanges: true },
       snapshot => {
@@ -5604,9 +6432,12 @@ export function subscribeStudentSubmissions(
         remoteSubs = arr;
         emit();
       },
-      err => console.warn('Student submissions snapshot fallback:', err)
-    );
-  } catch {}
+      err => {
+        reportFirestoreQuotaIfNeeded(err);
+        console.warn('Student submissions snapshot fallback:', err);
+      }
+    )
+  );
 
   const onSync = () => emit();
   if (typeof window !== 'undefined') {
@@ -5673,10 +6504,9 @@ export function subscribeSubmissions(callback: (subs: Submission[]) => void): ()
   emit();
   const releaseSyncState = retainSyncStateListener();
 
-  let unsub: (() => void) | null = null;
-  try {
-    unsub = onSnapshot(
-      collection(db, 'submissions'),
+  const unsub = attachGuardedSnapshot(() =>
+    onSnapshot(
+      query(collection(db, 'submissions'), limit(1500)),
       { includeMetadataChanges: true },
       snapshot => {
         hasAny = true;
@@ -5688,9 +6518,12 @@ export function subscribeSubmissions(callback: (subs: Submission[]) => void): ()
         remoteSubs = arr;
         emit();
       },
-      err => console.warn('Submissions snapshot fallback:', err)
-    );
-  } catch {}
+      err => {
+        reportFirestoreQuotaIfNeeded(err);
+        console.warn('Submissions snapshot fallback:', err);
+      }
+    )
+  );
 
   const onSync = () => emit();
   if (typeof window !== 'undefined') {
@@ -5724,7 +6557,7 @@ export function subscribeSubmissions(callback: (subs: Submission[]) => void): ()
 }
 
 const normalizeClassCode = (val?: string) =>
-  (val || '').trim().toLowerCase().replace(/[\s\-_]/g, '');
+  (val || '').trim().toLowerCase().replace(/[\s.\-_]/g, '');
 
 const normalizeTermCode = (val?: string) => {
   const clean = (val || '').trim().toLowerCase().replace(/[\s\-_]/g, '');
@@ -5759,6 +6592,20 @@ const normalizeTermWriteLabel = (val?: string): '1st Term' | '2nd Term' | '3rd T
   return '1st Term';
 };
 
+const getCaFirstScore = (r?: Partial<StudentAssessmentRecord>): number => {
+  if (!r) return 0;
+  return typeof r.firstCaScore === 'number' && Number.isFinite(r.firstCaScore)
+    ? r.firstCaScore
+    : (typeof r.testScore === 'number' && Number.isFinite(r.testScore) ? r.testScore : 0);
+};
+
+const getCaSecondScore = (r?: Partial<StudentAssessmentRecord>): number => {
+  if (!r) return 0;
+  return typeof r.secondCaScore === 'number' && Number.isFinite(r.secondCaScore)
+    ? r.secondCaScore
+    : (typeof r.projectScore === 'number' && Number.isFinite(r.projectScore) ? r.projectScore : 0);
+};
+
 const pickNewerRecord = (
   a: StudentAssessmentRecord | undefined,
   b: StudentAssessmentRecord
@@ -5768,9 +6615,109 @@ const pickNewerRecord = (
   const bHasScores = hasTeacherEnteredSubjectScores(b);
   if (aHasScores && !bHasScores && !b.explicitlySaved) return a;
   if (bHasScores && !aHasScores && !a.explicitlySaved) return b;
+
   const tA = new Date(a.updatedAt || 0).getTime() || 0;
   const tB = new Date(b.updatedAt || 0).getTime() || 0;
-  return tB >= tA ? b : a;
+  const winner = tB >= tA ? b : a;
+  const loser = winner === b ? a : b;
+
+  // Never let a CBT auto-sync (or partial sync without explicit manualScoreEdit) wipe out
+  // existing non-zero teacher-entered CA/Assignment/Exam scores back to 0!
+  const clearedSet = new Set(winner.clearedComponents || []);
+  const winnerTargets = new Set<CbtTargetComponent>();
+  if (Array.isArray(winner.examEntries)) {
+    winner.examEntries.forEach(e => winnerTargets.add(e.targetCaComponent || 'exam'));
+  }
+
+  let assignmentScore = Number(winner.assignmentScore || 0);
+  let firstCaScore = getCaFirstScore(winner);
+  let secondCaScore = getCaSecondScore(winner);
+  let examScore = Number(winner.examScore || 0);
+  let rescuedAny = false;
+
+  const shouldProtectUntouched = Boolean(winner.isAutoSynced && !winner.manualScoreEdit);
+
+  if (shouldProtectUntouched) {
+    const loserAssignment = Number(loser.assignmentScore || 0);
+    if (assignmentScore === 0 && loserAssignment > 0 && !clearedSet.has('assignment')) {
+      assignmentScore = loserAssignment;
+      rescuedAny = true;
+    }
+
+    const loserFirstCa = getCaFirstScore(loser);
+    if (firstCaScore === 0 && loserFirstCa > 0 && !clearedSet.has('first_ca') && (!winnerTargets.has('first_ca') || Boolean(loser.manualScoreEdit))) {
+      firstCaScore = loserFirstCa;
+      rescuedAny = true;
+    }
+
+    const loserSecondCa = getCaSecondScore(loser);
+    if (secondCaScore === 0 && loserSecondCa > 0 && !clearedSet.has('second_ca') && (!winnerTargets.has('second_ca') || Boolean(loser.manualScoreEdit))) {
+      secondCaScore = loserSecondCa;
+      rescuedAny = true;
+    }
+
+    const loserExam = Number(loser.examScore || 0);
+    if (examScore === 0 && loserExam > 0 && !clearedSet.has('exam') && (!winnerTargets.has('exam') || Boolean(loser.manualScoreEdit))) {
+      examScore = loserExam;
+      rescuedAny = true;
+    }
+  }
+
+  // Merge distinct CBT sittings so neither side drops earlier sittings
+  let mergedEntries = winner.examEntries;
+  if (Array.isArray(loser.examEntries) && loser.examEntries.length > 0) {
+    const entryMap = new Map<string, CbtExamEntry>();
+    loser.examEntries.forEach(e => {
+      if (e?.submissionId) entryMap.set(e.submissionId, e);
+    });
+    (winner.examEntries || []).forEach(e => {
+      if (e?.submissionId) entryMap.set(e.submissionId, e);
+    });
+    if (entryMap.size > (winner.examEntries?.length || 0)) {
+      mergedEntries = Array.from(entryMap.values())
+        .sort((x, y) => new Date(x.submittedAt || 0).getTime() - new Date(y.submittedAt || 0).getTime())
+        .map((item, idx) => ({
+          ...item,
+          sittingNumber: idx + 1,
+          sittingLabel: formatOrdinalExamLabel(idx + 1)
+        }));
+    }
+  }
+
+  if (!rescuedAny && mergedEntries === winner.examEntries) {
+    return winner;
+  }
+
+  const totalScore = Math.min(100, assignmentScore + firstCaScore + secondCaScore + examScore);
+  const gradeInfo = calculateGrade(totalScore);
+  const keepWinnerGrade = Boolean(winner.manualGradeEdit && winner.grade);
+  const keepLoserGrade = Boolean(!keepWinnerGrade && loser.manualGradeEdit && loser.grade && !winner.manualScoreEdit);
+
+  return {
+    ...winner,
+    assignmentScore,
+    firstCaScore,
+    secondCaScore,
+    testScore: firstCaScore,
+    projectScore: secondCaScore,
+    examScore,
+    totalScore,
+    grade: keepWinnerGrade
+      ? winner.grade.trim().toUpperCase()
+      : keepLoserGrade
+      ? loser.grade.trim().toUpperCase()
+      : gradeInfo.grade,
+    remark: keepWinnerGrade
+      ? (winner.remark || gradeInfo.remark).toUpperCase()
+      : keepLoserGrade
+      ? (loser.remark || gradeInfo.remark).toUpperCase()
+      : gradeInfo.remark.toUpperCase(),
+    manualScoreEdit: Boolean(winner.manualScoreEdit || loser.manualScoreEdit),
+    manualGradeEdit: keepWinnerGrade || keepLoserGrade,
+    teacherComment: winner.teacherComment || loser.teacherComment || '',
+    classAverage: typeof winner.classAverage === 'number' ? winner.classAverage : loser.classAverage,
+    examEntries: mergedEntries
+  };
 };
 
 function readLocalSubjectsCatalog(): Subject[] {
@@ -5815,21 +6762,78 @@ function expandClassGradeVariants(classGrade?: string): string[] {
   const clean = (classGrade || '').trim();
   if (!clean) return [];
   const variants = new Set<string>([clean, clean.toUpperCase()]);
-  const compact = clean.replace(/\s+/g, '');
+  const compact = clean.replace(/[\s.]+/g, '');
   if (compact) {
     variants.add(compact);
     variants.add(compact.toUpperCase());
   }
-  const spaced = clean.replace(/^(JSS|SS|JS)\s*([0-9]+[A-Z]?)$/i, '$1 $2');
+  const spaced = compact.replace(/^(JSS|SS|JS)([0-9]+[A-Z]?)$/i, '$1 $2');
   if (spaced) {
     variants.add(spaced);
     variants.add(spaced.toUpperCase());
   }
-  return Array.from(variants).filter(Boolean).slice(0, 6);
+  const dotted = compact.replace(/^(JSS|SS|JS)([0-9]+[A-Z]?)$/i, (_, pfx, num) => `${pfx.split('').join('.')} ${num}`);
+  if (dotted) {
+    variants.add(dotted);
+    variants.add(dotted.toUpperCase());
+  }
+  return Array.from(variants).filter(Boolean).slice(0, 10);
 }
 
 let localCaRecordsMap: Map<string, StudentAssessmentRecord> | null = null;
 let caStorageFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let durableCaHydrationPromise: Promise<void> | null = null;
+
+function ensureDurableCaHydrated(): Promise<void> {
+  if (durableCaHydrationPromise) return durableCaHydrationPromise;
+  durableCaHydrationPromise = (async () => {
+    try {
+      const [idbRecords, idbDirty] = await Promise.all([
+        idbGet<StudentAssessmentRecord[]>(SAVED_CA_RECORDS_KEY),
+        idbGet<Record<string, StudentAssessmentRecord>>(DIRTY_CA_RECORDS_KEY)
+      ]);
+      const deleted = getTombstoneSet(DELETED_CA_RECORDS_KEY);
+      const memMap = ensureLocalCaRecordsMap();
+      let changed = false;
+
+      if (Array.isArray(idbRecords)) {
+        idbRecords.forEach(r => {
+          if (r && r.id && !deleted.has(r.id) && !pendingCaRecordDeletes.has(r.id)) {
+            const merged = pickNewerRecord(memMap.get(r.id), r);
+            if (memMap.get(r.id) !== merged) {
+              memMap.set(r.id, merged);
+              changed = true;
+            }
+          }
+        });
+      }
+
+      if (idbDirty && typeof idbDirty === 'object') {
+        Object.entries(idbDirty).forEach(([id, rec]) => {
+          if (rec && id && !deleted.has(id) && !pendingCaRecordDeletes.has(id)) {
+            const nextPending = pickNewerRecord(pendingCaRecordSaves.get(id), rec);
+            pendingCaRecordSaves.set(id, nextPending);
+            memMap.set(id, pickNewerRecord(memMap.get(id), nextPending));
+            changed = true;
+          }
+        });
+      }
+
+      if (changed) {
+        flushCaStorageImmediately();
+        broadcastEntitySync('caRecordsUpdated', 'CA_RECORDS_UPDATED', { hydratedFromIdb: true });
+        if (pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+          flushDirtyCaRecords().catch(() => {});
+        }
+      }
+    } catch {}
+  })();
+  return durableCaHydrationPromise;
+}
+
+if (typeof window !== 'undefined') {
+  void ensureDurableCaHydrated();
+}
 
 function ensureLocalCaRecordsMap(): Map<string, StudentAssessmentRecord> {
   if (localCaRecordsMap) return localCaRecordsMap;
@@ -5870,7 +6874,9 @@ function flushCaStorageImmediately() {
         localCaRecordsMap!.set(id, pickNewerRecord(localCaRecordsMap!.get(id), pr));
       }
     });
-    localStorage.setItem(SAVED_CA_RECORDS_KEY, JSON.stringify(Array.from(localCaRecordsMap.values())));
+    const serializedRecords = Array.from(localCaRecordsMap.values());
+    void idbSet(SAVED_CA_RECORDS_KEY, serializedRecords);
+    safeLocalStorageSet(SAVED_CA_RECORDS_KEY, JSON.stringify(serializedRecords), 'critical');
   } catch {}
 }
 
@@ -5914,12 +6920,18 @@ function readLocalCaRecords(): StudentAssessmentRecord[] {
 function writeLocalCaRecordsMerged(incoming: StudentAssessmentRecord[]) {
   const deleted = getTombstoneSet(DELETED_CA_RECORDS_KEY);
   const map = new Map<string, StudentAssessmentRecord>();
+  // Always seed from existing cached records first so partial/filtered callers never wipe unrelated classes, terms, or subjects
+  ensureLocalCaRecordsMap().forEach((existingRec, id) => {
+    if (existingRec && id && !deleted.has(id) && !pendingCaRecordDeletes.has(id)) {
+      map.set(id, existingRec);
+    }
+  });
   incoming.forEach(r => {
     if (r && r.id && !deleted.has(r.id) && !pendingCaRecordDeletes.has(r.id)) {
       map.set(r.id, pickNewerRecord(map.get(r.id), r));
     }
   });
-  // Always preserve every dirty record in localStorage so server snapshots never erase unsynced scores
+  // Always preserve every dirty record in localStorage & IndexedDB so server snapshots never erase unsynced scores
   pendingCaRecordSaves.forEach((pr, id) => {
     if (pr && !deleted.has(id) && !pendingCaRecordDeletes.has(id)) {
       map.set(id, pickNewerRecord(map.get(id), pr));
@@ -6076,6 +7088,7 @@ function deduplicateCaRecordsByEntity(records: StudentAssessmentRecord[]): Stude
 }
 
 function isRetryableNetworkError(error: unknown): boolean {
+  if (isQuotaExceededError(error)) return true;
   const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
   return (
     msg.includes('offline') ||
@@ -6097,10 +7110,13 @@ async function commitCaRecordsBatchToFirestore(
     return false;
   }
 
+  const sqlSavePromise = saveCaRecordsToCloudSql(cleanRecords, getFirebaseIdToken).catch(() => null);
+
   const confirmedRecords: StudentAssessmentRecord[] = [];
   let hadFailure = false;
 
-  const commitWork = async () => {
+  const commitFirestoreWork = async (): Promise<boolean> => {
+    if (isFirestoreQuotaExhausted()) return false;
     const CHUNK_SIZE = 350;
     for (let i = 0; i < cleanRecords.length; i += CHUNK_SIZE) {
       const chunk = cleanRecords.slice(i, i + CHUNK_SIZE);
@@ -6136,33 +7152,48 @@ async function commitCaRecordsBatchToFirestore(
         confirmedRecords.map(r => r.id)
       ).catch(() => {});
     }
+    return !hadFailure && confirmedRecords.length === cleanRecords.length;
   };
 
   let timedOut = false;
-  try {
-    await Promise.race([
-      commitWork(),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => {
-          timedOut = true;
-          reject(new Error('Firestore commit timed out'));
-        }, timeoutMs)
-      )
-    ]);
-    if (confirmedRecords.length > 0) {
-      clearConfirmedDirtyCaRecords(confirmedRecords);
-    }
-    return !hadFailure && confirmedRecords.length === cleanRecords.length;
-  } catch (error) {
-    if (confirmedRecords.length > 0) {
-      clearConfirmedDirtyCaRecords(confirmedRecords);
-    }
+  const firestorePromise = Promise.race([
+    commitFirestoreWork(),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => {
+        timedOut = true;
+        reject(new Error('Firestore commit timed out'));
+      }, timeoutMs)
+    )
+  ]).catch(error => {
+    reportFirestoreQuotaIfNeeded(error);
     if (timedOut || isRetryableNetworkError(error)) {
-      console.warn('CA records queued in durable outbox awaiting cloud reconnection:', error);
+      console.warn('CA records queued in durable outbox awaiting cloud sync:', error);
       return false;
     }
-    handleFirestoreError(error, OperationType.WRITE, 'caRecords');
+    console.warn('Firestore CA batch notice (Cloud SQL still active):', error);
+    return false;
+  });
+
+  const [savedSql, fsOk] = await Promise.all([sqlSavePromise, firestorePromise]);
+
+  if (savedSql && savedSql.length > 0) {
+    const localMap = ensureLocalCaRecordsMap();
+    savedSql.forEach(sRec => {
+      if (sRec?.id) {
+        localMap.set(sRec.id, pickNewerRecord(localMap.get(sRec.id), sRec));
+      }
+    });
+    flushCaStorageImmediately();
   }
+
+  const sqlOk = Boolean(savedSql && savedSql.length === cleanRecords.length);
+  if (sqlOk) {
+    clearConfirmedDirtyCaRecords(cleanRecords);
+  } else if (confirmedRecords.length > 0) {
+    clearConfirmedDirtyCaRecords(confirmedRecords);
+  }
+
+  return sqlOk || fsOk;
 }
 
 let activeCaFlushPromise: Promise<{ flushed: number; remaining: number; syncedToCloud: boolean }> | null = null;
@@ -6225,18 +7256,72 @@ if (typeof window !== 'undefined') {
   });
 }
 
+const PLACEHOLDER_ADMISSION_NUMBERS = new Set([
+  '',
+  'ADM/000',
+  'N/A',
+  'NA',
+  'NONE',
+  '000',
+  'NULL',
+  '-',
+  'UNKNOWN'
+]);
+
+export function doesCaRecordBelongToStudent(
+  rec: Partial<StudentAssessmentRecord>,
+  studentId?: string,
+  admissionNumber?: string,
+  knownActiveStudentIds?: Set<string>
+): boolean {
+  const cleanTargetId = (studentId || '').trim();
+  const recStudentId = (rec.studentId || '').trim();
+  if (cleanTargetId && recStudentId === cleanTargetId) {
+    return true;
+  }
+
+  const normTargetAdm = (admissionNumber || '').replace(/\s+/g, '').toUpperCase();
+  const recAdm = (rec.admissionNumber || '').replace(/\s+/g, '').toUpperCase();
+  if (!normTargetAdm || PLACEHOLDER_ADMISSION_NUMBERS.has(normTargetAdm) || !recAdm || recAdm !== normTargetAdm) {
+    return false;
+  }
+
+  if (!recStudentId) {
+    return true;
+  }
+
+  // Only reject by admissionNumber if rec.studentId clearly belongs to a DIFFERENT active student in the school roster
+  const knownIds =
+    knownActiveStudentIds ||
+    new Set(
+      readLocalStudentsList()
+        .map(s => (s.id || '').trim())
+        .filter(Boolean)
+    );
+
+  if (knownIds.has(recStudentId) && recStudentId !== cleanTargetId) {
+    return false;
+  }
+  return true;
+}
+
 // Executes one or more single-field Firestore queries in parallel (zero composite indexes required)
 async function executeSingleFieldCaQueries(
   queries: Array<Query<DocumentData>>,
   forceServer = false
-): Promise<{ docs: Array<{ id: string; data: StudentAssessmentRecord }>; isAuthoritative: boolean }> {
+): Promise<{ docs: Array<{ id: string; data: StudentAssessmentRecord }>; isAuthoritative: boolean; hadError: boolean }> {
   const settled = await Promise.allSettled(
     queries.map(q => (forceServer ? getDocsServerWithFallback(q, 4500) : getDocs(q)))
   );
   const docMap = new Map<string, { id: string; data: StudentAssessmentRecord }>();
   let isAuthoritative = false;
+  let hadError = false;
   settled.forEach(res => {
-    if (res.status !== 'fulfilled') return;
+    if (res.status !== 'fulfilled') {
+      hadError = true;
+      reportFirestoreQuotaIfNeeded(res.reason);
+      return;
+    }
     const snap = res.value;
     if (!snap.metadata.fromCache) isAuthoritative = true;
     snap.forEach(docSnap => {
@@ -6246,7 +7331,19 @@ async function executeSingleFieldCaQueries(
       });
     });
   });
-  return { docs: Array.from(docMap.values()), isAuthoritative };
+  return { docs: Array.from(docMap.values()), isAuthoritative, hadError };
+}
+
+function buildCaClassQuery(classGrade?: string): Query<DocumentData> {
+  const colRef = collection(db, 'caRecords');
+  const variants = expandClassGradeVariants(classGrade);
+  if (variants.length === 1) {
+    return query(colRef, where('classGrade', '==', variants[0]), limit(2500));
+  }
+  if (variants.length > 1) {
+    return query(colRef, where('classGrade', 'in', variants), limit(2500));
+  }
+  return query(colRef, limit(2500));
 }
 
 function buildCaFilterContext(
@@ -6265,15 +7362,15 @@ function buildCaFilterContext(
 
   const matchesFilters = (r: StudentAssessmentRecord) => {
     if (r.id && (deleted.has(r.id) || pendingCaRecordDeletes.has(r.id))) return false;
-    if (studentId && r.studentId !== studentId) return false;
+    if (studentId && !doesCaRecordBelongToStudent(r, studentId, r.admissionNumber)) return false;
 
     if (subjectId || normSubjKey) {
       const rSubjKey = normalizeCaSubjectKey(r.subjectName);
       const nameMatches = Boolean(normSubjKey && rSubjKey && rSubjKey === normSubjKey);
+      const isSpecificSubjectId = Boolean(subjectId && !subjectId.startsWith('sub_general'));
       const idMatches = Boolean(
-        subjectId &&
-          (r.subjectId === subjectId || aliasSubjectIds.has(r.subjectId)) &&
-          (!normSubjKey || !rSubjKey || rSubjKey === normSubjKey)
+        isSpecificSubjectId &&
+          (r.subjectId === subjectId || aliasSubjectIds.has(r.subjectId))
       );
       if (!nameMatches && !idMatches) return false;
     }
@@ -6289,17 +7386,17 @@ function buildCaFilterContext(
     const queries: Array<Query<DocumentData>> = [];
 
     if (studentId) {
-      queries.push(query(colRef, where('studentId', '==', studentId)));
+      queries.push(query(colRef, where('studentId', '==', studentId), limit(150)));
     } else if (classGrade) {
-      // Querying by classGrade retrieves ALL records for that class cohort across duplicate subjectIds,
-      // case differences ("Geography" vs "GEOGRAPHY"), and spaced term strings ("1 st Term" vs "1st Term").
-      expandClassGradeVariants(classGrade).forEach(clsVar => {
-        queries.push(query(colRef, where('classGrade', '==', clsVar)));
-      });
+      // Single bounded 'in' query retrieves all classGrade spelling/spacing variants with 1 listener instead of 6
+      queries.push(buildCaClassQuery(classGrade));
     } else if (subjectId || resolvedName) {
-      aliasSubjectIds.forEach(id => {
-        queries.push(query(colRef, where('subjectId', '==', id)));
-      });
+      const idList = Array.from(aliasSubjectIds).slice(0, 10);
+      if (idList.length === 1) {
+        queries.push(query(colRef, where('subjectId', '==', idList[0]), limit(1500)));
+      } else if (idList.length > 1) {
+        queries.push(query(colRef, where('subjectId', 'in', idList), limit(1500)));
+      }
       if (resolvedName) {
         const variants = Array.from(
           new Set([
@@ -6307,21 +7404,356 @@ function buildCaFilterContext(
             resolvedName.trim(),
             resolvedName.trim().toUpperCase()
           ])
-        ).filter(Boolean);
-        variants.forEach(v => {
-          queries.push(query(colRef, where('subjectName', '==', v)));
-        });
+        )
+          .filter(Boolean)
+          .slice(0, 10);
+        if (variants.length === 1) {
+          queries.push(query(colRef, where('subjectName', '==', variants[0]), limit(1500)));
+        } else if (variants.length > 1) {
+          queries.push(query(colRef, where('subjectName', 'in', variants), limit(1500)));
+        }
       }
     } else if (academicSession) {
-      queries.push(query(colRef, where('academicSession', '==', academicSession)));
+      queries.push(query(colRef, where('academicSession', '==', academicSession), limit(1500)));
     } else {
-      queries.push(colRef);
+      queries.push(query(colRef, limit(1500)));
     }
 
     return queries;
   };
 
   return { deleted, resolvedName, matchesFilters, buildQueries };
+}
+
+// =========================================================================
+// Shared Pooled CA Real-Time Streams (eliminates listener teardown/re-read churn)
+// =========================================================================
+interface SharedCaStreamEntry {
+  remoteDocs: StudentAssessmentRecord[];
+  hasRemoteData: boolean;
+  hasServerSnapshot: boolean;
+  hasListenerError: boolean;
+  lastSyncedAt: number;
+  subscribers: Set<() => void>;
+  unsubscribes: Array<() => void>;
+  lingerTimer: ReturnType<typeof setTimeout> | null;
+  refreshSql?: () => void;
+}
+
+const CA_STREAM_LINGER_MS = 30_000;
+const sharedClassCaStreams = new Map<string, SharedCaStreamEntry>();
+const sharedStudentCaStreams = new Map<string, SharedCaStreamEntry>();
+
+function retainSharedClassCaStream(classGrade: string, onNotify: () => void): { entry: SharedCaStreamEntry; release: () => void } {
+  const key = normalizeClassCode(classGrade) || '__ALL__';
+  let entry = sharedClassCaStreams.get(key);
+
+  if (!entry) {
+    entry = {
+      remoteDocs: [],
+      hasRemoteData: false,
+      hasServerSnapshot: false,
+      hasListenerError: false,
+      lastSyncedAt: 0,
+      subscribers: new Set(),
+      unsubscribes: [],
+      lingerTimer: null
+    };
+    sharedClassCaStreams.set(key, entry);
+
+    const activeEntry = entry;
+    let sqlDocs: StudentAssessmentRecord[] = [];
+    let fsDocs: StudentAssessmentRecord[] = [];
+
+    const rebuildClassDocs = () => {
+      const byId = new Map<string, StudentAssessmentRecord>();
+      sqlDocs.forEach(r => {
+        if (r?.id) byId.set(r.id, pickNewerRecord(byId.get(r.id), r));
+      });
+      fsDocs.forEach(r => {
+        if (r?.id) byId.set(r.id, pickNewerRecord(byId.get(r.id), r));
+      });
+      activeEntry.remoteDocs = Array.from(byId.values());
+      activeEntry.hasRemoteData = true;
+      activeEntry.lastSyncedAt = Date.now();
+      activeEntry.subscribers.forEach(fn => {
+        try {
+          fn();
+        } catch {}
+      });
+    };
+
+    const pullFromCloudSql = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      fetchCaRecordsFromCloudSql({ classGrade: classGrade || undefined }, getFirebaseIdToken)
+        .then(records => {
+          if (!records) return;
+          sqlDocs = records;
+          activeEntry.hasServerSnapshot = true;
+          activeEntry.hasListenerError = false;
+          rebuildClassDocs();
+        })
+        .catch(() => {});
+    };
+    activeEntry.refreshSql = pullFromCloudSql;
+
+    pullFromCloudSql();
+    if (typeof window !== 'undefined') {
+      const handleRefresh = () => pullFromCloudSql();
+      const handleVis = () => {
+        if (document.visibilityState === 'visible') pullFromCloudSql();
+      };
+      window.addEventListener('caRecordsUpdated', handleRefresh);
+      window.addEventListener('online', handleRefresh);
+      document.addEventListener('visibilitychange', handleVis);
+      activeEntry.unsubscribes.push(() => {
+        window.removeEventListener('caRecordsUpdated', handleRefresh);
+        window.removeEventListener('online', handleRefresh);
+        document.removeEventListener('visibilitychange', handleVis);
+      });
+    }
+
+    if (!isFirestoreQuotaExhausted()) {
+      try {
+        const q = classGrade ? buildCaClassQuery(classGrade) : query(collection(db, 'caRecords'), limit(1500));
+        const unsub = attachGuardedSnapshot(() =>
+          onSnapshot(
+            q,
+            { includeMetadataChanges: false },
+            snapshot => {
+              const list: StudentAssessmentRecord[] = [];
+              snapshot.forEach(docSnap => {
+                list.push({ ...(docSnap.data() as StudentAssessmentRecord), id: docSnap.id });
+              });
+              fsDocs = list;
+              activeEntry.hasListenerError = false;
+              if (!snapshot.metadata.fromCache) {
+                activeEntry.hasServerSnapshot = true;
+              }
+              rebuildClassDocs();
+            },
+            err => {
+              if (!activeEntry.hasServerSnapshot) {
+                activeEntry.hasListenerError = true;
+              }
+              reportFirestoreQuotaIfNeeded(err);
+              console.warn('Shared class broadsheet listener notice:', err);
+              activeEntry.subscribers.forEach(fn => {
+                try {
+                  fn();
+                } catch {}
+              });
+            }
+          )
+        );
+        activeEntry.unsubscribes.push(unsub);
+      } catch (err) {
+        if (!activeEntry.hasServerSnapshot) {
+          activeEntry.hasListenerError = true;
+        }
+        console.warn('Unable to attach shared class broadsheet listener:', err);
+      }
+    }
+  } else if (Date.now() - entry.lastSyncedAt > 15_000) {
+    entry.refreshSql?.();
+  }
+
+  if (entry.lingerTimer) {
+    clearTimeout(entry.lingerTimer);
+    entry.lingerTimer = null;
+  }
+  entry.subscribers.add(onNotify);
+
+  const release = () => {
+    entry!.subscribers.delete(onNotify);
+    if (entry!.subscribers.size === 0 && !entry!.lingerTimer) {
+      entry!.lingerTimer = setTimeout(() => {
+        if (entry!.subscribers.size === 0) {
+          entry!.unsubscribes.forEach(u => {
+            try {
+              u();
+            } catch {}
+          });
+          sharedClassCaStreams.delete(key);
+        }
+      }, CA_STREAM_LINGER_MS);
+    }
+  };
+
+  return { entry, release };
+}
+
+function retainSharedStudentCaStream(
+  studentId: string,
+  admissionNumber: string,
+  onNotify: () => void
+): { entry: SharedCaStreamEntry; release: () => void } {
+  const cleanId = (studentId || '').trim();
+  const cleanAdm = (admissionNumber || '').trim();
+  const normAdm = cleanAdm.toUpperCase();
+  const streamKey = `${cleanId}::${normAdm}`;
+
+  let entry = sharedStudentCaStreams.get(streamKey);
+  if (!entry) {
+    entry = {
+      remoteDocs: [],
+      hasRemoteData: false,
+      hasServerSnapshot: false,
+      hasListenerError: false,
+      lastSyncedAt: 0,
+      subscribers: new Set(),
+      unsubscribes: [],
+      lingerTimer: null
+    };
+    sharedStudentCaStreams.set(streamKey, entry);
+
+    const activeEntry = entry;
+    let sqlDocs: StudentAssessmentRecord[] = [];
+    const slotDocs = new Map<number, StudentAssessmentRecord[]>();
+    const serverFlags = new Map<number, boolean>();
+
+    const rebuildRemoteDocs = () => {
+      const byId = new Map<string, StudentAssessmentRecord>();
+      sqlDocs.forEach(r => {
+        if (r?.id) byId.set(r.id, pickNewerRecord(byId.get(r.id), r));
+      });
+      slotDocs.forEach(list => {
+        list.forEach(r => byId.set(r.id, pickNewerRecord(byId.get(r.id), r)));
+      });
+      activeEntry.remoteDocs = Array.from(byId.values());
+      activeEntry.hasRemoteData = true;
+      activeEntry.lastSyncedAt = Date.now();
+      activeEntry.subscribers.forEach(fn => {
+        try {
+          fn();
+        } catch {}
+      });
+    };
+
+    const pullFromCloudSql = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      fetchCaRecordsFromCloudSql(
+        {
+          studentId: cleanId || undefined,
+          admissionNumber: cleanAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm) ? cleanAdm : undefined
+        },
+        getFirebaseIdToken
+      )
+        .then(records => {
+          if (!records) return;
+          sqlDocs = records;
+          activeEntry.hasServerSnapshot = true;
+          activeEntry.hasListenerError = false;
+          rebuildRemoteDocs();
+        })
+        .catch(() => {});
+    };
+    activeEntry.refreshSql = pullFromCloudSql;
+
+    pullFromCloudSql();
+    if (typeof window !== 'undefined') {
+      const handleRefresh = () => pullFromCloudSql();
+      const handleVis = () => {
+        if (document.visibilityState === 'visible') pullFromCloudSql();
+      };
+      window.addEventListener('caRecordsUpdated', handleRefresh);
+      window.addEventListener('online', handleRefresh);
+      document.addEventListener('visibilitychange', handleVis);
+      activeEntry.unsubscribes.push(() => {
+        window.removeEventListener('caRecordsUpdated', handleRefresh);
+        window.removeEventListener('online', handleRefresh);
+        document.removeEventListener('visibilitychange', handleVis);
+      });
+    }
+
+    if (!isFirestoreQuotaExhausted()) {
+      try {
+        const colRef = collection(db, 'caRecords');
+        const queries: Array<Query<DocumentData>> = [];
+        if (cleanId) {
+          queries.push(query(colRef, where('studentId', '==', cleanId), limit(150)));
+        }
+        if (cleanAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm)) {
+          const admVariants = Array.from(new Set([cleanAdm, normAdm])).filter(Boolean);
+          if (admVariants.length === 1) {
+            queries.push(query(colRef, where('admissionNumber', '==', admVariants[0]), limit(150)));
+          } else if (admVariants.length > 1) {
+            queries.push(query(colRef, where('admissionNumber', 'in', admVariants), limit(150)));
+          }
+        }
+        if (queries.length === 0) {
+          queries.push(query(colRef, limit(150)));
+        }
+
+        queries.forEach((q, slotIdx) => {
+          serverFlags.set(slotIdx, false);
+          const unsub = attachGuardedSnapshot(() =>
+            onSnapshot(
+              q,
+              { includeMetadataChanges: false },
+              snapshot => {
+                serverFlags.set(slotIdx, !snapshot.metadata.fromCache);
+                activeEntry.hasServerSnapshot =
+                  sqlDocs.length > 0 ||
+                  (!activeEntry.hasListenerError && Array.from(serverFlags.values()).every(Boolean));
+                const list: StudentAssessmentRecord[] = [];
+                snapshot.forEach(docSnap => {
+                  list.push({ ...(docSnap.data() as StudentAssessmentRecord), id: docSnap.id });
+                });
+                slotDocs.set(slotIdx, list);
+                rebuildRemoteDocs();
+              },
+              err => {
+                if (sqlDocs.length === 0) {
+                  activeEntry.hasListenerError = true;
+                  activeEntry.hasServerSnapshot = false;
+                }
+                reportFirestoreQuotaIfNeeded(err);
+                console.warn('Student CA live listener fallback:', err);
+                activeEntry.subscribers.forEach(fn => {
+                  try {
+                    fn();
+                  } catch {}
+                });
+              }
+            )
+          );
+          activeEntry.unsubscribes.push(unsub);
+        });
+      } catch (err) {
+        if (sqlDocs.length === 0) {
+          activeEntry.hasListenerError = true;
+        }
+        console.warn('Unable to attach shared student CA listener:', err);
+      }
+    }
+  } else if (Date.now() - entry.lastSyncedAt > 15_000) {
+    entry.refreshSql?.();
+  }
+
+  if (entry.lingerTimer) {
+    clearTimeout(entry.lingerTimer);
+    entry.lingerTimer = null;
+  }
+  entry.subscribers.add(onNotify);
+
+  const release = () => {
+    entry!.subscribers.delete(onNotify);
+    if (entry!.subscribers.size === 0 && !entry!.lingerTimer) {
+      entry!.lingerTimer = setTimeout(() => {
+        if (entry!.subscribers.size === 0) {
+          entry!.unsubscribes.forEach(u => {
+            try {
+              u();
+            } catch {}
+          });
+          sharedStudentCaStreams.delete(streamKey);
+        }
+      }, CA_STREAM_LINGER_MS);
+    }
+  };
+
+  return { entry, release };
 }
 
 // Continuous Assessment / Master Gradebook Records
@@ -6334,6 +7766,7 @@ export async function fetchAssessmentRecords(
   studentId?: string,
   forceServer = false
 ): Promise<StudentAssessmentRecord[]> {
+  await ensureDurableCaHydrated();
   const flushTask =
     pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)
       ? flushDirtyCaRecords().catch(() => null)
@@ -6358,13 +7791,62 @@ export async function fetchAssessmentRecords(
     }
   });
 
+  // Reuse warm shared class CA stream in memory if recently synced & not forceServer
+  const normClassKey = classGrade ? normalizeClassCode(classGrade) : '';
+  const warmClassStream = normClassKey ? sharedClassCaStreams.get(normClassKey) : undefined;
+  if (
+    !forceServer &&
+    warmClassStream &&
+    warmClassStream.hasRemoteData &&
+    warmClassStream.hasServerSnapshot &&
+    !warmClassStream.hasListenerError &&
+    Date.now() - warmClassStream.lastSyncedAt < 25_000
+  ) {
+    warmClassStream.remoteDocs.forEach(rec => {
+      if (!deleted.has(rec.id) && !pendingCaRecordDeletes.has(rec.id) && matchesFilters(rec)) {
+        mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
+      }
+    });
+    pendingCaRecordSaves.forEach((pRec, id) => {
+      if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
+        mergedMap[id] = pickNewerRecord(mergedMap[id], pRec);
+      }
+    });
+    return deduplicateCaRecordsByEntity(Object.values(mergedMap));
+  }
+
   try {
     const queries = buildQueries();
-    const [, , { docs, isAuthoritative }] = await Promise.all([
+    const sqlFetchTask = fetchCaRecordsFromCloudSql(
+      {
+        classGrade: classGrade || undefined,
+        studentId: studentId || undefined,
+        academicSession: academicSession || undefined,
+        term: term || undefined,
+        subjectId: subjectName ? undefined : subjectId || undefined
+      },
+      getFirebaseIdToken
+    ).catch(() => null);
+
+    const firestoreTask = isFirestoreQuotaExhausted()
+      ? Promise.resolve({ docs: [] as Array<{ id: string; data: StudentAssessmentRecord }>, isAuthoritative: false, hadError: false })
+      : executeSingleFieldCaQueries(queries, forceServer);
+
+    const [, , { docs, isAuthoritative }, sqlRecords] = await Promise.all([
       flushTask,
       syncStateTask,
-      executeSingleFieldCaQueries(queries, forceServer)
+      firestoreTask,
+      sqlFetchTask
     ]);
+
+    if (Array.isArray(sqlRecords)) {
+      sqlRecords.forEach(rec => {
+        if (!rec?.id || deleted.has(rec.id) || pendingCaRecordDeletes.has(rec.id)) return;
+        if (matchesFilters(rec)) {
+          mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
+        }
+      });
+    }
 
     docs.forEach(({ id, data }) => {
       if (deleted.has(id) || pendingCaRecordDeletes.has(id)) return;
@@ -6381,11 +7863,13 @@ export async function fetchAssessmentRecords(
       }
     });
 
-    if (isAuthoritative || docs.length > 0) {
+    const sqlAuthoritative = Array.isArray(sqlRecords);
+    if (isAuthoritative || sqlAuthoritative || docs.length > 0) {
       const preserved = allLocal.filter(r => !matchesFilters(r));
       writeLocalCaRecordsMerged([...preserved, ...Object.values(mergedMap)]);
     }
   } catch (error) {
+    reportFirestoreQuotaIfNeeded(error);
     console.warn('Fallback fetching CA records from local cache:', error);
     pendingCaRecordSaves.forEach((pRec, id) => {
       if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
@@ -6397,7 +7881,7 @@ export async function fetchAssessmentRecords(
   return deduplicateCaRecordsByEntity(Object.values(mergedMap));
 }
 
-// Live real-time subscription for Teacher & Admin Broadsheet (syncs across all devices immediately)
+// Live real-time subscription for Teacher & Admin Broadsheet (pooled by classGrade so switching subjects consumes zero extra reads)
 export function subscribeClassSubjectAssessmentRecords(
   subjectId: string,
   classGrade: string,
@@ -6406,19 +7890,20 @@ export function subscribeClassSubjectAssessmentRecords(
   subjectName: string | undefined,
   callback: (records: StudentAssessmentRecord[]) => void
 ): () => void {
+  void ensureDurableCaHydrated();
   if (pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
     flushDirtyCaRecords().catch(() => {});
   }
 
-  const { deleted, matchesFilters, buildQueries } = buildCaFilterContext(
+  const { deleted, matchesFilters } = buildCaFilterContext(
     subjectId,
     classGrade,
     academicSession,
     term,
     subjectName
   );
-  const slotDocs = new Map<number, StudentAssessmentRecord[]>();
-  const unsubscribes: Array<() => void> = [];
+
+  let streamEntry: SharedCaStreamEntry | null = null;
 
   const mergeAndEmit = () => {
     const mergedMap: Record<string, StudentAssessmentRecord> = {};
@@ -6430,13 +7915,13 @@ export function subscribeClassSubjectAssessmentRecords(
       }
     });
 
-    slotDocs.forEach(list => {
-      list.forEach(rec => {
+    if (streamEntry && streamEntry.remoteDocs.length > 0) {
+      streamEntry.remoteDocs.forEach(rec => {
         if (!deleted.has(rec.id) && !pendingCaRecordDeletes.has(rec.id) && matchesFilters(rec)) {
           mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
         }
       });
-    });
+    }
 
     pendingCaRecordSaves.forEach((pRec, id) => {
       if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
@@ -6450,34 +7935,11 @@ export function subscribeClassSubjectAssessmentRecords(
     callback(deduped);
   };
 
+  const { entry, release } = retainSharedClassCaStream(classGrade, mergeAndEmit);
+  streamEntry = entry;
+
   mergeAndEmit();
   const releaseSyncState = retainSyncStateListener();
-
-  try {
-    const queries = buildQueries();
-    queries.forEach((q, idx) => {
-      const unsub = onSnapshot(
-        q,
-        { includeMetadataChanges: false },
-        snapshot => {
-          const list: StudentAssessmentRecord[] = [];
-          snapshot.forEach(docSnap => {
-            const rec = { ...(docSnap.data() as StudentAssessmentRecord), id: docSnap.id };
-            if (matchesFilters(rec)) list.push(rec);
-          });
-          slotDocs.set(idx, list);
-          mergeAndEmit();
-        },
-        err => {
-          console.warn('Broadsheet live listener notice:', err);
-          mergeAndEmit();
-        }
-      );
-      unsubscribes.push(unsub);
-    });
-  } catch (err) {
-    console.warn('Unable to attach broadsheet live listener:', err);
-  }
 
   const handleLocalSync = () => mergeAndEmit();
   if (typeof window !== 'undefined') {
@@ -6496,14 +7958,16 @@ export function subscribeClassSubjectAssessmentRecords(
   } catch {}
 
   return () => {
+    release();
     releaseSyncState();
-    unsubscribes.forEach(u => { try { u(); } catch {} });
     if (typeof window !== 'undefined') {
       window.removeEventListener('caRecordsUpdated', handleLocalSync);
       window.removeEventListener('storage', handleLocalSync);
     }
     if (bc) {
-      try { bc.close(); } catch {}
+      try {
+        bc.close();
+      } catch {}
     }
   };
 }
@@ -6558,12 +8022,18 @@ export async function deleteAssessmentRecord(recordId: string): Promise<void> {
 
   broadcastEntitySync('caRecordsUpdated', 'CA_RECORDS_UPDATED', { id: cleanId, recordId: cleanId, deleted: true });
 
-  const delPromise = Promise.all([
-    deleteDoc(doc(db, 'caRecords', cleanId)),
-    recordCloudDeletion('deletedCaRecordIds', [cleanId])
-  ]).finally(() => {
-    pendingCaRecordDeletes.delete(cleanId);
-  });
+  const sqlDel = deleteCaRecordInCloudSql(cleanId, getFirebaseIdToken).catch(() => false);
+  const delPromise = isFirestoreQuotaExhausted()
+    ? sqlDel.finally(() => {
+        pendingCaRecordDeletes.delete(cleanId);
+      })
+    : Promise.all([
+        sqlDel,
+        deleteDoc(doc(db, 'caRecords', cleanId)),
+        recordCloudDeletion('deletedCaRecordIds', [cleanId])
+      ]).finally(() => {
+        pendingCaRecordDeletes.delete(cleanId);
+      });
 
   await commitFirestoreFast(delPromise, OperationType.DELETE, `caRecords/${cleanId}`);
 }
@@ -6578,132 +8048,93 @@ export async function deleteSubmission(submissionId: string): Promise<void> {
 
   broadcastExamSync('SUBMISSIONS_UPDATED', { submissionId, deleted: true });
 
-  const delPromise = Promise.all([
-    deleteDoc(doc(db, 'submissions', submissionId)),
-    recordCloudDeletion('deletedSubmissionIds', [submissionId])
-  ]).finally(() => {
-    pendingSubmissionDeletes.delete(submissionId);
-  });
+  const sqlDel = deletePortalEntityInCloudSql('submissions', submissionId, getFirebaseIdToken).catch(() => false);
+  const delPromise = isFirestoreQuotaExhausted()
+    ? sqlDel.finally(() => {
+        pendingSubmissionDeletes.delete(submissionId);
+      })
+    : Promise.all([
+        sqlDel,
+        deleteDoc(doc(db, 'submissions', submissionId)),
+        recordCloudDeletion('deletedSubmissionIds', [submissionId])
+      ]).finally(() => {
+        pendingSubmissionDeletes.delete(submissionId);
+      });
 
   await commitFirestoreFast(delPromise, OperationType.DELETE, path);
 }
 
-// Real-time listener for a student's continuous assessment records (targeted single-field queries, no full collection scan)
+// Real-time listener for a student's continuous assessment records (pooled, quota-resilient, safe admissionNumber matching)
 export function subscribeStudentAssessmentRecords(
   studentId: string,
   admissionNumber: string,
   callback: (records: StudentAssessmentRecord[]) => void
 ): () => void {
-  const path = 'caRecords';
-  const unsubscribes: Array<() => void> = [];
-  const recordsByQuerySlot = new Map<number, StudentAssessmentRecord[]>();
-  const serverFlags = new Map<number, boolean>();
-  let hasServerSnapshot = false;
-  let hasAnyRemote = false;
-
+  void ensureDurableCaHydrated();
   if (pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
     flushDirtyCaRecords().catch(() => {});
   }
 
-  const cleanAdm = (admissionNumber || '').trim();
-  const normAdm = cleanAdm.toUpperCase();
-  const isStudentMatch = (r: Partial<StudentAssessmentRecord>) => {
-    // Strict studentId ownership: if a record carries a studentId, never match a different student sharing an admissionNumber
-    if (studentId && r.studentId) {
-      return r.studentId === studentId;
-    }
-    if (studentId && r.studentId === studentId) return true;
-    const rAdm = (r.admissionNumber || '').trim().toUpperCase();
-    return Boolean(normAdm && rAdm && rAdm === normAdm);
-  };
+  let streamEntry: SharedCaStreamEntry | null = null;
+
+  const isStudentMatch = (r: Partial<StudentAssessmentRecord>, knownIds: Set<string>) =>
+    doesCaRecordBelongToStudent(r, studentId, admissionNumber, knownIds);
 
   const mergeAndEmit = () => {
     const deleted = getTombstoneSet(DELETED_CA_RECORDS_KEY);
     const mergedMap: Record<string, StudentAssessmentRecord> = {};
+    const knownIds = new Set(
+      readLocalStudentsList()
+        .map(s => (s.id || '').trim())
+        .filter(Boolean)
+    );
 
     const allLocal = readLocalCaRecords();
 
-    if (!hasServerSnapshot) {
-      allLocal.forEach(lr => {
-        if (isStudentMatch(lr)) {
-          mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
+    // Always seed with non-deleted local records using pickNewerRecord so local/quota-blocked entries never vanish
+    allLocal.forEach(lr => {
+      if (!deleted.has(lr.id) && !pendingCaRecordDeletes.has(lr.id) && isStudentMatch(lr, knownIds)) {
+        mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
+      }
+    });
+
+    // Also inherit any already-loaded records from warm shared class streams in memory
+    sharedClassCaStreams.forEach(clsEntry => {
+      clsEntry.remoteDocs.forEach(r => {
+        if (!deleted.has(r.id) && !pendingCaRecordDeletes.has(r.id) && isStudentMatch(r, knownIds)) {
+          mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
         }
       });
-    }
+    });
 
-    if (hasAnyRemote) {
-      recordsByQuerySlot.forEach(list => {
-        list.forEach(r => {
-          if (!deleted.has(r.id) && !pendingCaRecordDeletes.has(r.id) && isStudentMatch(r)) {
-            mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
-          }
-        });
+    if (streamEntry && streamEntry.remoteDocs.length > 0) {
+      streamEntry.remoteDocs.forEach(r => {
+        if (!deleted.has(r.id) && !pendingCaRecordDeletes.has(r.id) && isStudentMatch(r, knownIds)) {
+          mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
+        }
       });
     }
 
     // Always merge durable dirty-outbox records on top
     pendingCaRecordSaves.forEach((pr, id) => {
-      if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && isStudentMatch(pr)) {
+      if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && isStudentMatch(pr, knownIds)) {
         mergedMap[id] = pickNewerRecord(mergedMap[id], pr);
       }
     });
 
     const result = deduplicateCaRecordsByEntity(Object.values(mergedMap));
-    if (hasServerSnapshot) {
-      const others = allLocal.filter(r => !isStudentMatch(r));
+    if (result.length > 0 || (streamEntry?.hasServerSnapshot && !streamEntry.hasListenerError)) {
+      const others = allLocal.filter(r => !isStudentMatch(r, knownIds));
       writeLocalCaRecordsMerged([...others, ...result]);
     }
     callback(result);
   };
 
+  const { entry, release } = retainSharedStudentCaStream(studentId, admissionNumber, mergeAndEmit);
+  streamEntry = entry;
+
   mergeAndEmit();
   const releaseSyncState = retainSyncStateListener();
-
-  try {
-    const colRef = collection(db, path);
-    const queries = [];
-    if (studentId) {
-      queries.push(query(colRef, where('studentId', '==', studentId)));
-    }
-    if (cleanAdm) {
-      queries.push(query(colRef, where('admissionNumber', '==', cleanAdm)));
-      if (normAdm !== cleanAdm) {
-        queries.push(query(colRef, where('admissionNumber', '==', normAdm)));
-      }
-    }
-    if (queries.length === 0) {
-      queries.push(colRef);
-    }
-
-    queries.forEach((q, slotIdx) => {
-      serverFlags.set(slotIdx, false);
-      const unsub = onSnapshot(
-        q,
-        { includeMetadataChanges: true },
-        snapshot => {
-          hasAnyRemote = true;
-          serverFlags.set(slotIdx, !snapshot.metadata.fromCache);
-          hasServerSnapshot = Array.from(serverFlags.values()).every(Boolean);
-          const list: StudentAssessmentRecord[] = [];
-          snapshot.forEach(docSnap => {
-            const data = docSnap.data() as StudentAssessmentRecord;
-            if (isStudentMatch(data)) {
-              list.push({ ...data, id: docSnap.id });
-            }
-          });
-          recordsByQuerySlot.set(slotIdx, list);
-          mergeAndEmit();
-        },
-        err => {
-          console.warn('Real-time score listener fallback:', err);
-          mergeAndEmit();
-        }
-      );
-      unsubscribes.push(unsub);
-    });
-  } catch (error) {
-    console.warn('Firestore onSnapshot error, falling back to local events:', error);
-  }
 
   const handleLocalUpdate = () => mergeAndEmit();
   if (typeof window !== 'undefined') {
@@ -6722,23 +8153,26 @@ export function subscribeStudentAssessmentRecords(
   } catch {}
 
   return () => {
+    release();
     releaseSyncState();
-    unsubscribes.forEach(u => { try { u(); } catch {} });
     if (typeof window !== 'undefined') {
       window.removeEventListener('caRecordsUpdated', handleLocalUpdate);
       window.removeEventListener('storage', handleLocalUpdate);
     }
     if (bc) {
-      try { bc.close(); } catch {}
+      try {
+        bc.close();
+      } catch {}
     }
   };
 }
 
-// Fetch cumulative records across all terms for a student (targeted single-field queries)
+// Fetch cumulative records across all terms for a student (targeted bounded queries)
 export async function fetchStudentAllAssessmentRecords(
   studentId: string,
   admissionNumber: string
 ): Promise<StudentAssessmentRecord[]> {
+  await ensureDurableCaHydrated();
   const path = 'caRecords';
   const flushTask =
     pendingCaRecordSaves.size > 0 && (typeof navigator === 'undefined' || navigator.onLine !== false)
@@ -6748,43 +8182,67 @@ export async function fetchStudentAllAssessmentRecords(
   const deleted = getTombstoneSet(DELETED_CA_RECORDS_KEY);
   const cleanAdm = (admissionNumber || '').trim();
   const normAdm = cleanAdm.toUpperCase();
+  const knownIds = new Set(
+    readLocalStudentsList()
+      .map(s => (s.id || '').trim())
+      .filter(Boolean)
+  );
 
-  const isStudentMatch = (r: Partial<StudentAssessmentRecord>) => {
-    if (studentId && r.studentId) {
-      return r.studentId === studentId;
-    }
-    const rAdm = (r.admissionNumber || '').trim().toUpperCase();
-    return Boolean(normAdm && rAdm && rAdm === normAdm);
-  };
+  const isStudentMatch = (r: Partial<StudentAssessmentRecord>) =>
+    doesCaRecordBelongToStudent(r, studentId, admissionNumber, knownIds);
 
   const allLocal = readLocalCaRecords();
   const mergedMap: Record<string, StudentAssessmentRecord> = {};
 
+  allLocal.forEach(lr => {
+    if (!deleted.has(lr.id) && !pendingCaRecordDeletes.has(lr.id) && isStudentMatch(lr)) {
+      mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
+    }
+  });
+
   try {
     const colRef = collection(db, path);
-    const queries = [];
+    const queries: Array<Query<DocumentData>> = [];
     if (studentId) {
-      queries.push(query(colRef, where('studentId', '==', studentId)));
+      queries.push(query(colRef, where('studentId', '==', studentId), limit(150)));
     }
-    if (cleanAdm) {
-      queries.push(query(colRef, where('admissionNumber', '==', cleanAdm)));
-      if (normAdm !== cleanAdm) {
-        queries.push(query(colRef, where('admissionNumber', '==', normAdm)));
+    if (cleanAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm)) {
+      const admVariants = Array.from(new Set([cleanAdm, normAdm])).filter(Boolean);
+      if (admVariants.length === 1) {
+        queries.push(query(colRef, where('admissionNumber', '==', admVariants[0]), limit(150)));
+      } else if (admVariants.length > 1) {
+        queries.push(query(colRef, where('admissionNumber', 'in', admVariants), limit(150)));
       }
     }
     if (queries.length === 0) {
-      queries.push(colRef);
+      queries.push(query(colRef, limit(150)));
     }
 
-    const [, , { docs, isAuthoritative }] = await Promise.all([
+    const sqlFetchTask = fetchCaRecordsFromCloudSql(
+      {
+        studentId: studentId || undefined,
+        admissionNumber: cleanAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm) ? cleanAdm : undefined
+      },
+      getFirebaseIdToken
+    ).catch(() => null);
+
+    const firestoreTask = isFirestoreQuotaExhausted()
+      ? Promise.resolve({ docs: [] as Array<{ id: string; data: StudentAssessmentRecord }>, isAuthoritative: false, hadError: false })
+      : executeSingleFieldCaQueries(queries, false);
+
+    const [, , { docs, isAuthoritative, hadError }, sqlRecords] = await Promise.all([
       flushTask,
       syncTask,
-      executeSingleFieldCaQueries(queries, false)
+      firestoreTask,
+      sqlFetchTask
     ]);
 
-    if (!isAuthoritative) {
-      allLocal.forEach(lr => {
-        if (isStudentMatch(lr)) mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
+    if (Array.isArray(sqlRecords)) {
+      sqlRecords.forEach(rec => {
+        if (!rec?.id || deleted.has(rec.id) || pendingCaRecordDeletes.has(rec.id)) return;
+        if (isStudentMatch(rec)) {
+          mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
+        }
       });
     }
 
@@ -6803,16 +8261,15 @@ export async function fetchStudentAllAssessmentRecords(
     });
 
     const result = deduplicateCaRecordsByEntity(Object.values(mergedMap));
-    if (isAuthoritative) {
+    const sqlAuthoritative = Array.isArray(sqlRecords);
+    if (((isAuthoritative && !hadError) || sqlAuthoritative) && result.length > 0) {
       const others = allLocal.filter(r => !isStudentMatch(r));
       writeLocalCaRecordsMerged([...others, ...result]);
     }
     return result;
   } catch (err) {
+    reportFirestoreQuotaIfNeeded(err);
     console.warn('Fallback fetching cumulative student records:', err);
-    allLocal.forEach(lr => {
-      if (isStudentMatch(lr)) mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
-    });
     pendingCaRecordSaves.forEach((pr, id) => {
       if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && isStudentMatch(pr)) {
         mergedMap[id] = pickNewerRecord(mergedMap[id], pr);
@@ -6876,12 +8333,30 @@ export async function updateStudentProfile(
   invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { student: mergedStudent, studentId });
 
-  const writePromise = setDoc(doc(db, 'students', studentId), cleanUpdates, { merge: true }).then(() => {
-    const curr = pendingStudentSaves.get(studentId);
-    if (curr && curr.updatedAt === mergedStudent.updatedAt) {
-      pendingStudentSaves.delete(studentId);
-    }
-  });
+  const sqlMirror = savePortalEntitiesToCloudSql(
+    'students',
+    [mergedStudent as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
+  const writePromise = isFirestoreQuotaExhausted()
+    ? sqlMirror.then(ok => {
+        if (ok) {
+          const curr = pendingStudentSaves.get(studentId);
+          if (curr && curr.updatedAt === mergedStudent.updatedAt) {
+            pendingStudentSaves.delete(studentId);
+          }
+        }
+      })
+    : Promise.all([
+        sqlMirror,
+        setDoc(doc(db, 'students', studentId), cleanUpdates, { merge: true }).then(() => {
+          const curr = pendingStudentSaves.get(studentId);
+          if (curr && curr.updatedAt === mergedStudent.updatedAt) {
+            pendingStudentSaves.delete(studentId);
+          }
+        })
+      ]);
 
   await commitFirestoreFast(writePromise, OperationType.WRITE, path);
   return mergedStudent;
@@ -6921,50 +8396,52 @@ export async function authenticateStudentWithCredentials(
   const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
 
   // Run fast targeted single-field Firestore queries in parallel instead of scanning the entire collection
-  try {
-    const targetedPromises: Array<Promise<void>> = [];
+  if (!isFirestoreQuotaExhausted()) {
+    try {
+      const targetedPromises: Array<Promise<void>> = [];
 
-    if (isEmailInput) {
-      const emailVariants = Array.from(new Set([cleanId, cleanLower]));
-      emailVariants.forEach(em => {
-        const qEmail = query(studentsCol, where('email', '==', em));
+      if (isEmailInput) {
+        const emailVariants = Array.from(new Set([cleanId, cleanLower]));
+        emailVariants.forEach(em => {
+          const qEmail = query(studentsCol, where('email', '==', em));
+          targetedPromises.push(
+            (isOnline ? getDocsServerWithFallback(qEmail, 2500) : getDocs(qEmail))
+              .then(snap => snap.forEach(d => collectStudent(d.id, d.data() as Student)))
+              .catch(() => {})
+          );
+        });
+      } else {
+        const qCode = query(studentsCol, where('accessCode', '==', cleanUpper));
         targetedPromises.push(
-          (isOnline ? getDocsServerWithFallback(qEmail, 2500) : getDocs(qEmail))
+          (isOnline ? getDocsServerWithFallback(qCode, 2500) : getDocs(qCode))
             .then(snap => snap.forEach(d => collectStudent(d.id, d.data() as Student)))
             .catch(() => {})
         );
-      });
-    } else {
-      const qCode = query(studentsCol, where('accessCode', '==', cleanUpper));
-      targetedPromises.push(
-        (isOnline ? getDocsServerWithFallback(qCode, 2500) : getDocs(qCode))
-          .then(snap => snap.forEach(d => collectStudent(d.id, d.data() as Student)))
-          .catch(() => {})
-      );
 
-      const admVariants = Array.from(new Set([cleanId, cleanUpper]));
-      admVariants.forEach(adm => {
-        const qAdm = query(studentsCol, where('admissionNumber', '==', adm));
+        const admVariants = Array.from(new Set([cleanId, cleanUpper]));
+        admVariants.forEach(adm => {
+          const qAdm = query(studentsCol, where('admissionNumber', '==', adm));
+          targetedPromises.push(
+            (isOnline ? getDocsServerWithFallback(qAdm, 2500) : getDocs(qAdm))
+              .then(snap => snap.forEach(d => collectStudent(d.id, d.data() as Student)))
+              .catch(() => {})
+          );
+        });
+
+        const directRef = doc(db, 'students', cleanId);
         targetedPromises.push(
-          (isOnline ? getDocsServerWithFallback(qAdm, 2500) : getDocs(qAdm))
-            .then(snap => snap.forEach(d => collectStudent(d.id, d.data() as Student)))
+          (isOnline ? getDocServerWithFallback(directRef, 2000) : getDoc(directRef))
+            .then(d => {
+              if (d.exists()) collectStudent(d.id, d.data() as Student);
+            })
             .catch(() => {})
         );
-      });
+      }
 
-      const directRef = doc(db, 'students', cleanId);
-      targetedPromises.push(
-        (isOnline ? getDocServerWithFallback(directRef, 2000) : getDoc(directRef))
-          .then(d => {
-            if (d.exists()) collectStudent(d.id, d.data() as Student);
-          })
-          .catch(() => {})
-      );
+      await Promise.all(targetedPromises);
+    } catch (err) {
+      console.warn('Targeted student authentication lookup warning:', err);
     }
-
-    await Promise.all(targetedPromises);
-  } catch (err) {
-    console.warn('Targeted student authentication lookup warning:', err);
   }
 
   const pickBestMatch = (pool: Student[]): { student?: Student; ambiguousAdmission?: Student[] } => {
@@ -7026,7 +8503,31 @@ export async function authenticateStudentWithCredentials(
     };
   }
 
-  const matched = resolution.student;
+  let matched = resolution.student;
+  let sqlLoginHandled = false;
+  if (!matched && !resolution.ambiguousAdmission && isOnline) {
+    const sqlLogin = await loginPortalToCloudSql(
+      { role: 'student', identifier: cleanId, password },
+      getFirebaseIdToken
+    );
+    if (sqlLogin.ok && sqlLogin.student) {
+      sqlLoginHandled = true;
+      collectStudent(sqlLogin.student.id, sqlLogin.student);
+      const localList = readLocalStudentsList();
+      const mergedList = [...localList];
+      const idx = mergedList.findIndex(s => s.id === sqlLogin.student!.id);
+      if (idx >= 0) {
+        mergedList[idx] = pickNewerStudent(mergedList[idx], sqlLogin.student);
+      } else {
+        mergedList.push(sqlLogin.student);
+      }
+      writeLocalStudentsList(mergedList);
+      matched = candidateMap.get(sqlLogin.student.id) || sqlLogin.student;
+    } else if (!sqlLogin.ok && sqlLogin.error && /password/i.test(sqlLogin.error)) {
+      return { success: false, error: sqlLogin.error };
+    }
+  }
+
   if (matched) {
     // Validate personal password (supports salted hash + automatic legacy migration)
     let needsHashUpgrade = false;
@@ -7037,43 +8538,67 @@ export async function authenticateStudentWithCredentials(
         }
         const check = await verifySecret(password.trim(), matched.password);
         if (!check.valid) {
-          const attempt = recordFailedLoginAttempt(stuRateKey);
-          void recordSecurityAuditLog({
-            actorId: matched.id,
-            actorName: matched.fullName,
-            actorRole: 'student',
-            action: 'Student Password Failed',
-            category: 'auth',
-            severity: attempt.locked ? 'critical' : 'warning',
-            targetLabel: matched.admissionNumber,
-            details: `Failed email login attempt #${attempt.failures} for ${matched.fullName}.`
-          });
-          return {
-            success: false,
-            error: attempt.locked
-              ? `Too many wrong passwords. Sign-in locked for ${attempt.remainingSeconds} seconds.`
-              : 'Incorrect personal security password. Please re-enter your password.'
-          };
+          const sqlRetry = isOnline
+            ? await loginPortalToCloudSql(
+                { role: 'student', identifier: cleanId, password },
+                getFirebaseIdToken
+              )
+            : { ok: false };
+          if (sqlRetry.ok && sqlRetry.student) {
+            sqlLoginHandled = true;
+            matched = pickNewerStudent(matched, sqlRetry.student);
+          } else {
+            const attempt = recordFailedLoginAttempt(stuRateKey);
+            void recordSecurityAuditLog({
+              actorId: matched.id,
+              actorName: matched.fullName,
+              actorRole: 'student',
+              action: 'Student Password Failed',
+              category: 'auth',
+              severity: attempt.locked ? 'critical' : 'warning',
+              targetLabel: matched.admissionNumber,
+              details: `Failed email login attempt #${attempt.failures} for ${matched.fullName}.`
+            });
+            return {
+              success: false,
+              error: attempt.locked
+                ? `Too many wrong passwords. Sign-in locked for ${attempt.remainingSeconds} seconds.`
+                : 'Incorrect personal security password. Please re-enter your password.'
+            };
+          }
+        } else {
+          needsHashUpgrade = check.needsMigration;
         }
-        needsHashUpgrade = check.needsMigration;
       }
     } else if (matched.password && password && password.trim() !== '') {
       const check = await verifySecret(password.trim(), matched.password);
       if (!check.valid) {
-        const attempt = recordFailedLoginAttempt(stuRateKey);
-        return {
-          success: false,
-          error: attempt.locked
-            ? `Too many invalid attempts. Wait ${attempt.remainingSeconds} seconds.`
-            : 'Invalid password. You have set a personal password for this account.'
-        };
+        const sqlRetry = isOnline
+          ? await loginPortalToCloudSql(
+              { role: 'student', identifier: cleanId, password },
+              getFirebaseIdToken
+            )
+          : { ok: false };
+        if (sqlRetry.ok && sqlRetry.student) {
+          sqlLoginHandled = true;
+          matched = pickNewerStudent(matched, sqlRetry.student);
+        } else {
+          const attempt = recordFailedLoginAttempt(stuRateKey);
+          return {
+            success: false,
+            error: attempt.locked
+              ? `Too many invalid attempts. Wait ${attempt.remainingSeconds} seconds.`
+              : 'Invalid password. You have set a personal password for this account.'
+          };
+        }
+      } else {
+        needsHashUpgrade = check.needsMigration;
       }
-      needsHashUpgrade = check.needsMigration;
     }
 
     // Authoritatively refresh the exact matched student document by ID before returning
     let finalStudent = matched;
-    if (isOnline) {
+    if (isOnline && !isFirestoreQuotaExhausted()) {
       try {
         const freshSnap = await getDocServerWithFallback(doc(db, 'students', matched.id), 1800);
         if (freshSnap.exists()) {
@@ -7101,6 +8626,18 @@ export async function authenticateStudentWithCredentials(
 
     if (needsHashUpgrade && password) {
       updateStudentProfile(finalStudent.id, { password: password.trim() }).catch(() => {});
+    }
+
+    if (isOnline) {
+      const ensureSqlSession = sqlLoginHandled
+        ? Promise.resolve()
+        : loginPortalToCloudSql(
+            { role: 'student', identifier: cleanId || finalStudent.accessCode || finalStudent.id, password },
+            getFirebaseIdToken
+          ).then(() => {});
+      void ensureSqlSession.finally(() => {
+        void syncDeviceSnapshotToCloudSql('student');
+      });
     }
 
     void recordSecurityAuditLog({
@@ -7144,9 +8681,10 @@ export async function authenticateStudentWithCredentials(
 export async function fetchClassAllAssessmentRecords(
   classGrade: string,
   academicSession: string,
-  term: string
+  term: string,
+  forceServer = false
 ): Promise<StudentAssessmentRecord[]> {
-  return fetchAssessmentRecords(undefined, classGrade, academicSession, term);
+  return fetchAssessmentRecords(undefined, classGrade, academicSession, term, undefined, undefined, forceServer);
 }
 
 /**
@@ -7170,8 +8708,10 @@ function writeDirtyTermReportsStorage(mapObj: Record<string, StudentTermReportDa
   try {
     if (Object.keys(mapObj).length === 0) {
       localStorage.removeItem(DIRTY_TERM_REPORTS_KEY);
+      void idbSet(DIRTY_TERM_REPORTS_KEY, {});
     } else {
-      localStorage.setItem(DIRTY_TERM_REPORTS_KEY, JSON.stringify(mapObj));
+      safeLocalStorageSet(DIRTY_TERM_REPORTS_KEY, JSON.stringify(mapObj), 'critical');
+      void idbSet(DIRTY_TERM_REPORTS_KEY, mapObj);
     }
   } catch {}
 }
@@ -7181,6 +8721,28 @@ function writeDirtyTermReportsStorage(mapObj: Record<string, StudentTermReportDa
   Object.entries(stored).forEach(([id, rep]) => {
     if (rep && id) pendingTermReportSaves.set(id, rep);
   });
+  if (typeof window !== 'undefined') {
+    void (async () => {
+      try {
+        const idbDirty = await idbGet<Record<string, StudentTermReportData>>(DIRTY_TERM_REPORTS_KEY);
+        if (idbDirty && typeof idbDirty === 'object') {
+          let added = false;
+          Object.entries(idbDirty).forEach(([id, rep]) => {
+            if (rep && id && !pendingTermReportSaves.has(id)) {
+              pendingTermReportSaves.set(id, rep);
+              added = true;
+            }
+          });
+          if (added) {
+            broadcastEntitySync('termReportsUpdated', 'TERM_REPORT_UPDATED', { hydratedFromIdb: true });
+            if (navigator.onLine !== false) {
+              flushDirtyTermReports().catch(() => {});
+            }
+          }
+        }
+      } catch {}
+    })();
+  }
 })();
 
 function stageTermReportsIntoOutbox(reports: StudentTermReportData[]): void {
@@ -7188,9 +8750,7 @@ function stageTermReportsIntoOutbox(reports: StudentTermReportData[]): void {
   reports.forEach(r => {
     pendingTermReportSaves.set(r.id, r);
     dirty[r.id] = r;
-    try {
-      localStorage.setItem(`prime_term_report_${r.id}`, JSON.stringify(r));
-    } catch {}
+    safeLocalStorageSet(`prime_term_report_${r.id}`, JSON.stringify(r), 'normal');
   });
   writeDirtyTermReportsStorage(dirty);
 
@@ -7201,7 +8761,9 @@ function stageTermReportsIntoOutbox(reports: StudentTermReportData[]): void {
     const byId = new Map<string, StudentTermReportData>();
     if (Array.isArray(list)) list.forEach(item => byId.set(item.id, item));
     reports.forEach(r => byId.set(r.id, r));
-    localStorage.setItem(allKey, JSON.stringify(Array.from(byId.values())));
+    const mergedList = Array.from(byId.values());
+    void idbSet(allKey, mergedList);
+    safeLocalStorageSet(allKey, JSON.stringify(mergedList), 'critical');
   } catch {}
 }
 
@@ -7229,7 +8791,10 @@ async function commitTermReportsBatchToFirestore(
     return false;
   }
 
-  const commitWork = async () => {
+  const sqlSavePromise = saveTermReportsToCloudSql(cleanReports, getFirebaseIdToken).catch(() => false);
+
+  const commitFirestoreWork = async (): Promise<boolean> => {
+    if (isFirestoreQuotaExhausted()) return false;
     const CHUNK_SIZE = 350;
     for (let i = 0; i < cleanReports.length; i += CHUNK_SIZE) {
       const chunk = cleanReports.slice(i, i + CHUNK_SIZE);
@@ -7239,28 +8804,34 @@ async function commitTermReportsBatchToFirestore(
       });
       await batch.commit();
     }
+    return true;
   };
 
   let timedOut = false;
-  try {
-    await Promise.race([
-      commitWork(),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => {
-          timedOut = true;
-          reject(new Error('Firestore termReports batch timed out'));
-        }, timeoutMs)
-      )
-    ]);
-    clearConfirmedDirtyTermReports(cleanReports);
-    return true;
-  } catch (err) {
+  const firestorePromise = Promise.race([
+    commitFirestoreWork(),
+    new Promise<never>((_, reject) =>
+      setTimeout(() => {
+        timedOut = true;
+        reject(new Error('Firestore termReports batch timed out'));
+      }, timeoutMs)
+    )
+  ]).catch(err => {
+    reportFirestoreQuotaIfNeeded(err);
     if (timedOut || isRetryableNetworkError(err)) {
-      console.warn('Term reports queued in durable outbox awaiting reconnection:', err);
+      console.warn('Term reports queued in durable outbox awaiting cloud sync:', err);
       return false;
     }
-    throw err;
+    console.warn('Firestore termReports batch notice (Cloud SQL still active):', err);
+    return false;
+  });
+
+  const [sqlOk, fsOk] = await Promise.all([sqlSavePromise, firestorePromise]);
+  if (sqlOk || fsOk) {
+    clearConfirmedDirtyTermReports(cleanReports);
+    return true;
   }
+  return false;
 }
 
 export async function flushDirtyTermReports(): Promise<{
@@ -7295,27 +8866,79 @@ export async function fetchStudentTermReport(
   const reportDocId = `report_${cleanStudentId}_${cleanSession}_${cleanTerm}`;
 
   const dirtyDraft = pendingTermReportSaves.get(reportDocId);
+  const normAdm = (fallbackStudent?.admissionNumber || '').trim().toUpperCase();
+  const targetTermNorm = normalizeTermCode(term);
+  const targetSessNorm = normalizeSessionCode(academicSession);
+
+  let latestReport: StudentTermReportData | null = null;
+  const considerReport = (cand?: StudentTermReportData | null) => {
+    if (!cand) return;
+    if (
+      !latestReport ||
+      new Date(cand.updatedAt || 0).getTime() >= new Date(latestReport.updatedAt || 0).getTime()
+    ) {
+      latestReport = cand;
+    }
+  };
 
   try {
-    const docRef = doc(db, 'termReports', reportDocId);
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-    const snap = isOnline
-      ? await getDocFromServer(docRef).catch(() => getDoc(docRef))
-      : await getDoc(docRef);
-    if (snap.exists()) {
-      const serverData = { id: snap.id, ...snap.data() } as StudentTermReportData;
-      if (
-        dirtyDraft &&
-        new Date(dirtyDraft.updatedAt || 0).getTime() > new Date(serverData.updatedAt || 0).getTime()
-      ) {
-        return dirtyDraft;
+    const sqlPromise = fetchTermReportsFromCloudSql(
+      {
+        studentId: studentId || undefined,
+        admissionNumber: normAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm) ? fallbackStudent?.admissionNumber || normAdm : undefined,
+        academicSession,
+        term
+      },
+      getFirebaseIdToken
+    ).catch(() => null);
+
+    const fsPromise = (async () => {
+      if (isFirestoreQuotaExhausted()) return null;
+      const docRef = doc(db, 'termReports', reportDocId);
+      const snap = await getDocServerWithFallback(docRef, 3000);
+      if (snap.exists()) {
+        return { id: snap.id, ...snap.data() } as StudentTermReportData;
       }
+
+      if (normAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm)) {
+        const admSnap = await getDocs(
+          query(collection(db, 'termReports'), where('admissionNumber', '==', fallbackStudent?.admissionNumber || normAdm), limit(12))
+        );
+        let matchedAdmReport: StudentTermReportData | null = null;
+        admSnap.forEach(d => {
+          const rep = { id: d.id, ...d.data() } as StudentTermReportData;
+          const termMatch = !targetTermNorm || normalizeTermCode(rep.term) === targetTermNorm;
+          const sessMatch = !targetSessNorm || normalizeSessionCode(rep.academicSession) === targetSessNorm;
+          if (termMatch && sessMatch) {
+            if (
+              !matchedAdmReport ||
+              new Date(rep.updatedAt || 0).getTime() >= new Date(matchedAdmReport.updatedAt || 0).getTime()
+            ) {
+              matchedAdmReport = rep;
+            }
+          }
+        });
+        return matchedAdmReport;
+      }
+      return null;
+    })();
+
+    const [sqlReports, fsReport] = await Promise.all([sqlPromise, fsPromise]);
+    if (Array.isArray(sqlReports)) {
+      sqlReports.forEach(r => considerReport(r));
+    }
+    considerReport(fsReport);
+    considerReport(dirtyDraft);
+
+    if (latestReport) {
+      const winner = latestReport as StudentTermReportData;
       try {
-        localStorage.setItem(`prime_term_report_${reportDocId}`, JSON.stringify(serverData));
+        safeLocalStorageSet(`prime_term_report_${reportDocId}`, JSON.stringify(winner), 'normal');
       } catch {}
-      return serverData;
+      return winner;
     }
   } catch (err) {
+    reportFirestoreQuotaIfNeeded(err);
     console.warn('Firestore fetch warning for termReport, checking local cache:', err);
   }
 
@@ -7325,6 +8948,20 @@ export async function fetchStudentTermReport(
     const local = localStorage.getItem(`prime_term_report_${reportDocId}`);
     if (local) {
       return JSON.parse(local) as StudentTermReportData;
+    }
+    const allRaw = localStorage.getItem('prime_term_reports_all');
+    const localList = allRaw
+      ? (JSON.parse(allRaw) as StudentTermReportData[])
+      : await idbGet<StudentTermReportData[]>('prime_term_reports_all');
+    if (Array.isArray(localList)) {
+      const match = localList.find(r => {
+        const idOk = r.studentId === studentId || r.id === reportDocId;
+        const admOk = Boolean(normAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm) && (r.admissionNumber || '').trim().toUpperCase() === normAdm);
+        const termOk = !targetTermNorm || normalizeTermCode(r.term) === targetTermNorm;
+        const sessOk = !targetSessNorm || normalizeSessionCode(r.academicSession) === targetSessNorm;
+        return (idOk || admOk) && termOk && sessOk;
+      });
+      if (match) return match;
     }
   } catch {}
 
@@ -7396,6 +9033,14 @@ export async function fetchClassTermReports(
 ): Promise<StudentTermReportData[]> {
   const mergedMap: Record<string, StudentTermReportData> = {};
   const allKey = 'prime_term_reports_all';
+  const normCls = normalizeClassCode(classGrade);
+  const normSess = normalizeSessionCode(academicSession);
+  const normTrm = normalizeTermCode(term);
+
+  const matchesClassTerm = (r: StudentTermReportData) =>
+    (!normCls || normalizeClassCode(r.classGrade) === normCls) &&
+    (!normSess || normalizeSessionCode(r.academicSession) === normSess) &&
+    (!normTrm || normalizeTermCode(r.term) === normTrm);
 
   let allLocal: StudentTermReportData[] = [];
   try {
@@ -7404,33 +9049,65 @@ export async function fetchClassTermReports(
       const parsed = JSON.parse(existing);
       if (Array.isArray(parsed)) allLocal = parsed;
     }
+    if (allLocal.length === 0) {
+      const idbReports = await idbGet<StudentTermReportData[]>(allKey);
+      if (Array.isArray(idbReports)) allLocal = idbReports;
+    }
   } catch {}
 
-  try {
-    const q = query(collection(db, 'termReports'), where('classGrade', '==', classGrade));
-    const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-    const snap = isOnline
-      ? await getDocsFromServer(q).catch(() => getDocs(q))
-      : await getDocs(q);
-    const isAuthoritative = !snap.metadata.fromCache;
+  allLocal.forEach(r => {
+    if (matchesClassTerm(r)) {
+      mergedMap[r.id] = r;
+    }
+  });
 
-    if (!isAuthoritative) {
-      allLocal.forEach(r => {
-        if (r.classGrade === classGrade && r.academicSession === academicSession && r.term === term) {
-          mergedMap[r.id] = r;
+  try {
+    const sqlPromise = fetchTermReportsFromCloudSql(
+      { classGrade, academicSession, term },
+      getFirebaseIdToken
+    ).catch(() => null);
+
+    const fsPromise = (async () => {
+      if (isFirestoreQuotaExhausted()) return { snap: null as QuerySnapshot<DocumentData> | null, isAuthoritative: false };
+      const variants = expandClassGradeVariants(classGrade);
+      const q =
+        variants.length === 1
+          ? query(collection(db, 'termReports'), where('classGrade', '==', variants[0]), limit(500))
+          : variants.length > 1
+          ? query(collection(db, 'termReports'), where('classGrade', 'in', variants), limit(500))
+          : query(collection(db, 'termReports'), limit(500));
+
+      const snap = await getDocs(q);
+      return { snap, isAuthoritative: !snap.metadata.fromCache };
+    })();
+
+    const [sqlReports, { snap, isAuthoritative }] = await Promise.all([sqlPromise, fsPromise]);
+
+    if (Array.isArray(sqlReports)) {
+      sqlReports.forEach(r => {
+        if (matchesClassTerm(r)) {
+          const prev = mergedMap[r.id];
+          if (!prev || new Date(r.updatedAt || 0).getTime() >= new Date(prev.updatedAt || 0).getTime()) {
+            mergedMap[r.id] = r;
+          }
         }
       });
     }
 
-    snap.forEach(d => {
-      const r = { id: d.id, ...d.data() } as StudentTermReportData;
-      if (r.academicSession === academicSession && r.term === term) {
-        mergedMap[r.id] = r;
-      }
-    });
+    if (snap) {
+      snap.forEach(d => {
+        const r = { id: d.id, ...d.data() } as StudentTermReportData;
+        if (matchesClassTerm(r)) {
+          const prev = mergedMap[r.id];
+          if (!prev || new Date(r.updatedAt || 0).getTime() >= new Date(prev.updatedAt || 0).getTime()) {
+            mergedMap[r.id] = r;
+          }
+        }
+      });
+    }
 
     pendingTermReportSaves.forEach(pr => {
-      if (pr.classGrade === classGrade && pr.academicSession === academicSession && pr.term === term) {
+      if (matchesClassTerm(pr)) {
         const prev = mergedMap[pr.id];
         if (!prev || new Date(pr.updatedAt || 0).getTime() >= new Date(prev.updatedAt || 0).getTime()) {
           mergedMap[pr.id] = pr;
@@ -7438,23 +9115,17 @@ export async function fetchClassTermReports(
       }
     });
 
-    if (isAuthoritative) {
-      const others = allLocal.filter(
-        r => !(r.classGrade === classGrade && r.academicSession === academicSession && r.term === term)
-      );
-      try {
-        localStorage.setItem(allKey, JSON.stringify([...others, ...Object.values(mergedMap)]));
-      } catch {}
+    if (isAuthoritative || Array.isArray(sqlReports)) {
+      const others = allLocal.filter(r => !matchesClassTerm(r));
+      const nextAll = [...others, ...Object.values(mergedMap)];
+      void idbSet(allKey, nextAll);
+      safeLocalStorageSet(allKey, JSON.stringify(nextAll), 'critical');
     }
   } catch (err) {
+    reportFirestoreQuotaIfNeeded(err);
     console.warn('Firestore fetchClassTermReports fallback to local:', err);
-    allLocal.forEach(r => {
-      if (r.classGrade === classGrade && r.academicSession === academicSession && r.term === term) {
-        mergedMap[r.id] = r;
-      }
-    });
     pendingTermReportSaves.forEach(pr => {
-      if (pr.classGrade === classGrade && pr.academicSession === academicSession && pr.term === term) {
+      if (matchesClassTerm(pr)) {
         mergedMap[pr.id] = pr;
       }
     });
@@ -7515,7 +9186,7 @@ export async function fetchSecurityAuditLogs(): Promise<SecurityAuditLog[]> {
   } catch {}
 
   try {
-    const snap = await getDocsServerWithFallback(collection(db, 'security_audit_logs'), 3500);
+    const snap = await getDocsServerWithFallback(query(collection(db, 'security_audit_logs'), limit(200)), 3500);
     const map = new Map<string, SecurityAuditLog>();
     localLogs.forEach(l => map.set(l.id, l));
     snap.forEach(d => {
@@ -7528,7 +9199,8 @@ export async function fetchSecurityAuditLogs(): Promise<SecurityAuditLog[]> {
       localStorage.setItem(LOCAL_AUDIT_LOGS_KEY, JSON.stringify(sorted));
     } catch {}
     return sorted;
-  } catch {
+  } catch (err) {
+    reportFirestoreQuotaIfNeeded(err);
     return localLogs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
   }
 }
@@ -7547,10 +9219,9 @@ export function subscribeSecurityAuditLogs(callback: (logs: SecurityAuditLog[]) 
   };
   emitLocal();
 
-  let unsub: (() => void) | null = null;
-  try {
-    unsub = onSnapshot(
-      collection(db, 'security_audit_logs'),
+  const unsub = attachGuardedSnapshot(() =>
+    onSnapshot(
+      query(collection(db, 'security_audit_logs'), limit(200)),
       snap => {
         const map = new Map<string, SecurityAuditLog>();
         snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as SecurityAuditLog));
@@ -7570,9 +9241,11 @@ export function subscribeSecurityAuditLogs(callback: (logs: SecurityAuditLog[]) 
         } catch {}
         callback(sorted);
       },
-      () => {}
-    );
-  } catch {}
+      err => {
+        reportFirestoreQuotaIfNeeded(err);
+      }
+    )
+  );
 
   const onLocal = () => emitLocal();
   window.addEventListener('auditLogsUpdated', onLocal);
@@ -7891,7 +9564,7 @@ export async function fetchAttendanceRecords(
   readLocalAttendanceRecords().forEach(r => map.set(r.id, r));
 
   try {
-    const snap = await getDocsServerWithFallback(collection(db, 'attendance_records'), 3500);
+    const snap = await getDocsServerWithFallback(query(collection(db, 'attendance_records'), limit(500)), 3500);
     snap.forEach(d => {
       const rec = { id: d.id, ...d.data() } as AttendanceRecord;
       map.set(d.id, rec);
@@ -7932,25 +9605,44 @@ export async function saveAttendanceRecord(record: AttendanceRecord): Promise<At
   return clean;
 }
 
-export function subscribeAttendanceRecords(callback: (records: AttendanceRecord[]) => void): () => void {
-  callback(readLocalAttendanceRecords().sort((a, b) => (b.date || '').localeCompare(a.date || '')));
-  let unsub: (() => void) | null = null;
-  try {
-    unsub = onSnapshot(
-      collection(db, 'attendance_records'),
+export function subscribeAttendanceRecords(
+  callback: (records: AttendanceRecord[]) => void,
+  classGradeFilter?: string
+): () => void {
+  const normFilter = normalizeClassCode(classGradeFilter);
+  const filterList = (list: AttendanceRecord[]) =>
+    (normFilter ? list.filter(r => normalizeClassCode(r.classGrade) === normFilter) : list)
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  callback(filterList(readLocalAttendanceRecords()));
+  const variants = classGradeFilter ? expandClassGradeVariants(classGradeFilter) : [];
+  const q =
+    variants.length === 1
+      ? query(collection(db, 'attendance_records'), where('classGrade', '==', variants[0]), limit(250))
+      : variants.length > 1
+      ? query(collection(db, 'attendance_records'), where('classGrade', 'in', variants), limit(250))
+      : query(collection(db, 'attendance_records'), limit(500));
+
+  const unsub = attachGuardedSnapshot(() =>
+    onSnapshot(
+      q,
       snap => {
         const map = new Map<string, AttendanceRecord>();
+        if (normFilter) {
+          readLocalAttendanceRecords().forEach(r => map.set(r.id, r));
+        }
         snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as AttendanceRecord));
-        const list = Array.from(map.values()).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-        writeLocalAttendanceRecords(list);
-        callback(list);
+        const allList = Array.from(map.values()).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+        writeLocalAttendanceRecords(allList);
+        callback(filterList(allList));
       },
-      () => {}
-    );
-  } catch {}
+      err => {
+        reportFirestoreQuotaIfNeeded(err);
+      }
+    )
+  );
 
-  const onLocal = () =>
-    callback(readLocalAttendanceRecords().sort((a, b) => (b.date || '').localeCompare(a.date || '')));
+  const onLocal = () => callback(filterList(readLocalAttendanceRecords()));
   window.addEventListener('attendanceUpdated', onLocal);
   return () => {
     if (unsub) unsub();
@@ -7997,7 +9689,7 @@ export async function fetchClassTimetables(
   const map = new Map<string, ClassTimetable>();
   readLocalTimetables().forEach(t => map.set(t.id, t));
   try {
-    const snap = await getDocsServerWithFallback(collection(db, 'class_timetables'), 3500);
+    const snap = await getDocsServerWithFallback(query(collection(db, 'class_timetables'), limit(200)), 3500);
     snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as ClassTimetable));
     writeLocalTimetables(Array.from(map.values()));
   } catch {}
@@ -8033,22 +9725,42 @@ export async function saveClassTimetable(timetable: ClassTimetable): Promise<Cla
   return clean;
 }
 
-export function subscribeClassTimetables(callback: (timetables: ClassTimetable[]) => void): () => void {
-  callback(readLocalTimetables());
-  let unsub: (() => void) | null = null;
-  try {
-    unsub = onSnapshot(
-      collection(db, 'class_timetables'),
+export function subscribeClassTimetables(
+  callback: (timetables: ClassTimetable[]) => void,
+  classGradeFilter?: string
+): () => void {
+  const normFilter = normalizeClassCode(classGradeFilter);
+  const filterList = (list: ClassTimetable[]) =>
+    normFilter ? list.filter(t => normalizeClassCode(t.classGrade) === normFilter) : list;
+
+  callback(filterList(readLocalTimetables()));
+  const variants = classGradeFilter ? expandClassGradeVariants(classGradeFilter) : [];
+  const q =
+    variants.length === 1
+      ? query(collection(db, 'class_timetables'), where('classGrade', '==', variants[0]), limit(50))
+      : variants.length > 1
+      ? query(collection(db, 'class_timetables'), where('classGrade', 'in', variants), limit(50))
+      : query(collection(db, 'class_timetables'), limit(200));
+
+  const unsub = attachGuardedSnapshot(() =>
+    onSnapshot(
+      q,
       snap => {
-        const list: ClassTimetable[] = [];
-        snap.forEach(d => list.push({ id: d.id, ...d.data() } as ClassTimetable));
-        writeLocalTimetables(list);
-        callback(list);
+        const map = new Map<string, ClassTimetable>();
+        if (normFilter) {
+          readLocalTimetables().forEach(t => map.set(t.id, t));
+        }
+        snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as ClassTimetable));
+        const allList = Array.from(map.values());
+        writeLocalTimetables(allList);
+        callback(filterList(allList));
       },
-      () => {}
-    );
-  } catch {}
-  const onLocal = () => callback(readLocalTimetables());
+      err => {
+        reportFirestoreQuotaIfNeeded(err);
+      }
+    )
+  );
+  const onLocal = () => callback(filterList(readLocalTimetables()));
   window.addEventListener('timetablesUpdated', onLocal);
   return () => {
     if (unsub) unsub();
@@ -8091,7 +9803,7 @@ export async function fetchFeeRecords(academicSession?: string, term?: string): 
   const map = new Map<string, FeeRecord>();
   readLocalFeeRecords().forEach(r => map.set(r.id, r));
   try {
-    const snap = await getDocsServerWithFallback(collection(db, 'fee_records'), 3500);
+    const snap = await getDocsServerWithFallback(query(collection(db, 'fee_records'), limit(1500)), 3500);
     snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as FeeRecord));
     writeLocalFeeRecords(Array.from(map.values()));
   } catch {}
@@ -8215,24 +9927,38 @@ export async function deleteFeeRecord(feeId: string): Promise<void> {
   } catch {}
 }
 
-export function subscribeFeeRecords(callback: (records: FeeRecord[]) => void): () => void {
-  callback(readLocalFeeRecords().sort((a, b) => (a.studentName || '').localeCompare(b.studentName || '')));
-  let unsub: (() => void) | null = null;
-  try {
-    unsub = onSnapshot(
-      collection(db, 'fee_records'),
+export function subscribeFeeRecords(
+  callback: (records: FeeRecord[]) => void,
+  studentIdFilter?: string
+): () => void {
+  const filterList = (list: FeeRecord[]) =>
+    (studentIdFilter ? list.filter(r => r.studentId === studentIdFilter) : list)
+      .sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
+
+  callback(filterList(readLocalFeeRecords()));
+  const q = studentIdFilter
+    ? query(collection(db, 'fee_records'), where('studentId', '==', studentIdFilter), limit(50))
+    : query(collection(db, 'fee_records'), limit(1500));
+
+  const unsub = attachGuardedSnapshot(() =>
+    onSnapshot(
+      q,
       snap => {
-        const list: FeeRecord[] = [];
-        snap.forEach(d => list.push({ id: d.id, ...d.data() } as FeeRecord));
-        list.sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
-        writeLocalFeeRecords(list);
-        callback(list);
+        const map = new Map<string, FeeRecord>();
+        if (studentIdFilter) {
+          readLocalFeeRecords().forEach(r => map.set(r.id, r));
+        }
+        snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as FeeRecord));
+        const allList = Array.from(map.values()).sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
+        writeLocalFeeRecords(allList);
+        callback(filterList(allList));
       },
-      () => {}
-    );
-  } catch {}
-  const onLocal = () =>
-    callback(readLocalFeeRecords().sort((a, b) => (a.studentName || '').localeCompare(b.studentName || '')));
+      err => {
+        reportFirestoreQuotaIfNeeded(err);
+      }
+    )
+  );
+  const onLocal = () => callback(filterList(readLocalFeeRecords()));
   window.addEventListener('feeRecordsUpdated', onLocal);
   return () => {
     if (unsub) unsub();

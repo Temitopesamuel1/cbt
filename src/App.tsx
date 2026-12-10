@@ -47,8 +47,8 @@ import {
   subscribeSchoolSettings,
   ensureInitialSchoolData,
   subscribeAdmins,
-  subscribeStaffMembers,
-  subscribeStudents,
+  subscribeSingleStaffMember,
+  subscribeSingleStudent,
   subscribeAllChatMessages,
   markChatMessagesDelivered,
   updateChatPresence,
@@ -57,12 +57,69 @@ import {
   signInAdminWithGoogle,
   signInTeacherWithGoogle,
   authenticateByVerifiedPasskey,
-  getExamAttempt
+  getExamAttempt,
+  FIRESTORE_UPGRADE_URL,
+  isFirestoreQuotaExhausted,
+  clearCloudSqlPortalSession,
+  syncDeviceSnapshotToCloudSql
 } from './services/firebase';
 
 const SESSION_ISSUED_KEY = 'hwhs_session_issued_at';
 const IDLE_LOCK_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes inactivity auto-lock for Admin & Faculty
 const SHOW_PARENT_PORTAL = false;
+
+const QuotaWarningBanner: React.FC = () => {
+  const [upgradeUrl, setUpgradeUrl] = useState<string | null>(() =>
+    isFirestoreQuotaExhausted() ? FIRESTORE_UPGRADE_URL : null
+  );
+  const [dismissed, setDismissed] = useState(false);
+
+  useEffect(() => {
+    if (isFirestoreQuotaExhausted()) {
+      setUpgradeUrl(FIRESTORE_UPGRADE_URL);
+    }
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ upgradeUrl?: string }>).detail;
+      setUpgradeUrl(detail?.upgradeUrl || FIRESTORE_UPGRADE_URL);
+      setDismissed(false);
+    };
+    window.addEventListener('firestoreQuotaExceeded', handler);
+    return () => window.removeEventListener('firestoreQuotaExceeded', handler);
+  }, []);
+
+  if (!upgradeUrl || dismissed) return null;
+
+  return (
+    <div className="max-w-5xl mx-auto px-4 pt-3 no-print">
+      <div className="bg-amber-50 border border-amber-300 text-amber-950 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs shadow-xs">
+        <div className="flex items-start sm:items-center gap-2.5">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+          <span>
+            <strong>Firestore daily free quota reached.</strong> Your school's free Cloud SQL PostgreSQL database and unlimited device storage remain active—teachers can keep saving scores, broadsheets, and result slips seamlessly.
+          </span>
+        </div>
+        <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+          <a
+            href={upgradeUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold transition-colors"
+          >
+            Upgrade Database
+          </a>
+          <button
+            type="button"
+            onClick={() => setDismissed(true)}
+            className="p-1 text-amber-700 hover:text-amber-950 rounded cursor-pointer"
+            aria-label="Dismiss database notice"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 export default function App() {
   // Current route state
@@ -445,6 +502,7 @@ export default function App() {
   // Keep active administrator session synchronized & enforce remote revocation or suspension
   useEffect(() => {
     if (!adminEmail) return;
+    void syncDeviceSnapshotToCloudSql('admin');
     const issuedMs = new Date(sessionIssuedAt).getTime() || 0;
     const unsub = subscribeAdmins((liveAdmins) => {
       const matched = liveAdmins.find(a => a.email.toLowerCase() === adminEmail.toLowerCase());
@@ -453,6 +511,7 @@ export default function App() {
         ? new Date(matched.sessionRevokedBefore).getTime() || 0
         : 0;
       if (matched.status === 'suspended' || (revokedMs > 0 && revokedMs > issuedMs)) {
+        clearCloudSqlPortalSession();
         setAdminEmail(null);
         setIsSessionLocked(false);
         try {
@@ -468,18 +527,18 @@ export default function App() {
     return () => unsub();
   }, [adminEmail, sessionIssuedAt]);
 
-  // Keep active teacher session synchronized in real time when edited by Admin or self (+ remote revocation check)
+  // Keep active teacher session synchronized in real time via single-document listener (+ remote revocation check)
   useEffect(() => {
     if (!teacherStaff?.id) return;
+    void syncDeviceSnapshotToCloudSql('teacher');
     const issuedMs = new Date(sessionIssuedAt).getTime() || 0;
-    const unsub = subscribeStaffMembers((liveStaff) => {
-      // Strictly match by unique staff ID first so duplicate passcodes never switch profiles
-      const matched = liveStaff.find(s => s.id === teacherStaff.id);
+    const unsub = subscribeSingleStaffMember(teacherStaff.id, (matched) => {
       if (matched) {
         const revokedMs = matched.sessionRevokedBefore
           ? new Date(matched.sessionRevokedBefore).getTime() || 0
           : 0;
         if (matched.status !== 'active' || (revokedMs > 0 && revokedMs > issuedMs)) {
+          clearCloudSqlPortalSession();
           setTeacherStaff(null);
           setIsSessionLocked(false);
           try {
@@ -514,18 +573,18 @@ export default function App() {
     return () => unsub();
   }, [teacherStaff?.id, sessionIssuedAt]);
 
-  // Keep active student session synchronized in real time across portals/devices (+ remote revocation check)
+  // Keep active student session synchronized in real time via single-document listener (+ remote revocation check)
   useEffect(() => {
     if (!studentSession?.id) return;
+    void syncDeviceSnapshotToCloudSql('student');
     const issuedMs = new Date(sessionIssuedAt).getTime() || 0;
-    const unsub = subscribeStudents((liveStudents) => {
-      // Strictly match by unique student document ID so shared admissionNumbers never swap profiles
-      const matched = liveStudents.find(s => s.id === studentSession.id);
+    const unsub = subscribeSingleStudent(studentSession.id, (matched) => {
       if (matched) {
         const revokedMs = matched.sessionRevokedBefore
           ? new Date(matched.sessionRevokedBefore).getTime() || 0
           : 0;
         if (matched.status === 'suspended' || (revokedMs > 0 && revokedMs > issuedMs)) {
+          clearCloudSqlPortalSession();
           setStudentSession(null);
           setActiveExam(null);
           setActiveSubmission(null);
@@ -564,63 +623,66 @@ export default function App() {
     return () => unsub();
   }, [studentSession?.id, sessionIssuedAt]);
 
-  // Keep active parent session synchronized in real time (+ remote revocation & suspension guard)
+  // Keep active parent session synchronized in real time via single-document listeners (+ remote revocation & suspension guard)
   useEffect(() => {
-    if (!SHOW_PARENT_PORTAL || !parentSession?.activeWardId) return;
+    if (!SHOW_PARENT_PORTAL || !parentSession?.activeWardId || parentSession.wards.length === 0) return;
     const issuedMs = new Date(sessionIssuedAt).getTime() || 0;
-    const unsub = subscribeStudents((liveStudents) => {
-      const activeLive = liveStudents.find(s => s.id === parentSession.activeWardId);
-      if (activeLive) {
-        const revokedMs = activeLive.sessionRevokedBefore
-          ? new Date(activeLive.sessionRevokedBefore).getTime() || 0
-          : 0;
-        if (activeLive.status === 'suspended' || (revokedMs > 0 && revokedMs > issuedMs)) {
-          setParentSession(null);
-          try {
-            sessionStorage.removeItem('hwhs_active_parent');
-          } catch {}
-          setExamEntryNotice(
-            activeLive.status === 'suspended'
-              ? 'Parent Portal access is unavailable because the student profile was suspended.'
-              : 'Your Parent Portal session was signed out remotely. Please sign in again.'
-          );
-          return;
+    const wardUnsubs = parentSession.wards.map(ward =>
+      subscribeSingleStudent(ward.id, (liveWard) => {
+        if (!liveWard) return;
+        if (liveWard.id === parentSession.activeWardId) {
+          const revokedMs = liveWard.sessionRevokedBefore
+            ? new Date(liveWard.sessionRevokedBefore).getTime() || 0
+            : 0;
+          if (liveWard.status === 'suspended' || (revokedMs > 0 && revokedMs > issuedMs)) {
+            setParentSession(null);
+            try {
+              sessionStorage.removeItem('hwhs_active_parent');
+            } catch {}
+            setExamEntryNotice(
+              liveWard.status === 'suspended'
+                ? 'Parent Portal access is unavailable because the student profile was suspended.'
+                : 'Your Parent Portal session was signed out remotely. Please sign in again.'
+            );
+            return;
+          }
         }
-      }
 
-      setParentSession(prev => {
-        if (!prev) return null;
-        let changed = false;
-        const nextWards = prev.wards
-          .map(w => {
-            const live = liveStudents.find(ls => ls.id === w.id);
-            if (!live) return w;
-            if (live.updatedAt !== w.updatedAt || live.resultWithheld !== w.resultWithheld) {
-              changed = true;
-              return live;
-            }
-            return w;
-          })
-          .filter(w => w.status !== 'suspended');
+        setParentSession(prev => {
+          if (!prev) return null;
+          let changed = false;
+          const nextWards = prev.wards
+            .map(w => {
+              if (w.id !== liveWard.id) return w;
+              if (liveWard.updatedAt !== w.updatedAt || liveWard.resultWithheld !== w.resultWithheld || liveWard.status !== w.status) {
+                changed = true;
+                return liveWard;
+              }
+              return w;
+            })
+            .filter(w => w.status !== 'suspended');
 
-        if (!changed && nextWards.length === prev.wards.length) return prev;
-        if (nextWards.length === 0) {
+          if (!changed && nextWards.length === prev.wards.length) return prev;
+          if (nextWards.length === 0) {
+            try {
+              sessionStorage.removeItem('hwhs_active_parent');
+            } catch {}
+            return null;
+          }
+          const nextState = {
+            wards: nextWards,
+            activeWardId: nextWards.some(w => w.id === prev.activeWardId) ? prev.activeWardId : nextWards[0].id
+          };
           try {
-            sessionStorage.removeItem('hwhs_active_parent');
+            sessionStorage.setItem('hwhs_active_parent', JSON.stringify(nextState));
           } catch {}
-          return null;
-        }
-        const nextState = {
-          wards: nextWards,
-          activeWardId: nextWards.some(w => w.id === prev.activeWardId) ? prev.activeWardId : nextWards[0].id
-        };
-        try {
-          sessionStorage.setItem('hwhs_active_parent', JSON.stringify(nextState));
-        } catch {}
-        return nextState;
-      });
-    });
-    return () => unsub();
+          return nextState;
+        });
+      })
+    );
+    return () => {
+      wardUnsubs.forEach(u => u());
+    };
   }, [parentSession?.activeWardId, sessionIssuedAt]);
 
   // Idle auto-lock timer for Admin & Teacher consoles (disabled during student CBT exams)
@@ -695,6 +757,7 @@ export default function App() {
   };
 
   const handleAdminLogout = () => {
+    clearCloudSqlPortalSession();
     setAdminEmail(null);
     setIsSessionLocked(false);
     try {
@@ -716,6 +779,7 @@ export default function App() {
   };
 
   const handleTeacherLogout = () => {
+    clearCloudSqlPortalSession();
     setTeacherStaff(null);
     setIsSessionLocked(false);
     try {
@@ -741,6 +805,7 @@ export default function App() {
   };
 
   const handleStudentLogout = () => {
+    clearCloudSqlPortalSession();
     setStudentSession(null);
     setActiveExam(null);
     setActiveSubmission(null);
@@ -772,6 +837,7 @@ export default function App() {
   };
 
   const handleParentLogout = () => {
+    clearCloudSqlPortalSession();
     setParentSession(null);
     try {
       sessionStorage.removeItem('hwhs_active_parent');
@@ -929,6 +995,7 @@ export default function App() {
             </div>
           </div>
         )}
+        <QuotaWarningBanner />
         {/* LANDING GATEWAY (also serves hidden Parent Portal paths for now) */}
         {(currentRoute === '/' || (!SHOW_PARENT_PORTAL && currentRoute.startsWith('/parent'))) && (
           <LandingGateway onNavigate={navigate} settings={schoolSettings} />

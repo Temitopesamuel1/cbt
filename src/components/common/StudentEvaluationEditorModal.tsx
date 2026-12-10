@@ -59,7 +59,7 @@ export const StudentEvaluationEditorModal: React.FC<StudentEvaluationEditorModal
     noInClass: 13,
     department: student.department || '',
     category: 'SENIOR SECONDARY',
-    classAverage: '62.6%',
+    classAverage: '',
     behaviours: { ...DEFAULT_PSYCHOMOTOR },
     skills: { ...DEFAULT_SKILLS },
     classTeacherRemarks: "STAY FOCUS AND YOU'LL REACH YOUR GOALS.",
@@ -241,13 +241,13 @@ export const StudentEvaluationEditorModal: React.FC<StudentEvaluationEditorModal
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Class Average on Slip</label>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Class Average Override (Optional)</label>
                 <input
                   type="text"
-                  value={formData.classAverage || '62.6%'}
+                  value={formData.classAverage || ''}
                   onChange={(e) => setFormData({ ...formData, classAverage: e.target.value })}
                   className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg font-bold"
-                  placeholder="e.g. 62.6%"
+                  placeholder="Auto-computed if blank"
                 />
               </div>
             </div>

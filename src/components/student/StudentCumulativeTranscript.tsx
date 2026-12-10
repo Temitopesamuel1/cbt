@@ -20,6 +20,7 @@ import {
   resolveCaWeights,
   calculateGradePoint,
   getAcademicStanding,
+  normalizeDisplayGrade,
   CumulativeTermRecord,
   CumulativeStudentTranscript,
   hasTeacherEnteredSubjectScores
@@ -342,7 +343,7 @@ export const StudentCumulativeTranscript: React.FC<StudentCumulativeTranscriptPr
                           <td className="py-2.5 px-2 text-center font-mono font-bold text-slate-900">{r.totalScore}</td>
                           <td className="py-2.5 px-2 text-center">
                             <span className="px-1.5 py-0.5 rounded font-mono font-bold text-[11px] bg-slate-100 text-slate-900">
-                              {r.grade}
+                              {normalizeDisplayGrade(r.grade, r.totalScore, r.manualGradeEdit)}
                             </span>
                           </td>
                           <td className="py-2.5 px-2 text-center font-mono font-bold text-blue-900">
@@ -366,17 +367,14 @@ export const StudentCumulativeTranscript: React.FC<StudentCumulativeTranscriptPr
 
         {/* Grading Scale Reference */}
         <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-[10px] text-slate-500 space-y-1">
-          <strong className="text-slate-700 block uppercase">Official 5-Point University Grading Key:</strong>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 font-mono">
-            <span>75-100%: <strong>A1 (5.00 Pts - Distinction)</strong></span>
-            <span>70-74%: <strong>B2 (4.00 Pts - Very Good)</strong></span>
-            <span>65-69%: <strong>B3 (3.50 Pts - Good)</strong></span>
-            <span>60-64%: <strong>C4 (3.00 Pts - Credit)</strong></span>
-            <span>55-59%: <strong>C5 (2.50 Pts - Credit)</strong></span>
-            <span>50-54%: <strong>C6 (2.00 Pts - Credit)</strong></span>
-            <span>45-49%: <strong>D7 (1.50 Pts - Pass)</strong></span>
-            <span>40-44%: <strong>E8 (1.00 Pts - Pass)</strong></span>
-            <span>0-39%: <strong>F9 (0.00 Pts - Fail)</strong></span>
+          <strong className="text-slate-700 block uppercase">Official 5-Point Grading Key:</strong>
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2 font-mono">
+            <span>75-100%: <strong>A (5.00 Pts - Excellent)</strong></span>
+            <span>65-74%: <strong>B (4.00 Pts - Very Good)</strong></span>
+            <span>50-64%: <strong>C (3.00 Pts - Credit)</strong></span>
+            <span>45-49%: <strong>D (2.00 Pts - Pass)</strong></span>
+            <span>40-44%: <strong>E (1.00 Pts - Fair)</strong></span>
+            <span>0-39%: <strong>F (0.00 Pts - Fail)</strong></span>
           </div>
         </div>
 

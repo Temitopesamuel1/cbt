@@ -28,18 +28,22 @@ import {
   DEFAULT_SKILLS,
   CaWeightsConfig,
   resolveCaWeights,
-  hasTeacherEnteredSubjectScores
+  hasTeacherEnteredSubjectScores,
+  calculateGrade,
+  normalizeDisplayGrade
 } from '../../types/cbt';
 import {
   fetchStudentTermReport,
   saveStudentTermReport,
   subscribeStudentAssessmentRecords,
+  fetchClassAllAssessmentRecords,
   saveAssessmentBatch,
   deleteAssessmentRecord,
   fetchSubjects,
   saveSchoolSettings,
   subscribeSchoolSettings,
-  publishResultVerificationRecord
+  publishResultVerificationRecord,
+  doesCaRecordBelongToStudent
 } from '../../services/firebase';
 import { compressLogoFile } from '../../services/imageUtils';
 import { DEFAULT_SCHOOL_SETTINGS, DEFAULT_SUBJECTS } from '../../data/initialSchoolData';
@@ -72,6 +76,7 @@ interface HwsOfficialResultSlipProps {
   orientation?: ResultPrintOrientation;
   onOrientationChange?: (orientation: ResultPrintOrientation) => void;
   disableLiveSettingsSync?: boolean;
+  computedClassAverage?: string;
   onSaved?: (updated: StudentTermReportData) => void;
   onClose?: () => void;
 }
@@ -123,13 +128,14 @@ const DEFAULT_CUSTOM_LABELS: Record<string, string> = {
   sk_handlingOfTools: 'HANDLING OF TOOLS & LAB.'
 };
 
-const calculateHwsGrade = (score: number, maxTotal = 100): { grade: string; remark: string } => {
-  const pct = maxTotal > 0 ? (score / maxTotal) * 100 : score;
-  if (pct >= 75) return { grade: 'A', remark: 'EXCELLENT' };
-  if (pct >= 60) return { grade: 'B', remark: 'V.GOOD' };
-  if (pct >= 50) return { grade: 'C', remark: 'GOOD' };
-  if (pct >= 40) return { grade: 'D', remark: 'FAIR' };
-  return { grade: 'F9', remark: 'FAIL' };
+const calculateHwsGrade = (
+  score: number,
+  maxTotal = 100,
+  customScale?: SchoolSettings['gradingScale']
+): { grade: string; remark: string } => {
+  const pct = maxTotal > 0 ? Math.round((score / maxTotal) * 100) : score;
+  const info = calculateGrade(pct, customScale);
+  return { grade: info.grade, remark: info.remark.toUpperCase() };
 };
 
 const resolveFirstCa = (rec: StudentAssessmentRecord): number => {
@@ -159,7 +165,7 @@ const normalizeSubjectKey = (name?: string) =>
   (name || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 
 const hasEnteredScores = (r: StudentAssessmentRecord): boolean =>
-  hasTeacherEnteredSubjectScores(r);
+  hasTeacherEnteredSubjectScores(r) || Boolean(r.manualGradeEdit);
 
 export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   student,
@@ -175,6 +181,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   orientation,
   onOrientationChange,
   disableLiveSettingsSync = false,
+  computedClassAverage,
   onSaved,
   onClose
 }) => {
@@ -323,15 +330,22 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   );
   const [editableRows, setEditableRows] = useState<StudentAssessmentRecord[] | null>(null);
   const [removedRecordIds, setRemovedRecordIds] = useState<string[]>([]);
+  const dirtyRowKeysRef = useRef<Set<string>>(new Set());
   // Default immediately to inline edit mode when teacher/admin opens an editable slip
   const [isEditingInline, setIsEditingInline] = useState<boolean>(isEditable);
   const [selectedAddSubjectId, setSelectedAddSubjectId] = useState<string>('');
   const [isSaving, setIsSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+  const [autoClassAverage, setAutoClassAverage] = useState<string>('');
 
   useEffect(() => {
     setIsEditingInline(isEditable);
   }, [isEditable]);
+
+  useEffect(() => {
+    dirtyRowKeysRef.current.clear();
+    setRemovedRecordIds([]);
+  }, [student.id, academicSession, term]);
 
   const getLabel = (key: string) =>
     (formData.customLabels && formData.customLabels[key] !== undefined
@@ -440,13 +454,62 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         const matching = records.filter(r => {
           const rTerm = normalizeTermCode(r.term);
           if (targetTerm && rTerm && rTerm !== targetTerm) return false;
-          return hasTeacherEnteredSubjectScores(r);
+          return hasEnteredScores(r);
         });
         setLiveCaRecords(matching);
       }
     );
     return () => unsub();
   }, [student.id, student.admissionNumber, term, subjectRecords]);
+
+  // Auto-compute true class average from all scored class CA records when not explicitly passed or saved
+  useEffect(() => {
+    if (computedClassAverage || formData.classAverage || disableLiveSettingsSync) return;
+    const cls = (formData.classGrade || student.classGrade || '').trim();
+    const sess = (formData.academicSession || academicSession || '').trim();
+    const trm = (formData.term || term || '1st Term') as '1st Term' | '2nd Term' | '3rd Term';
+    if (!cls) return;
+
+    let active = true;
+    fetchClassAllAssessmentRecords(cls, sess, trm, true)
+      .then((recs) => {
+        if (!active || !Array.isArray(recs) || recs.length === 0) return;
+        const perStudent = new Map<string, { sum: number; count: number }>();
+        recs.forEach(r => {
+          if (!r || (!hasTeacherEnteredSubjectScores(r) && !(Number(r.totalScore) > 0))) return;
+          const total = Number(r.totalScore || 0);
+          if (total <= 0 && !r.manualScoreEdit) return;
+          const key = (r.studentId || r.admissionNumber || '').trim();
+          if (!key) return;
+          const prev = perStudent.get(key) || { sum: 0, count: 0 };
+          prev.sum += total;
+          prev.count += 1;
+          perStudent.set(key, prev);
+        });
+        const studentAvgs = Array.from(perStudent.values())
+          .filter(v => v.count > 0)
+          .map(v => v.sum / v.count);
+        if (studentAvgs.length > 0) {
+          const avg = studentAvgs.reduce((a, b) => a + b, 0) / studentAvgs.length;
+          setAutoClassAverage(`${avg.toFixed(1)}%`);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [
+    computedClassAverage,
+    formData.classAverage,
+    formData.classGrade,
+    formData.academicSession,
+    formData.term,
+    student.classGrade,
+    academicSession,
+    term,
+    disableLiveSettingsSync
+  ]);
 
   // Build dynamic subject rows ONLY from subjects actually entered by teachers (+ any unsaved draftRecords)
   const computedSubjects = useMemo<StudentAssessmentRecord[]>(() => {
@@ -460,17 +523,13 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       (!isEditable && student.withheldSubjectIds ? student.withheldSubjectIds : []).map(s => normalizeSubjectKey(s))
     );
 
-    const normAdm = (student.admissionNumber || '').trim().toUpperCase();
     const combinedRaw: StudentAssessmentRecord[] = [...liveCaRecords];
 
-    // Merge any unsaved live draftRecords belonging strictly to this student for this term
+    // Merge any unsaved live draftRecords belonging to this student (by studentId or verified admissionNumber) for this term
     if (draftRecords && draftRecords.length > 0) {
       const targetTerm = normalizeTermCode(term);
       draftRecords.forEach(dr => {
-        const drAdm = (dr.admissionNumber || '').trim().toUpperCase();
-        const belongsToStudent = dr.studentId
-          ? dr.studentId === student.id
-          : Boolean(normAdm && drAdm && drAdm === normAdm);
+        const belongsToStudent = doesCaRecordBelongToStudent(dr, student.id, student.admissionNumber);
         const drTerm = normalizeTermCode(dr.term);
         const termMatches = !targetTerm || !drTerm || drTerm === targetTerm;
         if (belongsToStudent && termMatches) {
@@ -545,7 +604,11 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       const firstCa = resolveFirstCa(rec);
       const secondCa = resolveSecondCa(rec);
       const total = Math.min(maxTotal, (rec.assignmentScore || 0) + firstCa + secondCa + (rec.examScore || 0));
-      const gradeInfo = (total > 0 || rec.explicitlySaved) ? calculateHwsGrade(total, maxTotal) : { grade: '', remark: '' };
+      const scale = (liveSettings || settings)?.gradingScale;
+      const gradeInfo = (total > 0 || rec.explicitlySaved) ? calculateHwsGrade(total, maxTotal, scale) : { grade: '', remark: '' };
+      const resolvedGrade = rec.grade
+        ? normalizeDisplayGrade(rec.grade, maxTotal > 0 ? Math.round((total / maxTotal) * 100) : total, rec.manualGradeEdit)
+        : gradeInfo.grade;
 
       resultRows.push({
         ...rec,
@@ -555,7 +618,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         testScore: firstCa,
         projectScore: secondCa,
         totalScore: total,
-        grade: rec.grade || gradeInfo.grade,
+        grade: resolvedGrade,
         remark: (rec.remark || gradeInfo.remark).toUpperCase()
       });
     });
@@ -575,9 +638,9 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     });
 
     return resultRows;
-  }, [liveCaRecords, draftRecords, schoolSubjects, student, academicSession, term, isEditable, caMeta]);
+  }, [liveCaRecords, draftRecords, schoolSubjects, student, academicSession, term, isEditable, caMeta, liveSettings, settings]);
 
-  // Keep editableRows hydrated cleanly when computedSubjects changes & user hasn't modified rows yet
+  // Keep editableRows hydrated cleanly when computedSubjects changes & preserve actively edited rows
   useEffect(() => {
     if (!isEditable) {
       setEditableRows(null);
@@ -587,12 +650,33 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       if (!prev) {
         return computedSubjects.map(r => ({ ...r }));
       }
-      // Merge newly entered live records that weren't in prev yet
-      const existingKeys = new Set(prev.map(r => normalizeSubjectKey(r.subjectName)));
+      const removedSet = new Set(removedRecordIds);
+      const computedByKey = new Map<string, StudentAssessmentRecord>();
+      computedSubjects.forEach(r => {
+        const k = normalizeSubjectKey(r.subjectName || r.subjectId);
+        if (k && !removedSet.has(r.id)) {
+          computedByKey.set(k, r);
+        }
+      });
+
+      const seenKeys = new Set<string>();
+      const refreshed: StudentAssessmentRecord[] = prev.map(row => {
+        const k = normalizeSubjectKey(row.subjectName || row.subjectId);
+        if (k) seenKeys.add(k);
+        if (k && !dirtyRowKeysRef.current.has(k) && computedByKey.has(k)) {
+          return { ...computedByKey.get(k)! };
+        }
+        return row;
+      });
+
       const additions = computedSubjects
-        .filter(r => !existingKeys.has(normalizeSubjectKey(r.subjectName)) && !removedRecordIds.includes(r.id))
+        .filter(r => {
+          const k = normalizeSubjectKey(r.subjectName || r.subjectId);
+          return k && !seenKeys.has(k) && !removedSet.has(r.id) && !dirtyRowKeysRef.current.has(k);
+        })
         .map(r => ({ ...r }));
-      return additions.length > 0 ? [...prev, ...additions] : prev;
+
+      return [...refreshed, ...additions];
     });
   }, [computedSubjects, isEditable, removedRecordIds]);
 
@@ -601,6 +685,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   // Toggle between Live Edit Mode & Clean Print Preview
   const handleToggleEditMode = () => {
     if (!isEditingInline) {
+      dirtyRowKeysRef.current.clear();
       setEditableRows(computedSubjects.map(r => ({ ...r })));
       setIsEditingInline(true);
     } else {
@@ -610,6 +695,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
 
   // Sync live data back into editor rows
   const handleSyncFromBroadsheet = () => {
+    dirtyRowKeysRef.current.clear();
     setRemovedRecordIds([]);
     setEditableRows(computedSubjects.map(r => ({ ...r })));
     setSaveFeedback({ text: `Synced ${computedSubjects.length} entered subject(s) from teacher broadsheet.`, type: 'success' });
@@ -654,13 +740,17 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       } else if (field === 'teacherSignature') {
         row.teacherSignature = val;
       } else if (field === 'grade') {
-        row.grade = val.toUpperCase();
+        row.grade = val.toUpperCase().slice(0, 4);
+        row.manualGradeEdit = true;
       } else if (field === 'remark') {
         row.remark = val.toUpperCase();
+        row.manualGradeEdit = true;
       } else if (field === 'totalScore') {
         const tot = Math.min(maxTotalPossible, Math.max(0, Number(val) || 0));
         row.totalScore = tot;
-        const g = tot > 0 ? calculateHwsGrade(tot, maxTotalPossible) : { grade: '', remark: '' };
+        row.manualScoreEdit = true;
+        row.manualGradeEdit = false;
+        const g = tot > 0 ? calculateHwsGrade(tot, maxTotalPossible, (liveSettings || settings)?.gradingScale) : { grade: '', remark: '' };
         row.grade = g.grade;
         row.remark = g.remark;
       } else {
@@ -682,13 +772,17 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         const second = resolveSecondCa(row);
         const tot = Math.min(maxTotalPossible, (row.assignmentScore || 0) + first + second + (row.examScore || 0));
         row.totalScore = tot;
-        const g = tot > 0 ? calculateHwsGrade(tot, maxTotalPossible) : { grade: '', remark: '' };
+        row.manualScoreEdit = true;
+        row.manualGradeEdit = false;
+        const g = tot > 0 ? calculateHwsGrade(tot, maxTotalPossible, (liveSettings || settings)?.gradingScale) : { grade: '', remark: '' };
         row.grade = g.grade;
         row.remark = g.remark;
       }
 
-      row.explicitlySaved = hasTeacherEnteredSubjectScores(row);
+      row.explicitlySaved = hasTeacherEnteredSubjectScores(row) || Boolean(row.manualGradeEdit);
       row.updatedAt = new Date().toISOString();
+      const dirtyKey = normalizeSubjectKey(row.subjectName || row.subjectId);
+      if (dirtyKey) dirtyRowKeysRef.current.add(dirtyKey);
       list[idx] = row;
       return list;
     });
@@ -722,6 +816,8 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       teacherSignature: 'Signed',
       updatedAt: new Date().toISOString()
     };
+    const addKey = normalizeSubjectKey(newRow.subjectName || newRow.subjectId);
+    if (addKey) dirtyRowKeysRef.current.add(addKey);
     setEditableRows(prev => [...(prev || computedSubjects), newRow]);
   };
 
@@ -729,6 +825,10 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     setEditableRows(prev => {
       if (!prev) return prev;
       const target = prev[idx];
+      if (target) {
+        const remKey = normalizeSubjectKey(target.subjectName || target.subjectId);
+        if (remKey) dirtyRowKeysRef.current.add(remKey);
+      }
       if (target?.id) {
         setRemovedRecordIds(ids => [...ids, target.id]);
       }
@@ -759,10 +859,11 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     let subjectsWithScores = 0;
 
     displayedSubjects.forEach(s => {
+      if (s.remark === 'WITHHELD') return;
       const f = resolveFirstCa(s);
       const sec = resolveSecondCa(s);
       const tot = s.totalScore || ((s.assignmentScore || 0) + f + sec + (s.examScore || 0));
-      if (tot > 0 || s.assignmentScore > 0 || s.examScore > 0 || f > 0 || sec > 0) {
+      if (tot > 0 || s.assignmentScore > 0 || s.examScore > 0 || f > 0 || sec > 0 || Boolean(s.manualGradeEdit)) {
         assignmentTotal += s.assignmentScore || 0;
         firstCaTotal += f;
         secondCaTotal += sec;
@@ -885,7 +986,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       // 1. Save term report metadata (bio, psychomotor, skills, remarks, fees, signatures, customLabels)
       const reportToSave: StudentTermReportData = {
         ...formData,
-        classAverage: formData.classAverage || totals.computedAverage,
+        classAverage: formData.classAverage || computedClassAverage || autoClassAverage || '',
         updatedAt: new Date().toISOString()
       };
       await saveStudentTermReport(reportToSave);
@@ -896,10 +997,10 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
       }
       setRemovedRecordIds([]);
 
-      // 3. Save any edited subject CA scores (only subjects with entered scores)
+      // 3. Save any edited subject CA scores (only subjects with entered scores or manual grade edits)
       if (editableRows && editableRows.length > 0) {
         const modifiedRecords = editableRows
-          .filter(r => hasTeacherEnteredSubjectScores(r))
+          .filter(r => hasTeacherEnteredSubjectScores(r) || Boolean(r.manualGradeEdit))
           .map(r => {
             const first = resolveFirstCa(r);
             const second = resolveSecondCa(r);
@@ -920,12 +1021,13 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
             };
             return {
               ...normalizedRow,
-              explicitlySaved: hasTeacherEnteredSubjectScores(normalizedRow)
+              explicitlySaved: hasTeacherEnteredSubjectScores(normalizedRow) || Boolean(normalizedRow.manualGradeEdit)
             };
           });
         if (modifiedRecords.length > 0) {
           await saveAssessmentBatch(modifiedRecords);
           setLiveCaRecords(modifiedRecords);
+          dirtyRowKeysRef.current.clear();
         }
       }
 
@@ -986,7 +1088,12 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
 
   // Download self-contained printable HTML slip directly to mobile or PC
   const handleDownloadSlip = () => {
-    if (!sheetRef.current) return;
+    const cleanPrintEl =
+      usePrintPortal && typeof document !== 'undefined'
+        ? (document.querySelector('#hws-print-root .hws-sheet-container') as HTMLElement | null)
+        : null;
+    const targetEl = cleanPrintEl || sheetRef.current;
+    if (!targetEl) return;
     const pageMargin = isLandscape ? '5mm 7mm' : '6mm 8mm';
     const htmlContent = `<!doctype html>
 <html lang="en">
@@ -1026,7 +1133,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   <div class="no-print-btn" style="text-align:right;margin-bottom:10px;">
     <button onclick="window.print()" style="background:#1e3a8a;color:#fff;padding:8px 16px;border:none;border-radius:6px;font-weight:bold;cursor:pointer;">Print / Save as PDF (${isLandscape ? 'Landscape' : 'Portrait'} · Max 2 Pages)</button>
   </div>
-  ${sheetRef.current.outerHTML}
+  ${targetEl.outerHTML}
 </body>
 </html>`;
     const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
@@ -1077,7 +1184,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   // Reusable inner 2-page document JSX (rendered on screen AND inside print portal for crisp multi-page A4 output)
   const renderSheetContent = (isPrintClone = false) => {
     const editing = !isPrintClone && isEditingInline;
-    const rowsToRender = isPrintClone ? computedSubjects : displayedSubjects;
+    const rowsToRender = displayedSubjects;
 
     const hasManyRows = rowsToRender.length > 12;
 
@@ -1610,8 +1717,11 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
                     const firstCa = resolveFirstCa(row);
                     const secondCa = resolveSecondCa(row);
                     const total = row.totalScore || Math.min(maxTotalPossible, (row.assignmentScore || 0) + firstCa + secondCa + (row.examScore || 0));
-                    const hasScores = total > 0 || row.assignmentScore > 0 || row.examScore > 0 || firstCa > 0 || secondCa > 0;
-                    const gradeObj = hasScores ? calculateHwsGrade(total, maxTotalPossible) : { grade: '', remark: row.remark || '' };
+                    const hasScores = row.remark !== 'WITHHELD' && (total > 0 || row.assignmentScore > 0 || row.examScore > 0 || firstCa > 0 || secondCa > 0 || Boolean(row.manualGradeEdit));
+                    const gradeObj = hasScores ? calculateHwsGrade(total, maxTotalPossible, (liveSettings || settings)?.gradingScale) : { grade: '', remark: row.remark || '' };
+                    const shownGrade = row.grade
+                      ? normalizeDisplayGrade(row.grade, maxTotalPossible > 0 ? Math.round((total / maxTotalPossible) * 100) : total, row.manualGradeEdit)
+                      : gradeObj.grade;
 
                     return (
                       <tr key={row.id || idx} className="border-b border-slate-800 hover:bg-slate-50/50">
@@ -1711,12 +1821,13 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
                           {editing ? (
                             <input
                               type="text"
-                              value={row.grade || gradeObj.grade}
+                              maxLength={4}
+                              value={shownGrade}
                               onChange={(e) => handleSubjectRowChange(idx, 'grade', e.target.value)}
                               className="w-9 text-center bg-blue-50 border-b border-blue-400 font-bold uppercase focus:bg-white"
                             />
                           ) : (
-                            row.remark === 'WITHHELD' ? '-' : (hasScores ? (row.grade || gradeObj.grade) : '')
+                            row.remark === 'WITHHELD' ? '-' : (hasScores ? shownGrade : '')
                           )}
                         </td>
 
@@ -1729,13 +1840,13 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
                             {editing ? (
                               <input
                                 type="text"
-                                placeholder={totals.computedAverage}
+                                placeholder={computedClassAverage || autoClassAverage || 'Class Avg'}
                                 value={formData.classAverage || ''}
                                 onChange={(e) => setFormData({ ...formData, classAverage: e.target.value })}
-                                className="w-14 text-center font-black bg-blue-50 border-b border-blue-500 text-xs focus:bg-white"
+                                className="w-16 text-center font-black bg-blue-50 border-b border-blue-500 text-xs focus:bg-white"
                               />
                             ) : (
-                              formData.classAverage || totals.computedAverage
+                              formData.classAverage || computedClassAverage || autoClassAverage || '—'
                             )}
                           </td>
                         ) : null}
@@ -1831,7 +1942,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
                   <td className="border-r border-slate-800 p-1 font-black">{totals.examTotal}</td>
                   <td className="border-r border-slate-800 p-1 font-black text-xs">{totals.grandTotal}</td>
                   <td colSpan={4} className="p-1 bg-slate-100 text-[10px] font-bold text-slate-600 text-right px-2">
-                    {totals.subjectsWithScores} Subject(s) · Average: {formData.classAverage || totals.computedAverage}
+                    {totals.subjectsWithScores} Subject(s) · Average: {totals.computedAverage}
                     {(editing || formData.overallPosition) && (
                       <span className="ml-2 inline-flex items-center gap-1">
                         · Pos:{' '}

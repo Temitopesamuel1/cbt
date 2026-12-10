@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Printer,
@@ -30,7 +30,8 @@ import {
   fetchAssessmentRecords,
   fetchClassAllAssessmentRecords,
   fetchClassTermReports,
-  fetchSubjects
+  fetchSubjects,
+  doesCaRecordBelongToStudent
 } from '../../services/firebase';
 
 const ORIENTATION_STORAGE_KEY = 'hws_result_print_orientation';
@@ -95,72 +96,90 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
   // Filter students by selected class
   const classStudents = useMemo(() => {
     if (selectedClass === 'All') return students;
-    const cleanClass = selectedClass.trim().toLowerCase().replace(/[\s\-_]/g, '');
+    const cleanClass = selectedClass.trim().toLowerCase().replace(/[\s.\-_]/g, '');
     return students.filter(s => {
-      const stuClass = (s.classGrade || '').trim().toLowerCase().replace(/[\s\-_]/g, '');
+      const stuClass = (s.classGrade || '').trim().toLowerCase().replace(/[\s.\-_]/g, '');
       return stuClass === cleanClass || s.classGrade === selectedClass;
     });
   }, [students, selectedClass]);
 
-  // Pre-fetch subjects, CA records, and term reports ONCE for the whole class batch (fast retrieval, zero N+1 listeners)
+  const classStudentsRef = useRef(classStudents);
+  classStudentsRef.current = classStudents;
+
+  const isMountedRef = useRef(true);
   useEffect(() => {
-    if (!isOpen) return;
-    let active = true;
-    setBatchLoading(true);
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
-    const loadBatchData = async () => {
-      try {
-        const distinctClasses = Array.from(
-          new Set(
-            (selectedClass === 'All' ? classStudents.map(s => s.classGrade) : [selectedClass])
-              .map(c => (c || '').trim())
-              .filter(Boolean)
-          )
-        );
+  const loadBatchData = useCallback(async (showSpinner = true) => {
+    if (showSpinner) setBatchLoading(true);
+    try {
+      const distinctClasses = Array.from(
+        new Set(
+          (selectedClass === 'All' ? classStudentsRef.current.map(s => s.classGrade) : [selectedClass])
+            .map(c => (c || '').trim())
+            .filter(Boolean)
+        )
+      );
 
-        const [subs, records, reportsLists] = await Promise.all([
-          fetchSubjects().catch(() => [] as Subject[]),
-          selectedClass === 'All'
-            ? fetchAssessmentRecords(undefined, undefined, resolvedAcademicSession, resolvedTerm).catch(
-                () => [] as StudentAssessmentRecord[]
-              )
-            : fetchClassAllAssessmentRecords(selectedClass, resolvedAcademicSession, resolvedTerm).catch(
-                () => [] as StudentAssessmentRecord[]
-              ),
-          Promise.all(
-            distinctClasses.map(cls =>
-              fetchClassTermReports(cls, resolvedAcademicSession, resolvedTerm).catch(
-                () => [] as StudentTermReportData[]
-              )
+      const [subs, records, reportsLists] = await Promise.all([
+        fetchSubjects().catch(() => [] as Subject[]),
+        selectedClass === 'All'
+          ? fetchAssessmentRecords(undefined, undefined, resolvedAcademicSession, resolvedTerm, undefined, undefined, true).catch(
+              () => [] as StudentAssessmentRecord[]
+            )
+          : fetchClassAllAssessmentRecords(selectedClass, resolvedAcademicSession, resolvedTerm, true).catch(
+              () => [] as StudentAssessmentRecord[]
+            ),
+        Promise.all(
+          distinctClasses.map(cls =>
+            fetchClassTermReports(cls, resolvedAcademicSession, resolvedTerm).catch(
+              () => [] as StudentTermReportData[]
             )
           )
-        ]);
+        )
+      ]);
 
-        if (!active) return;
-        setBatchSubjects(subs || []);
-        setBatchRecords((records || []).filter(hasTeacherEnteredSubjectScores));
-        setBatchReports(reportsLists.flat());
-        setBatchLoaded(true);
-      } finally {
-        if (active) setBatchLoading(false);
-      }
+      if (!isMountedRef.current) return;
+      setBatchSubjects(subs || []);
+      setBatchRecords((records || []).filter(r => hasTeacherEnteredSubjectScores(r) || Boolean(r.manualGradeEdit)));
+      setBatchReports(reportsLists.flat());
+      setBatchLoaded(true);
+    } finally {
+      if (isMountedRef.current && showSpinner) setBatchLoading(false);
+    }
+  }, [selectedClass, resolvedAcademicSession, resolvedTerm]);
+
+  // Pre-fetch subjects, CA records, and term reports for the whole class batch and refresh live on any score/report updates
+  useEffect(() => {
+    if (!isOpen) return;
+    void loadBatchData(true);
+
+    const handleLiveRefresh = () => {
+      void loadBatchData(false);
     };
-
-    loadBatchData();
+    window.addEventListener('caRecordsUpdated', handleLiveRefresh);
+    window.addEventListener('termReportsUpdated', handleLiveRefresh);
     return () => {
-      active = false;
+      window.removeEventListener('caRecordsUpdated', handleLiveRefresh);
+      window.removeEventListener('termReportsUpdated', handleLiveRefresh);
     };
-  }, [isOpen, selectedClass, resolvedAcademicSession, resolvedTerm, classStudents]);
+  }, [isOpen, loadBatchData]);
 
-  // Pre-index records and reports strictly by student.id (only falling back to admissionNumber if studentId is empty)
-  const { recordsByStudentId, reportsByStudentId } = useMemo(() => {
+  // Pre-index records and reports by student.id, falling back to verified admissionNumber when a record's studentId isn't owned by another enrolled student
+  const { recordsByStudentId, reportsByStudentId, classAverageByClass } = useMemo(() => {
     const recMap = new Map<string, StudentAssessmentRecord[]>();
     const repMap = new Map<string, StudentTermReportData>();
 
+    const allRosterStudentIds = new Set(students.map(s => (s.id || '').trim()).filter(Boolean));
+    const classStudentIds = new Set(classStudents.map(s => (s.id || '').trim()).filter(Boolean));
     const idByNormAdm = new Map<string, string>();
     const ambiguousAdms = new Set<string>();
     classStudents.forEach(s => {
-      const adm = (s.admissionNumber || '').trim().toUpperCase();
+      const adm = (s.admissionNumber || '').replace(/\s+/g, '').toUpperCase();
       if (!adm) return;
       if (idByNormAdm.has(adm)) {
         ambiguousAdms.add(adm);
@@ -170,12 +189,14 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
     });
 
     batchRecords.forEach(r => {
-      if (!hasTeacherEnteredSubjectScores(r)) return;
-      let targetStudentId = (r.studentId || '').trim();
+      if (!hasTeacherEnteredSubjectScores(r) && !r.manualGradeEdit) return;
+      const rawId = (r.studentId || '').trim();
+      let targetStudentId = rawId && classStudentIds.has(rawId) ? rawId : '';
       if (!targetStudentId) {
-        const adm = (r.admissionNumber || '').trim().toUpperCase();
-        if (adm && !ambiguousAdms.has(adm)) {
-          targetStudentId = idByNormAdm.get(adm) || '';
+        const adm = (r.admissionNumber || '').replace(/\s+/g, '').toUpperCase();
+        const candidateId = adm && !ambiguousAdms.has(adm) ? idByNormAdm.get(adm) || '' : '';
+        if (candidateId && doesCaRecordBelongToStudent(r, candidateId, adm, allRosterStudentIds)) {
+          targetStudentId = candidateId;
         }
       }
       if (!targetStudentId) return;
@@ -188,11 +209,16 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
     });
 
     batchReports.forEach(rep => {
-      let targetStudentId = (rep.studentId || '').trim();
+      const rawId = (rep.studentId || '').trim();
+      let targetStudentId = rawId && classStudentIds.has(rawId) ? rawId : '';
       if (!targetStudentId) {
-        const adm = (rep.admissionNumber || '').trim().toUpperCase();
-        if (adm && !ambiguousAdms.has(adm)) {
-          targetStudentId = idByNormAdm.get(adm) || '';
+        const adm = (rep.admissionNumber || '').replace(/\s+/g, '').toUpperCase();
+        const candidateId = adm && !ambiguousAdms.has(adm) ? idByNormAdm.get(adm) || '' : '';
+        if (
+          candidateId &&
+          (!rawId || !allRosterStudentIds.has(rawId) || rawId === candidateId)
+        ) {
+          targetStudentId = candidateId;
         }
       }
       if (!targetStudentId) return;
@@ -202,8 +228,26 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
       }
     });
 
-    return { recordsByStudentId: recMap, reportsByStudentId: repMap };
-  }, [batchRecords, batchReports, classStudents]);
+    const classAverageByClass = new Map<string, string>();
+    const classBuckets = new Map<string, number[]>();
+    classStudents.forEach(stu => {
+      const clsKey = (stu.classGrade || '').trim().toLowerCase().replace(/[\s.\-_]/g, '');
+      const stuRecs = (recMap.get(stu.id) || []).filter(r => Number(r.totalScore || 0) > 0 || Boolean(r.manualScoreEdit));
+      if (!clsKey || stuRecs.length === 0) return;
+      const stuAvg = stuRecs.reduce((acc, r) => acc + (Number(r.totalScore) || 0), 0) / stuRecs.length;
+      const arr = classBuckets.get(clsKey) || [];
+      arr.push(stuAvg);
+      classBuckets.set(clsKey, arr);
+    });
+    classBuckets.forEach((avgs, clsKey) => {
+      if (avgs.length > 0) {
+        const mean = avgs.reduce((a, b) => a + b, 0) / avgs.length;
+        classAverageByClass.set(clsKey, `${mean.toFixed(1)}%`);
+      }
+    });
+
+    return { recordsByStudentId: recMap, reportsByStudentId: repMap, classAverageByClass };
+  }, [batchRecords, batchReports, classStudents, students]);
 
   // Manage isolated print root for batch printing when not previewing an individual student
   useEffect(() => {
@@ -549,6 +593,11 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
               reportData={batchLoaded ? (reportsByStudentId.get(previewStudent.id) ?? null) : undefined}
               subjectRecords={batchLoaded ? (recordsByStudentId.get(previewStudent.id) ?? []) : undefined}
               subjectsList={batchSubjects.length > 0 ? batchSubjects : undefined}
+              computedClassAverage={
+                batchLoaded
+                  ? classAverageByClass.get((previewStudent.classGrade || '').trim().toLowerCase().replace(/[\s.\-_]/g, ''))
+                  : undefined
+              }
               settings={activeSettings}
               academicSession={resolvedAcademicSession}
               term={resolvedTerm}
@@ -556,6 +605,9 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
               usePrintPortal={true}
               orientation={printOrientation}
               onOrientationChange={handleOrientationChange}
+              onSaved={() => {
+                void loadBatchData(false);
+              }}
               onClose={() => setPreviewStudent(null)}
             />
           </div>
@@ -610,6 +662,11 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
                 reportData={batchLoaded ? (reportsByStudentId.get(stu.id) ?? null) : undefined}
                 subjectRecords={batchLoaded ? (recordsByStudentId.get(stu.id) ?? []) : undefined}
                 subjectsList={batchSubjects.length > 0 ? batchSubjects : undefined}
+                computedClassAverage={
+                  batchLoaded
+                    ? classAverageByClass.get((stu.classGrade || '').trim().toLowerCase().replace(/[\s.\-_]/g, ''))
+                    : undefined
+                }
                 settings={activeSettings}
                 academicSession={resolvedAcademicSession}
                 term={resolvedTerm}

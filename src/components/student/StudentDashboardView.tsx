@@ -93,7 +93,7 @@ export function isClassMatch(studentClass: string, examClass: string): boolean {
     c.toLowerCase()
       .replace(/senior\s*secondary/g, 'ss')
       .replace(/junior\s*secondary/g, 'jss')
-      .replace(/[\s\-_]/g, '');
+      .replace(/[\s.\-_]/g, '');
 
   const normExam = normalize(examClass);
   if (normExam === 'all' || normExam === 'allclasses') return true;
@@ -286,17 +286,17 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
         r => isClassMatch(currentStudent.classGrade, r.classGrade) && Boolean(r.entries?.[currentStudent.id])
       );
       setAttendanceRecords(relevant);
-    });
+    }, currentStudent.classGrade);
 
     const unsubTt = subscribeClassTimetables(tables => {
       const matching = (tables || []).filter(t => isClassMatch(currentStudent.classGrade, t.classGrade));
       setClassTimetables(matching);
-    });
+    }, currentStudent.classGrade);
 
     const unsubFees = subscribeFeeRecords(records => {
       const mine = (records || []).filter(r => r.studentId === currentStudent.id);
       setFeeRecords(mine);
-    });
+    }, currentStudent.id);
 
     return () => {
       unsubAtt();

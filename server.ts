@@ -1,7 +1,42 @@
+import 'dotenv/config';
 import express from 'express';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  DEFAULT_ADMINS,
+  DEFAULT_SCHOOL_CLASSES,
+  DEFAULT_SCHOOL_SETTINGS,
+  DEFAULT_STAFF,
+  DEFAULT_STUDENTS,
+  DEFAULT_SUBJECTS
+} from './src/data/initialSchoolData.ts';
+import {
+  getOrCreateUser,
+  markCaRecordDeleted,
+  markPortalEntityDeleted,
+  queryCaRecords,
+  queryPortalEntities,
+  queryTermReports,
+  upsertCaRecordsBatch,
+  upsertPortalEntities,
+  upsertTermReportsBatch,
+  verifySecretServer
+} from './src/db/portalStore.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
+import {
+  requirePortalAuth,
+  signPortalSessionToken,
+  type AuthRequest
+} from './src/middleware/auth.ts';
+import type {
+  AdminUser,
+  StaffMember,
+  Student,
+  StudentAssessmentRecord,
+  StudentTermReportData
+} from './src/types/cbt.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -9,11 +44,415 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '15mb' }));
+
+const ALLOWED_COLLECTIONS = new Set([
+  'admins',
+  'staff',
+  'students',
+  'subjects',
+  'classes',
+  'examinations',
+  'submissions',
+  'settings'
+]);
 
 // Health check endpoint
 app.get('/healthz', (_req, res) => {
   res.status(200).send('OK');
+});
+
+// =========================================================================
+// Portal Authentication & Token Issuance (Firebase Auth + PostgreSQL Roster)
+// =========================================================================
+app.post('/api/portal/login', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const fbToken = authHeader.slice('Bearer '.length).trim();
+      if (fbToken && !fbToken.startsWith('hwhs_tok.')) {
+        try {
+          const decoded = await adminAuth.verifyIdToken(fbToken);
+          await getOrCreateUser(decoded.uid, decoded.email || '');
+          const token = signPortalSessionToken({
+            uid: decoded.uid,
+            role: 'firebase',
+            actorId: decoded.uid,
+            email: decoded.email || ''
+          });
+          res.json({ token, role: 'firebase', actorId: decoded.uid });
+          return;
+        } catch {
+          // Fall through to credential verification if provided
+        }
+      }
+    }
+
+    const { role, identifier = '', password = '' } = (req.body || {}) as {
+      role?: 'admin' | 'teacher' | 'student';
+      identifier?: string;
+      password?: string;
+    };
+    const cleanId = String(identifier || '').trim();
+    const cleanPw = String(password || '').trim();
+
+    if (role === 'admin') {
+      const storedAdmins = await queryPortalEntities<AdminUser>('admins').catch(() => []);
+      const pool = storedAdmins.length > 0 ? storedAdmins : DEFAULT_ADMINS;
+      const lowerEmail = cleanId.toLowerCase();
+      const matched = pool.find(a => a.email && a.email.trim().toLowerCase() === lowerEmail);
+      if (!matched || matched.status === 'suspended') {
+        res.status(401).json({ error: 'Invalid administrator credentials.' });
+        return;
+      }
+      const pwValid = matched.passcode ? verifySecretServer(cleanPw, matched.passcode) : true;
+      if (!pwValid) {
+        res.status(401).json({ error: 'Invalid administrator credentials.' });
+        return;
+      }
+      const token = signPortalSessionToken({
+        role: 'admin',
+        actorId: matched.id || lowerEmail,
+        email: lowerEmail
+      });
+      const safeAdmin = { ...matched };
+      delete (safeAdmin as Partial<AdminUser>).passcode;
+      res.json({ token, role: 'admin', actorId: matched.id || lowerEmail, admin: safeAdmin });
+      return;
+    }
+
+    if (role === 'teacher') {
+      const storedStaff = await queryPortalEntities<StaffMember>('staff').catch(() => []);
+      const pool = storedStaff.length > 0 ? storedStaff : DEFAULT_STAFF;
+      const upper = cleanId.toUpperCase();
+      const lower = cleanId.toLowerCase();
+      const matched = pool.find(
+        s =>
+          s.status === 'active' &&
+          ((s.uniqueId && s.uniqueId.trim().toUpperCase() === upper) ||
+            (s.email && s.email.trim().toLowerCase() === lower))
+      );
+      if (!matched) {
+        res.status(401).json({ error: 'Staff profile not found.' });
+        return;
+      }
+      if (matched.password && matched.password.trim() !== '') {
+        if (!cleanPw) {
+          res.status(401).json({ error: 'Password required.', requiresPassword: true });
+          return;
+        }
+        if (!verifySecretServer(cleanPw, matched.password)) {
+          res.status(401).json({ error: 'Incorrect staff password.', requiresPassword: true });
+          return;
+        }
+      }
+      const token = signPortalSessionToken({
+        role: 'teacher',
+        actorId: matched.id,
+        email: matched.email
+      });
+      const safeStaff = { ...matched };
+      delete (safeStaff as Partial<StaffMember>).password;
+      res.json({ token, role: 'teacher', actorId: matched.id, staff: safeStaff });
+      return;
+    }
+
+    if (role === 'student') {
+      const storedStudents = await queryPortalEntities<Student>('students').catch(() => []);
+      const pool = storedStudents.length > 0 ? storedStudents : DEFAULT_STUDENTS;
+      const upper = cleanId.toUpperCase();
+      const lower = cleanId.toLowerCase();
+      const matched = pool.find(
+        s =>
+          s.status === 'active' &&
+          ((s.accessCode && s.accessCode.trim().toUpperCase() === upper) ||
+            (s.admissionNumber && s.admissionNumber.trim().toUpperCase() === upper) ||
+            s.id.trim().toUpperCase() === upper ||
+            (s.email && s.email.trim().toLowerCase() === lower))
+      );
+      if (!matched) {
+        res.status(401).json({ error: 'Student profile not found.' });
+        return;
+      }
+      if (matched.password && matched.password.trim() !== '') {
+        const isEmailLogin = cleanId.includes('@');
+        if ((isEmailLogin || cleanPw) && !verifySecretServer(cleanPw, matched.password)) {
+          res.status(401).json({ error: 'Incorrect student password.' });
+          return;
+        }
+        if (isEmailLogin && !cleanPw) {
+          res.status(401).json({ error: 'Password required for email login.' });
+          return;
+        }
+      }
+      const token = signPortalSessionToken({
+        role: 'student',
+        actorId: matched.id,
+        email: matched.email
+      });
+      const safeStudent = { ...matched };
+      delete (safeStudent as Partial<Student>).password;
+      delete (safeStudent as Partial<Student>).parentPin;
+      res.json({ token, role: 'student', actorId: matched.id, student: safeStudent });
+      return;
+    }
+
+    res.status(400).json({ error: 'Unsupported authentication request.' });
+  } catch (error) {
+    console.error('Portal login error:', error);
+    res.status(500).json({ error: 'Authentication service unavailable.' });
+  }
+});
+
+// =========================================================================
+// Continuous Assessment (CA) Broadsheet Cloud SQL Routes
+// =========================================================================
+app.get('/api/ca-records', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    const qClass = typeof req.query.classGrade === 'string' ? req.query.classGrade : undefined;
+    const qStu = typeof req.query.studentId === 'string' ? req.query.studentId : undefined;
+    const qAdm = typeof req.query.admissionNumber === 'string' ? req.query.admissionNumber : undefined;
+    const qSub = typeof req.query.subjectId === 'string' ? req.query.subjectId : undefined;
+    const qSess = typeof req.query.academicSession === 'string' ? req.query.academicSession : undefined;
+    const qTerm = typeof req.query.term === 'string' ? req.query.term : undefined;
+
+    let effectiveAdmissionNumber = actor.role === 'student' ? undefined : qAdm;
+    if (actor.role === 'student') {
+      const storedStudents = await queryPortalEntities<Student>('students').catch(() => []);
+      const stuPool = storedStudents.length > 0 ? storedStudents : DEFAULT_STUDENTS;
+      const me = stuPool.find(s => s.id === actor.actorId);
+      const adm = (me?.admissionNumber || '').trim();
+      const normAdm = adm.toUpperCase();
+      if (adm && !['', 'ADM/000', 'N/A', 'NA', 'NONE', '000', 'NULL', '-', 'UNKNOWN'].includes(normAdm)) {
+        effectiveAdmissionNumber = adm;
+      }
+    }
+
+    const effectiveStudentId = actor.role === 'student' ? actor.actorId : qStu;
+    const records = await queryCaRecords({
+      classGrade: qClass,
+      studentId: effectiveStudentId,
+      admissionNumber: effectiveAdmissionNumber,
+      subjectId: qSub,
+      academicSession: qSess,
+      term: qTerm
+    });
+
+    res.json({ records });
+  } catch (error) {
+    console.error('Failed fetching CA records from Cloud SQL:', error);
+    res.status(500).json({ error: 'Failed to retrieve assessment records.' });
+  }
+});
+
+app.post('/api/ca-records/batch', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    const records = Array.isArray(req.body?.records)
+      ? (req.body.records as Array<Partial<StudentAssessmentRecord> & { id: string }>)
+      : [];
+
+    if (records.length === 0) {
+      res.json({ records: [], savedCount: 0 });
+      return;
+    }
+
+    if (actor.role === 'student') {
+      const allowed = records.every(
+        r => r && r.studentId === actor.actorId && Boolean(r.isAutoSynced)
+      );
+      if (!allowed) {
+        res.status(403).json({ error: 'Forbidden: Students cannot modify CA broadsheet marks.' });
+        return;
+      }
+    }
+
+    const normalizedRecords =
+      actor.role === 'student'
+        ? records.map(r => {
+            const copy = { ...r, isAutoSynced: true, manualScoreEdit: false };
+            delete copy.assignmentScore;
+            return copy;
+          })
+        : records;
+
+    const saved = await upsertCaRecordsBatch(normalizedRecords);
+    res.json({ records: saved, savedCount: saved.length });
+  } catch (error) {
+    console.error('Failed saving CA records batch to Cloud SQL:', error);
+    res.status(500).json({ error: 'Failed to save assessment records.' });
+  }
+});
+
+app.delete('/api/ca-records/:id', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    if (actor.role === 'student') {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Record ID is required.' });
+      return;
+    }
+    await markCaRecordDeleted(id);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Failed deleting CA record in Cloud SQL:', error);
+    res.status(500).json({ error: 'Failed to delete assessment record.' });
+  }
+});
+
+// =========================================================================
+// Terminal Report Cards Cloud SQL Routes
+// =========================================================================
+app.get('/api/term-reports', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    const qClass = typeof req.query.classGrade === 'string' ? req.query.classGrade : undefined;
+    const qStu = typeof req.query.studentId === 'string' ? req.query.studentId : undefined;
+    const qAdm = typeof req.query.admissionNumber === 'string' ? req.query.admissionNumber : undefined;
+    const qSess = typeof req.query.academicSession === 'string' ? req.query.academicSession : undefined;
+    const qTerm = typeof req.query.term === 'string' ? req.query.term : undefined;
+
+    let effectiveAdmissionNumber = actor.role === 'student' ? undefined : qAdm;
+    if (actor.role === 'student') {
+      const storedStudents = await queryPortalEntities<Student>('students').catch(() => []);
+      const stuPool = storedStudents.length > 0 ? storedStudents : DEFAULT_STUDENTS;
+      const me = stuPool.find(s => s.id === actor.actorId);
+      const adm = (me?.admissionNumber || '').trim();
+      const normAdm = adm.toUpperCase();
+      if (adm && !['', 'ADM/000', 'N/A', 'NA', 'NONE', '000', 'NULL', '-', 'UNKNOWN'].includes(normAdm)) {
+        effectiveAdmissionNumber = adm;
+      }
+    }
+
+    const effectiveStudentId = actor.role === 'student' ? actor.actorId : qStu;
+    const reports = await queryTermReports({
+      classGrade: qClass,
+      studentId: effectiveStudentId,
+      admissionNumber: effectiveAdmissionNumber,
+      academicSession: qSess,
+      term: qTerm
+    });
+    res.json({ reports });
+  } catch (error) {
+    console.error('Failed fetching term reports from Cloud SQL:', error);
+    res.status(500).json({ error: 'Failed to retrieve terminal reports.' });
+  }
+});
+
+app.post('/api/term-reports/batch', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    if (actor.role === 'student') {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const reports = Array.isArray(req.body?.reports) ? (req.body.reports as StudentTermReportData[]) : [];
+    if (reports.length > 0) {
+      await upsertTermReportsBatch(reports);
+    }
+    res.json({ savedCount: reports.length });
+  } catch (error) {
+    console.error('Failed saving term reports to Cloud SQL:', error);
+    res.status(500).json({ error: 'Failed to save terminal reports.' });
+  }
+});
+
+// =========================================================================
+// School Roster, Subjects, Classes, Exams, Submissions & Settings Mirror
+// =========================================================================
+app.get('/api/portal/entities/:collection', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const collection = String(req.params.collection || '').trim();
+    if (!ALLOWED_COLLECTIONS.has(collection)) {
+      res.status(400).json({ error: 'Invalid collection.' });
+      return;
+    }
+    const items = await queryPortalEntities<Record<string, unknown>>(collection);
+    const sanitized =
+      collection === 'admins' || collection === 'staff' || collection === 'students'
+        ? items.map(item => {
+            const copy = { ...item };
+            delete copy.password;
+            delete copy.passcode;
+            delete copy.parentPin;
+            return copy;
+          })
+        : items;
+
+    // Seed defaults lazily on first read when empty so new sessions bootstrap cleanly
+    if (sanitized.length === 0) {
+      if (collection === 'classes') {
+        res.json({ items: DEFAULT_SCHOOL_CLASSES });
+        return;
+      }
+      if (collection === 'subjects') {
+        res.json({ items: DEFAULT_SUBJECTS });
+        return;
+      }
+      if (collection === 'settings') {
+        res.json({ items: [{ id: 'school', ...DEFAULT_SCHOOL_SETTINGS }] });
+        return;
+      }
+    }
+
+    res.json({ items: sanitized });
+  } catch (error) {
+    console.error('Failed querying portal entities:', error);
+    res.status(500).json({ error: 'Failed to retrieve school data.' });
+  }
+});
+
+app.post('/api/portal/entities/:collection/batch', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    const collection = String(req.params.collection || '').trim();
+    if (!ALLOWED_COLLECTIONS.has(collection)) {
+      res.status(400).json({ error: 'Invalid collection.' });
+      return;
+    }
+    const items = Array.isArray(req.body?.items)
+      ? (req.body.items as Array<{ id: string; studentId?: string } & Record<string, unknown>>)
+      : [];
+
+    if (actor.role === 'student') {
+      if (collection !== 'submissions' || !items.every(i => i.studentId === actor.actorId)) {
+        res.status(403).json({ error: 'Forbidden' });
+        return;
+      }
+    }
+
+    await upsertPortalEntities(collection, items);
+    res.json({ savedCount: items.length });
+  } catch (error) {
+    console.error('Failed saving portal entities batch:', error);
+    res.status(500).json({ error: 'Failed to save school data.' });
+  }
+});
+
+app.delete('/api/portal/entities/:collection/:id', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    if (actor.role === 'student') {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const collection = String(req.params.collection || '').trim();
+    const id = String(req.params.id || '').trim();
+    if (!ALLOWED_COLLECTIONS.has(collection) || !id) {
+      res.status(400).json({ error: 'Invalid collection or ID.' });
+      return;
+    }
+    await markPortalEntityDeleted(collection, id);
+    res.json({ ok: true });
+  } catch (error) {
+    console.error('Failed deleting portal entity:', error);
+    res.status(500).json({ error: 'Failed to delete school record.' });
+  }
 });
 
 // Gemini AI Lesson Note Generator API
@@ -158,7 +597,7 @@ Please return a detailed JSON object containing:
       instructionalMaterials: [
         'Interactive electronic smartboard & syllabus reference charts',
         'Physical demonstration hardware / laboratory apparatus',
-        'Honey\'s World High School CBT Practice & Testing Terminals',
+        "Honey's World High School CBT Practice & Testing Terminals",
         'Curriculum textbook and student workbook materials'
       ],
       previousKnowledge: `Students have foundational knowledge of preparatory topics from previous terms and can identify basic computer and scientific concepts.`,
@@ -189,30 +628,46 @@ Please return a detailed JSON object containing:
   });
 });
 
-// Serve compiled static assets from dist (including .well-known for Android Play Store TWA verification)
-app.use(express.static(path.join(__dirname, 'dist'), {
-  dotfiles: 'allow',
-  setHeaders(res, filePath) {
-    if (filePath.endsWith('assetlinks.json')) {
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    }
-    if (
-      filePath.endsWith('index.html') ||
-      filePath.endsWith('sw.js') ||
-      filePath.endsWith('sw-notifications.js') ||
-      filePath.endsWith('manifest.webmanifest')
-    ) {
+async function startServer() {
+  const distDir = path.join(__dirname, 'dist');
+  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa'
+    });
+    app.use(vite.middlewares);
+  } else {
+    // Serve compiled static assets from dist (including .well-known for Android Play Store TWA verification)
+    app.use(express.static(distDir, {
+      dotfiles: 'allow',
+      setHeaders(res, filePath) {
+        if (filePath.endsWith('assetlinks.json')) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        }
+        if (
+          filePath.endsWith('index.html') ||
+          filePath.endsWith('sw.js') ||
+          filePath.endsWith('sw-notifications.js') ||
+          filePath.endsWith('manifest.webmanifest')
+        ) {
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        }
+      }
+    }));
+
+    // Fallback all routes to index.html for client-side SPA routing
+    app.get('*', (_req, res) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    }
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
   }
-}));
 
-// Fallback all routes to index.html for client-side SPA routing
-app.get('*', (_req, res) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.sendFile(path.join(__dirname, 'dist', 'index.html'));
-});
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Application running on http://0.0.0.0:${PORT}`);
+  });
+}
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Application running on http://0.0.0.0:${PORT}`);
-});
+void startServer();

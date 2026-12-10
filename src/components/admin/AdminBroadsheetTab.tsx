@@ -31,6 +31,8 @@ import {
   SchoolSettings,
   calculateGrade,
   calculateGradePoint,
+  getGradeColorClass,
+  normalizeDisplayGrade,
   DEFAULT_CA_WEIGHTS,
   CaWeightsConfig,
   CbtExamEntry,
@@ -388,8 +390,6 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
 
     dirtyStudentIdsRef.current.clear();
     setHasUnsavedChanges(false);
-    setRecords({});
-    recordsRef.current = {};
 
     const unsub = subscribeClassSubjectAssessmentRecords(
       selectedSubjectId,
@@ -485,9 +485,11 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
     if (!q) return combinedEntries;
     return combinedEntries.filter(entry => {
       const rec = records[entry.studentId];
+      const shownGrade = rec ? normalizeDisplayGrade(rec.grade, rec.totalScore, rec.manualGradeEdit) : '';
       return (
         entry.fullName.toLowerCase().includes(q) ||
         entry.admissionNumber.toLowerCase().includes(q) ||
+        (shownGrade && shownGrade.toLowerCase().includes(q)) ||
         (rec?.grade && rec.grade.toLowerCase().includes(q))
       );
     });
@@ -507,10 +509,19 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
     return filteredEntries.slice(start, start + PAGE_SIZE);
   }, [filteredEntries, showAllRows, safePage]);
 
-  // Handle score or text field change + immediate local stage + debounced auto-save
+  // Handle score, grade, remark, or text field change + immediate local stage + debounced auto-save
   const handleScoreChange = (
     studentId: string,
-    field: 'assignmentScore' | 'projectScore' | 'testScore' | 'examScore' | 'teacherComment' | 'studentName' | 'admissionNumber',
+    field:
+      | 'assignmentScore'
+      | 'projectScore'
+      | 'testScore'
+      | 'examScore'
+      | 'grade'
+      | 'remark'
+      | 'teacherComment'
+      | 'studentName'
+      | 'admissionNumber',
     value: string
   ) => {
     setHasUnsavedChanges(true);
@@ -543,7 +554,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       testScore: 0,
       examScore: 0,
       totalScore: 0,
-      grade: 'F9',
+      grade: 'F',
       remark: 'Fail',
       teacherComment: '',
       updatedAt: new Date().toISOString()
@@ -557,6 +568,12 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       updated.studentName = value;
     } else if (field === 'admissionNumber') {
       updated.admissionNumber = value.toUpperCase();
+    } else if (field === 'grade') {
+      updated.grade = value.toUpperCase().slice(0, 4);
+      updated.manualGradeEdit = true;
+    } else if (field === 'remark') {
+      updated.remark = value.toUpperCase();
+      updated.manualGradeEdit = true;
     } else {
       const num = Math.max(0, Number(value) || 0);
       const firstMax = caWeights.firstCaMax;
@@ -582,12 +599,27 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       updated.projectScore = secondCa;
       const total = (updated.assignmentScore || 0) + firstCa + secondCa + (updated.examScore || 0);
       updated.totalScore = Math.min(totalOverallMax || 100, total);
-      const gradeInfo = calculateGrade(updated.totalScore);
+      const pct = totalOverallMax > 0 ? Math.round((updated.totalScore / totalOverallMax) * 100) : updated.totalScore;
+      const gradeInfo = calculateGrade(pct, settings.gradingScale);
       updated.grade = gradeInfo.grade;
       updated.remark = gradeInfo.remark;
+      updated.manualScoreEdit = true;
+      updated.manualGradeEdit = false;
+      const cleared = new Set<'assignment' | 'first_ca' | 'second_ca' | 'exam'>(updated.clearedComponents || []);
+      const comp: 'assignment' | 'first_ca' | 'second_ca' | 'exam' =
+        field === 'assignmentScore'
+          ? 'assignment'
+          : field === 'testScore'
+          ? 'first_ca'
+          : field === 'projectScore'
+          ? 'second_ca'
+          : 'exam';
+      if (num === 0) cleared.add(comp);
+      else cleared.delete(comp);
+      updated.clearedComponents = Array.from(cleared);
     }
 
-    updated.explicitlySaved = hasTeacherEnteredSubjectScores(updated);
+    updated.explicitlySaved = hasTeacherEnteredSubjectScores(updated) || Boolean(updated.manualGradeEdit);
     updated.updatedAt = new Date().toISOString();
 
     const nextMap = { ...prev, [studentId]: updated };
@@ -634,7 +666,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       subjectName: currentSubjectName,
       academicSession,
       term,
-      explicitlySaved: hasTeacherEnteredSubjectScores(rec),
+      explicitlySaved: hasTeacherEnteredSubjectScores(rec) || Boolean(rec.manualGradeEdit),
       updatedAt: new Date().toISOString()
     };
 
@@ -721,7 +753,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
 
     for (const entry of combinedEntries) {
       const rec = recordsRef.current[entry.studentId];
-      if (rec && (hasTeacherEnteredSubjectScores(rec) || dirtyStudentIdsRef.current.has(entry.studentId))) {
+      if (rec && (hasTeacherEnteredSubjectScores(rec) || Boolean(rec.manualGradeEdit) || dirtyStudentIdsRef.current.has(entry.studentId))) {
         const sanitizedId = rec.id
           ? rec.id.replace(/[^a-zA-Z0-9_-]/g, '_')
           : buildCanonicalCaRecordId(
@@ -741,7 +773,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
           subjectName: currentSubjectName,
           academicSession,
           term,
-          explicitlySaved: hasTeacherEnteredSubjectScores(rec),
+          explicitlySaved: hasTeacherEnteredSubjectScores(rec) || Boolean(rec.manualGradeEdit),
           updatedAt: nowIso
         });
       }
@@ -837,7 +869,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
     const tst = Math.min(caWeights.firstCaMax, Math.max(0, Number(newEntryForm.testScore) || 0));
     const ex = Math.min(caWeights.examMax, Math.max(0, Number(newEntryForm.examScore) || 0));
     const total = Math.min(100, asg + proj + tst + ex);
-    const gradeInfo = calculateGrade(total);
+    const gradeInfo = calculateGrade(total, settings.gradingScale);
 
     const sanitizedId = buildCanonicalCaRecordId(
       studentId,
@@ -989,7 +1021,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
             testScore: 0,
             examScore: 0,
             totalScore: 0,
-            grade: 'F9',
+            grade: 'F',
             remark: 'Fail',
             updatedAt: new Date().toISOString()
           };
@@ -1030,7 +1062,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
               caWeights.firstCaMax,
               Math.round(firstCaEntries.reduce((sum, item) => sum + item.scaledScore, 0) / firstCaEntries.length)
             );
-          } else if (prevCbtComponents.has('first_ca')) {
+          } else if (prevCbtComponents.has('first_ca') && !existing.manualScoreEdit) {
             firstCa = 0;
           }
 
@@ -1040,7 +1072,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
               caWeights.secondCaMax,
               Math.round(secondCaEntries.reduce((sum, item) => sum + item.scaledScore, 0) / secondCaEntries.length)
             );
-          } else if (prevCbtComponents.has('second_ca')) {
+          } else if (prevCbtComponents.has('second_ca') && !existing.manualScoreEdit) {
             secondCa = 0;
           }
 
@@ -1050,13 +1082,13 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
               caWeights.examMax,
               Math.round(termExamEntries.reduce((sum, item) => sum + item.scaledScore, 0) / termExamEntries.length)
             );
-          } else if (prevCbtComponents.has('exam')) {
+          } else if (prevCbtComponents.has('exam') && !existing.manualScoreEdit) {
             examVal = 0;
           }
 
           const total = Math.min(totalOverallMax, (existing.assignmentScore || 0) + firstCa + secondCa + examVal);
           const pct = totalOverallMax > 0 ? Math.round((total / totalOverallMax) * 100) : total;
-          const gradeInfo = calculateGrade(pct);
+          const gradeInfo = calculateGrade(pct, settings.gradingScale);
 
           const updatedRec: StudentAssessmentRecord = {
             ...existing,
@@ -1066,8 +1098,8 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
             projectScore: secondCa,
             examScore: examVal,
             totalScore: total,
-            grade: gradeInfo.grade,
-            remark: gradeInfo.remark,
+            grade: existing.manualGradeEdit && existing.grade ? existing.grade : gradeInfo.grade,
+            remark: existing.manualGradeEdit && existing.remark ? existing.remark : gradeInfo.remark,
             cbtSubmissionId: studentMatches[studentMatches.length - 1].id,
             examEntries,
             isAutoSynced: true,
@@ -1131,8 +1163,8 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       const caTot = asg + proj + tst;
       const ex = rec?.examScore || 0;
       const tot = rec?.totalScore || (caTot + ex);
-      const gr = rec?.grade || 'F9';
-      const rem = rec?.remark || 'Fail';
+      const gr = normalizeDisplayGrade(rec?.grade, tot, rec?.manualGradeEdit) || 'F';
+      const rem = rec?.remark || calculateGrade(tot, settings.gradingScale).remark;
       const cmt = rec?.teacherComment || '';
 
       return [
@@ -1165,7 +1197,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
     document.body.removeChild(link);
   };
 
-  // Memoized quick statistics across all cohort rows
+  // Memoized quick statistics across scored cohort rows (excludes blank/unentered rows)
   const { classAvg, highestScore, passRate } = useMemo(() => {
     let count = 0;
     let sum = 0;
@@ -1173,13 +1205,13 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
     let passes = 0;
     const passMark = settings.passMarkPercentage || 50;
     for (let i = 0; i < combinedEntries.length; i++) {
-      const score = records[combinedEntries[i].studentId]?.totalScore;
-      if (typeof score === 'number') {
-        count++;
-        sum += score;
-        if (score > highest) highest = score;
-        if (score >= passMark) passes++;
-      }
+      const rec = records[combinedEntries[i].studentId];
+      if (!rec || (!hasTeacherEnteredSubjectScores(rec) && !(rec.totalScore > 0))) continue;
+      const score = Number(rec.totalScore || 0);
+      count++;
+      sum += score;
+      if (score > highest) highest = score;
+      if (score >= passMark) passes++;
     }
     return {
       classAvg: count > 0 ? (sum / count).toFixed(1) : '0',
@@ -1475,7 +1507,7 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
         <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
         <input
           type="text"
-          placeholder="Filter broadsheet by student name, admission number, or grade (A1, B2...)"
+          placeholder="Filter broadsheet by student name, admission number, or grade (A, B, C...)"
           value={searchFilter}
           onChange={(e) => setSearchFilter(e.target.value)}
           className="w-full pl-10 pr-4 py-2.5 text-xs bg-slate-50 border border-slate-200 rounded-xl"
@@ -1527,7 +1559,12 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
                 const caTotal = asg + proj + tst;
                 const exam = rec?.examScore ?? 0;
                 const total = asg + proj + tst + exam;
-                const gradeInfo = calculateGrade(total);
+                const pct = totalOverallMax > 0 ? Math.round((total / totalOverallMax) * 100) : total;
+                const gradeInfo = calculateGrade(pct, settings.gradingScale);
+                const displayGrade = rec
+                  ? normalizeDisplayGrade(rec.grade, pct, rec.manualGradeEdit)
+                  : gradeInfo.grade;
+                const displayRemark = rec?.remark || gradeInfo.remark;
                 const comment = rec?.teacherComment ?? '';
 
                 const isSavedSuccess = savedSuccessId === entry.studentId;
@@ -1660,18 +1697,28 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
                       {total}
                     </td>
 
-                    {/* Grade */}
+                    {/* Editable Grade (A - F) */}
                     <td className="py-2 px-1 text-center">
-                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-black ${gradeInfo.color}`}>
-                        {gradeInfo.grade}
-                      </span>
+                      <input
+                        type="text"
+                        maxLength={4}
+                        value={displayGrade}
+                        onChange={(e) => handleScoreChange(entry.studentId, 'grade', e.target.value)}
+                        title="Auto-computed from score — click to edit grade manually"
+                        className={`w-11 text-center px-1 py-0.5 rounded text-[11px] font-black font-mono uppercase border border-slate-300 focus:outline-none focus:ring-2 focus:ring-slate-900 ${getGradeColorClass(displayGrade)}`}
+                      />
                     </td>
 
-                    {/* Remark */}
-                    <td className="py-2 px-2">
-                      <span className="text-[10px] font-semibold text-slate-600 block truncate">
-                        {gradeInfo.remark}
-                      </span>
+                    {/* Editable Remark */}
+                    <td className="py-2 px-1">
+                      <input
+                        type="text"
+                        value={displayRemark}
+                        onChange={(e) => handleScoreChange(entry.studentId, 'remark', e.target.value)}
+                        placeholder="Remark"
+                        title="Click to edit remark"
+                        className="w-20 text-[10px] font-semibold text-slate-700 uppercase bg-transparent hover:bg-white focus:bg-white border border-transparent hover:border-slate-300 focus:border-slate-900 rounded px-1 py-0.5 focus:outline-none"
+                      />
                     </td>
 
                     {/* Editable Teacher / Admin Comment */}

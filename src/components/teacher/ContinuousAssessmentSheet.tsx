@@ -41,6 +41,8 @@ import {
   getTargetComponentMax,
   formatTargetComponentLabel,
   calculateGrade,
+  getGradeColorClass,
+  normalizeDisplayGrade,
   enrichSubmissionsWithOrdinals,
   formatOrdinalExamLabel,
   buildCanonicalCaRecordId,
@@ -443,11 +445,9 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
       return;
     }
 
-    // Clear stale display from previous subject/class while immediately hydrating new selection
+    // Reset dirty markers before subscribing; subscribeClassSubjectAssessmentRecords hydrates synchronously from cache + localStorage
     dirtyStudentIdsRef.current.clear();
     setHasUnsavedChanges(false);
-    setAssessmentRecords({});
-    assessmentRecordsRef.current = {};
 
     const unsub = subscribeClassSubjectAssessmentRecords(
       selectedSubjectId,
@@ -531,23 +531,13 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
     const validSecondCa = Math.min(caWeights.secondCaMax, Math.max(0, secondCa || 0));
     const validExam = Math.min(caWeights.examMax, Math.max(0, exam || 0));
     const total = validAssignment + validFirstCa + validSecondCa + validExam;
-
-    // Exact grading matching official sample:
-    let grade = 'F9';
-    let remark = 'FAIL';
-    if (total >= 75) {
-      grade = 'A';
-      remark = 'EXCELLENT';
-    } else if (total >= 60) {
-      grade = 'B';
-      remark = 'V.GOOD';
-    } else if (total >= 50) {
-      grade = 'C';
-      remark = 'GOOD';
-    } else if (total >= 40) {
-      grade = 'D';
-      remark = 'FAIR';
-    }
+    const totalMax =
+      (caWeights.assignmentMax || 0) +
+      (caWeights.firstCaMax || 0) +
+      (caWeights.secondCaMax || 0) +
+      (caWeights.examMax || 0) || 100;
+    const pct = totalMax > 0 ? Math.round((total / totalMax) * 100) : total;
+    const gradeInfo = calculateGrade(pct, (liveSettings || settings)?.gradingScale);
 
     return {
       assignmentScore: validAssignment,
@@ -557,8 +547,8 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
       testScore: validFirstCa,     // backward-compat alias
       examScore: validExam,
       totalScore: total,
-      grade,
-      remark
+      grade: gradeInfo.grade,
+      remark: gradeInfo.remark.toUpperCase()
     };
   };
 
@@ -598,10 +588,19 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
     };
   };
 
-  // Handle score change for student + stage immediately to localStorage + debounce auto-save to Firestore
+  // Handle score, grade, remark, or comment change + stage immediately to localStorage + debounce auto-save
   const handleScoreChange = (
     student: Student,
-    field: 'assignmentScore' | 'secondCaScore' | 'firstCaScore' | 'projectScore' | 'testScore' | 'examScore' | 'teacherComment',
+    field:
+      | 'assignmentScore'
+      | 'secondCaScore'
+      | 'firstCaScore'
+      | 'projectScore'
+      | 'testScore'
+      | 'examScore'
+      | 'grade'
+      | 'remark'
+      | 'teacherComment',
     value: string | number
   ) => {
     const current = getRecord(student);
@@ -620,6 +619,30 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
         ...nextDraft,
         explicitlySaved: hasTeacherEnteredSubjectScores(nextDraft)
       };
+    } else if (field === 'grade') {
+      const nextGrade = String(value).toUpperCase().slice(0, 4);
+      const nextDraft: StudentAssessmentRecord = {
+        ...current,
+        grade: nextGrade,
+        manualGradeEdit: true,
+        updatedAt: new Date().toISOString()
+      };
+      updated = {
+        ...nextDraft,
+        explicitlySaved: hasTeacherEnteredSubjectScores(nextDraft) || nextGrade.trim().length > 0
+      };
+    } else if (field === 'remark') {
+      const nextRemark = String(value).toUpperCase();
+      const nextDraft: StudentAssessmentRecord = {
+        ...current,
+        remark: nextRemark,
+        manualGradeEdit: true,
+        updatedAt: new Date().toISOString()
+      };
+      updated = {
+        ...nextDraft,
+        explicitlySaved: hasTeacherEnteredSubjectScores(nextDraft) || nextRemark.trim().length > 0
+      };
     } else {
       const numValue = Number(value) || 0;
       const assignment = field === 'assignmentScore' ? numValue : current.assignmentScore;
@@ -629,9 +652,25 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
 
       const computed = computeScoreDetails(assignment, secondCa, firstCa, exam);
 
-      const nextDraft = {
+      const nextDraft: StudentAssessmentRecord = {
         ...current,
         ...computed,
+        manualScoreEdit: true,
+        manualGradeEdit: false,
+        clearedComponents: (() => {
+          const set = new Set<'assignment' | 'first_ca' | 'second_ca' | 'exam'>(current.clearedComponents || []);
+          const comp: 'assignment' | 'first_ca' | 'second_ca' | 'exam' =
+            field === 'assignmentScore'
+              ? 'assignment'
+              : field === 'firstCaScore' || field === 'testScore'
+              ? 'first_ca'
+              : field === 'secondCaScore' || field === 'projectScore'
+              ? 'second_ca'
+              : 'exam';
+          if (numValue === 0) set.add(comp);
+          else set.delete(comp);
+          return Array.from(set);
+        })(),
         isAutoSynced: field === 'examScore' ? false : current.isAutoSynced,
         updatedAt: new Date().toISOString()
       };
@@ -767,7 +806,7 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
             caWeights.firstCaMax,
             Math.round(firstCaEntries.reduce((sum, item) => sum + item.scaledScore, 0) / firstCaEntries.length)
           );
-        } else if (prevCbtComponents.has('first_ca')) {
+        } else if (prevCbtComponents.has('first_ca') && !current.manualScoreEdit) {
           nextFirstCa = 0;
         }
 
@@ -777,7 +816,7 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
             caWeights.secondCaMax,
             Math.round(secondCaEntries.reduce((sum, item) => sum + item.scaledScore, 0) / secondCaEntries.length)
           );
-        } else if (prevCbtComponents.has('second_ca')) {
+        } else if (prevCbtComponents.has('second_ca') && !current.manualScoreEdit) {
           nextSecondCa = 0;
         }
 
@@ -787,7 +826,7 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
             caWeights.examMax,
             Math.round(termExamEntries.reduce((sum, item) => sum + item.scaledScore, 0) / termExamEntries.length)
           );
-        } else if (prevCbtComponents.has('exam')) {
+        } else if (prevCbtComponents.has('exam') && !current.manualScoreEdit) {
           nextExam = 0;
         }
 
@@ -802,6 +841,8 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
         const syncedRecord: StudentAssessmentRecord = {
           ...current,
           ...computed,
+          grade: current.manualGradeEdit && current.grade ? current.grade : computed.grade,
+          remark: current.manualGradeEdit && current.remark ? current.remark : computed.remark,
           cbtSubmissionId: latest.id,
           examEntries,
           isAutoSynced: true,
@@ -853,7 +894,7 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
       const baseRec = getRecord(student);
       const rec: StudentAssessmentRecord = {
         ...baseRec,
-        explicitlySaved: hasTeacherEnteredSubjectScores(baseRec),
+        explicitlySaved: hasTeacherEnteredSubjectScores(baseRec) || Boolean(baseRec.manualGradeEdit),
         updatedAt: new Date().toISOString()
       };
       setAssessmentRecords(prev => ({ ...prev, [student.id]: rec }));
@@ -908,13 +949,13 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
       const recordsToSave: StudentAssessmentRecord[] = classStudents
         .filter(s => {
           const rec = assessmentRecordsRef.current[s.id];
-          return Boolean(rec && (hasTeacherEnteredSubjectScores(rec) || dirtyStudentIdsRef.current.has(s.id)));
+          return Boolean(rec && (hasTeacherEnteredSubjectScores(rec) || Boolean(rec.manualGradeEdit) || dirtyStudentIdsRef.current.has(s.id)));
         })
         .map(s => {
           const rec = getRecord(s);
           return {
             ...rec,
-            explicitlySaved: hasTeacherEnteredSubjectScores(rec),
+            explicitlySaved: hasTeacherEnteredSubjectScores(rec) || Boolean(rec.manualGradeEdit),
             updatedAt: nowIso
           };
         });
@@ -1031,27 +1072,33 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
     }, 60);
   };
 
-  // Class Statistics Summary (O(N) direct lookup without allocating blank records)
+  // Class Statistics Summary — averages only over students who have entered scores
   const stats = useMemo(() => {
-    if (classStudents.length === 0) return { avg: 0, high: 0, low: 0, passRate: 0 };
+    if (classStudents.length === 0) return { avg: 0, high: 0, low: 0, passRate: 0, scoredCount: 0 };
+    const passMark = (liveSettings || settings)?.passMarkPercentage || 50;
+    let scoredCount = 0;
     let sum = 0;
     let high = 0;
     let low = Infinity;
     let passed = 0;
     for (let i = 0; i < classStudents.length; i++) {
-      const score = assessmentRecords[classStudents[i].id]?.totalScore ?? 0;
+      const rec = assessmentRecords[classStudents[i].id];
+      if (!rec || (!hasTeacherEnteredSubjectScores(rec) && !(rec.totalScore > 0))) continue;
+      const score = Number(rec.totalScore || 0);
+      scoredCount++;
       sum += score;
       if (score > high) high = score;
       if (score < low) low = score;
-      if (score >= 50) passed++;
+      if (score >= passMark) passed++;
     }
     return {
-      avg: Math.round(sum / classStudents.length),
+      avg: scoredCount > 0 ? Number((sum / scoredCount).toFixed(1)) : 0,
       high,
       low: low === Infinity ? 0 : low,
-      passRate: Math.round((passed / classStudents.length) * 100)
+      passRate: scoredCount > 0 ? Math.round((passed / scoredCount) * 100) : 0,
+      scoredCount
     };
-  }, [classStudents, assessmentRecords]);
+  }, [classStudents, assessmentRecords, liveSettings, settings]);
 
   const activeSchoolLogo = ((liveSettings || settings)?.schoolLogo || '').trim() || '/school-logo.png';
 
@@ -1611,34 +1658,32 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
                         {rec.totalScore}
                       </td>
 
-                      {/* Calculated Grade */}
+                      {/* Editable Grade (A - F or custom) */}
                       <td className="py-2.5 px-2 text-center">
-                        <span
-                          className={`inline-block px-2 py-0.5 rounded text-[11px] font-black font-mono ${
-                            rec.totalScore >= 75
-                              ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
-                              : rec.totalScore >= 60
-                              ? 'bg-blue-100 text-blue-900 border border-blue-300'
-                              : rec.totalScore >= 50
-                              ? 'bg-teal-100 text-teal-900 border border-teal-300'
-                              : rec.totalScore >= 40
-                              ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                              : 'bg-rose-100 text-rose-900 border border-rose-300'
-                          }`}
-                        >
-                          {rec.grade}
-                        </span>
+                        <input
+                          type="text"
+                          maxLength={4}
+                          value={normalizeDisplayGrade(rec.grade, rec.totalScore, rec.manualGradeEdit)}
+                          onChange={(e) => handleScoreChange(student, 'grade', e.target.value)}
+                          title="Auto-computed from score — click to edit grade manually"
+                          className={`w-12 text-center px-1.5 py-0.5 rounded text-[11px] font-black font-mono uppercase border focus:outline-none focus:ring-2 focus:ring-slate-900 ${getGradeColorClass(
+                            normalizeDisplayGrade(rec.grade, rec.totalScore, rec.manualGradeEdit)
+                          )} border-slate-300`}
+                        />
                       </td>
 
-                      {/* Remark */}
-                      <td className="py-2.5 px-3 text-center">
-                        <span
-                          className={`text-[11px] font-bold ${
-                            rec.totalScore >= 50 ? 'text-emerald-700' : 'text-rose-700'
+                      {/* Editable Remark */}
+                      <td className="py-2.5 px-2 text-center">
+                        <input
+                          type="text"
+                          value={rec.remark || ''}
+                          onChange={(e) => handleScoreChange(student, 'remark', e.target.value)}
+                          placeholder="Remark"
+                          title="Click to edit remark"
+                          className={`w-24 text-center px-1.5 py-0.5 rounded text-[11px] font-bold uppercase bg-transparent hover:bg-white focus:bg-white border border-transparent hover:border-slate-300 focus:border-slate-900 focus:outline-none ${
+                            rec.totalScore >= ((liveSettings || settings)?.passMarkPercentage || 50) ? 'text-emerald-700' : 'text-rose-700'
                           }`}
-                        >
-                          {rec.remark}
-                        </span>
+                        />
                       </td>
 
                       {/* Result Withholding Gate Button */}

@@ -27,7 +27,8 @@ import {
   fetchClassTermReports,
   saveAssessmentBatch,
   saveTermReportsBatch,
-  fetchStudentTermReport
+  fetchStudentTermReport,
+  doesCaRecordBelongToStudent
 } from '../../services/firebase';
 
 interface MasterClassBroadsheetModalProps {
@@ -55,7 +56,7 @@ interface StudentMatrixRow {
 
 const normSubj = (s?: string) => (s || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 
-const hasScoreData = (r: StudentAssessmentRecord) => hasTeacherEnteredSubjectScores(r);
+const hasScoreData = (r: StudentAssessmentRecord) => hasTeacherEnteredSubjectScores(r) || Boolean(r.manualGradeEdit);
 
 export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProps> = ({
   isOpen,
@@ -78,7 +79,7 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
     if (!classGrade) return;
     setLoading(true);
     try {
-      const data = await fetchClassAllAssessmentRecords(classGrade, academicSession, term);
+      const data = await fetchClassAllAssessmentRecords(classGrade, academicSession, term, true);
       setRecords(data || []);
     } catch (err) {
       console.warn('Master broadsheet fetch error:', err);
@@ -129,7 +130,7 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
 
   // Students belonging to class + any roster-less scored records
   const classStudents = useMemo(() => {
-    const normClass = (c?: string) => (c || '').trim().toUpperCase().replace(/\s+/g, '');
+    const normClass = (c?: string) => (c || '').trim().toUpperCase().replace(/[\s.\-_]/g, '');
     const targetCls = normClass(classGrade);
     const byId = new Map<string, Student>();
 
@@ -159,15 +160,13 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
 
   // Compute student rows, averages, GPA, and competition ranking (1st, 2nd, 2nd, 4th)
   const { rankedRows, subjectAverages, overallClassAverage } = useMemo(() => {
+    const rosterStudentIds = new Set(students.map(s => (s.id || '').trim()).filter(Boolean));
     const baseRows: Omit<StudentMatrixRow, 'rank' | 'positionLabel'>[] = classStudents.map(stu => {
-      const admUpper = (stu.admissionNumber || '').trim().toUpperCase();
       const scoresBySubjectKey: Record<string, StudentAssessmentRecord> = {};
 
       records.forEach(rec => {
         if (!hasScoreData(rec)) return;
-        const matchesId = rec.studentId === stu.id;
-        const matchesAdm = Boolean(admUpper && rec.admissionNumber?.trim().toUpperCase() === admUpper);
-        if (!matchesId && !matchesAdm) return;
+        if (!doesCaRecordBelongToStudent(rec, stu.id, stu.admissionNumber, rosterStudentIds)) return;
 
         const sk = normSubj(rec.subjectName);
         if (!sk) return;
@@ -177,7 +176,9 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
         }
       });
 
-      const subjRecs = Object.values(scoresBySubjectKey);
+      const subjRecs = Object.values(scoresBySubjectKey).filter(
+        r => Number(r.totalScore || 0) > 0 || Boolean(r.manualScoreEdit)
+      );
       const totalScoreSum = subjRecs.reduce((sum, r) => sum + (Number(r.totalScore) || 0), 0);
       const subjectsCount = subjRecs.length;
       const averagePct = subjectsCount > 0 ? Number((totalScoreSum / subjectsCount).toFixed(1)) : 0;
@@ -185,7 +186,7 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
         subjectsCount > 0
           ? Number(
               (
-                subjRecs.reduce((sum, r) => sum + calculateGradePoint(Number(r.totalScore) || 0), 0) /
+                subjRecs.reduce((sum, r) => sum + calculateGradePoint(Number(r.totalScore) || 0, settings?.gradingScale), 0) /
                 subjectsCount
               ).toFixed(2)
             )
@@ -237,12 +238,13 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
       };
     });
 
-    // Subject Class Averages
+    // Subject Class Averages (only over students who have an entered score for the subject)
     const subjAvgMap: Record<string, number> = {};
     subjectColumns.forEach(col => {
       const vals = ranked
-        .map(row => row.scoresBySubjectKey[col.key]?.totalScore)
-        .filter((v): v is number => typeof v === 'number');
+        .map(row => row.scoresBySubjectKey[col.key])
+        .filter((r): r is StudentAssessmentRecord => Boolean(r && (Number(r.totalScore || 0) > 0 || r.manualScoreEdit)))
+        .map(r => Number(r.totalScore) || 0);
       subjAvgMap[col.key] =
         vals.length > 0 ? Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1)) : 0;
     });
@@ -258,7 +260,7 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
       subjectAverages: subjAvgMap,
       overallClassAverage: overallAvg
     };
-  }, [classStudents, records, subjectColumns]);
+  }, [classStudents, records, subjectColumns, settings?.gradingScale]);
 
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

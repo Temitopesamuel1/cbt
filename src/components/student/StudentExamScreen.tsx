@@ -16,7 +16,6 @@ import {
   X,
   FileText
 } from 'lucide-react';
-import { doc, onSnapshot } from 'firebase/firestore';
 import {
   Examination,
   Question,
@@ -28,14 +27,14 @@ import {
   resolveExamTargetComponent
 } from '../../types/cbt';
 import {
-  db,
   createExamAttempt,
   getExamAttempt,
   updateExamAttemptProgress,
   markExamAttemptSubmitted,
   saveSubmission,
   syncCbtSubmissionToReportSheet,
-  recordSecurityAuditLog
+  recordSecurityAuditLog,
+  subscribeSingleExamAttempt
 } from '../../services/firebase';
 import { getExamDeviceSessionId, getExamDeviceLockLabel } from '../../utils/examDeviceLock';
 import { FormattedAcademicText } from '../common/FormattedAcademicText';
@@ -369,32 +368,21 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
 
   // Live Firestore attempt listener (receives invigilator +5m timer extensions or force-submit across devices)
   useEffect(() => {
-    let unsub: (() => void) | null = null;
-    try {
-      unsub = onSnapshot(
-        doc(db, 'attempts', attemptId),
-        snap => {
-          if (!snap.exists()) return;
-          const data = snap.data() as ExamAttempt;
-          if (data.endTime) {
-            const remoteDeadline = new Date(data.endTime).getTime();
-            if (!isNaN(remoteDeadline) && remoteDeadline > deadlineRef.current + 3000) {
-              deadlineRef.current = remoteDeadline;
-              setSecondsRemaining(Math.max(1, Math.floor((remoteDeadline - Date.now()) / 1000)));
-              setProctorBanner(data.lastWarning || 'Invigilator extended your exam timer.');
-            }
-          }
-          if (data.status === 'submitted' && !hasSubmittedRef.current && !isSubmitting) {
-            setProctorBanner(data.lastWarning || 'Examination force-submitted by Invigilator.');
-            handleFinalSubmit(true);
-          }
-        },
-        () => {}
-      );
-    } catch {}
-    return () => {
-      if (unsub) unsub();
-    };
+    return subscribeSingleExamAttempt(attemptId, (data) => {
+      if (!data) return;
+      if (data.endTime) {
+        const remoteDeadline = new Date(data.endTime).getTime();
+        if (!isNaN(remoteDeadline) && remoteDeadline > deadlineRef.current + 3000) {
+          deadlineRef.current = remoteDeadline;
+          setSecondsRemaining(Math.max(1, Math.floor((remoteDeadline - Date.now()) / 1000)));
+          setProctorBanner(data.lastWarning || 'Invigilator extended your exam timer.');
+        }
+      }
+      if (data.status === 'submitted' && !hasSubmittedRef.current && !isSubmitting) {
+        setProctorBanner(data.lastWarning || 'Examination force-submitted by Invigilator.');
+        handleFinalSubmit(true);
+      }
+    });
   }, [attemptId, handleFinalSubmit, isSubmitting]);
 
   // Live 20s heartbeat for Live Exam Hall Monitor
