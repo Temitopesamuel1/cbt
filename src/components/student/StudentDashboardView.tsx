@@ -175,14 +175,9 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
   const refreshFromServer = async (showSpinner = false) => {
     if (showSpinner) setSyncingExams(true);
     try {
-      const [publishedExams, allAttempts] = await Promise.all([
-        fetchExaminations(true, true),
-        fetchStudentAttempts(currentStudent.id)
-      ]);
-      const classPeculiar = (publishedExams || []).filter(e =>
-        isClassMatch(currentStudent.classGrade, e.classGrade)
-      );
-      setAvailableExams(classPeculiar);
+      // The class-scoped real-time examination listener owns exam updates.
+      // Do not re-download the entire school's examination collection on refresh.
+      const allAttempts = await fetchStudentAttempts(currentStudent.id);
       if (allAttempts) setStudentAttempts(allAttempts);
     } catch (err) {
       console.warn('Error refreshing student dashboard from server:', err);
@@ -203,7 +198,7 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
       );
       setAvailableExams(classPeculiar);
       setLoading(false);
-    });
+    }, currentStudent.classGrade);
 
     const unsubSubs = subscribeStudentSubmissions(currentStudent.id, (allSubs) => {
       if (!isMounted) return;
