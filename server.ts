@@ -26,7 +26,7 @@ import {
   upsertTermReportsBatch,
   verifySecretServer
 } from './src/db/portalStore.ts';
-import { isSqlConfigured } from './src/db/index.ts';
+import { getStorageHealth, isSqlConfigured } from './src/db/index.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
   requirePortalAuth,
