@@ -285,7 +285,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     try {
       bc = new BroadcastChannel('prime_cbt_sync_channel');
       bc.onmessage = (ev) => {
-        const relevantTypes = new Set(["ADMINS_UPDATED","STAFF_UPDATED","STUDENTS_UPDATED","SUBJECTS_UPDATED","CLASSES_UPDATED","CLASSES_UPDATED","EXAMS_UPDATED","SUBMISSIONS_UPDATED","SCHOOL_SETTINGS_UPDATED"]);
+        const relevantTypes = new Set(["ADMINS_UPDATED","STAFF_UPDATED","STUDENTS_UPDATED","SUBJECTS_UPDATED","CLASSES_UPDATED","EXAMS_UPDATED","SUBMISSIONS_UPDATED","SCHOOL_SETTINGS_UPDATED"]);
         if (relevantTypes.has(ev.data?.type)) scheduleLocalSync();
       };
     } catch {}
