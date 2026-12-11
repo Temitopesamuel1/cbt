@@ -303,11 +303,8 @@ export async function getOrCreateUser(uid: string, email: string) {
       .returning();
     return result[0];
   } catch (error) {
-    console.warn('Database user upsert fallback to memory:', error);
-    const existing = memUsers.get(uid);
-    const entry = { id: existing?.id ?? memUsers.size + 1, uid, email, createdAt: existing?.createdAt ?? new Date() };
-    memUsers.set(uid, entry);
-    return entry;
+    console.error('Durable database user upsert failed:', error);
+    throw new Error('Durable database is unavailable; user record was not confirmed saved.');
   }
 }
 
@@ -332,11 +329,8 @@ export async function queryCaRecords(filters: {
       filters
     );
   } catch (error) {
-    console.warn('Database queryCaRecords fallback to memory:', error);
-    const active = Array.from(memCaRecords.values())
-      .filter(entry => !entry.deleted)
-      .map(entry => entry.record);
-    return filterCaRecordsList(active, filters);
+    console.error('Durable CA records query failed:', error);
+    throw new Error('Durable database is unavailable; assessment records could not be loaded.');
   }
 }
 
@@ -443,8 +437,8 @@ export async function upsertCaRecordsBatch(
     }
     return saved;
   } catch (error) {
-    console.warn('Database upsertCaRecordsBatch fallback to memory:', error);
-    return upsertMemory();
+    console.error('Durable CA records batch save failed:', error);
+    throw new Error('Durable database is unavailable; assessment records were not confirmed saved.');
   }
 }
 
@@ -460,7 +454,8 @@ export async function markCaRecordDeleted(recordId: string): Promise<void> {
       .set({ deleted: true, updatedAt: new Date().toISOString() })
       .where(eq(caRecords.id, recordId));
   } catch (error) {
-    console.warn('Database markCaRecordDeleted fallback to memory:', error);
+    console.error('Durable CA record deletion failed:', error);
+    throw new Error('Durable database is unavailable; assessment record deletion was not confirmed.');
   }
 }
 
@@ -481,8 +476,8 @@ export async function queryTermReports(filters: {
       filters
     );
   } catch (error) {
-    console.warn('Database queryTermReports fallback to memory:', error);
-    return filterTermReportsList(Array.from(memTermReports.values()), filters);
+    console.error('Durable term reports query failed:', error);
+    throw new Error('Durable database is unavailable; term reports could not be loaded.');
   }
 }
 
@@ -525,7 +520,8 @@ export async function upsertTermReportsBatch(reports: StudentTermReportData[]): 
         });
     }
   } catch (error) {
-    console.warn('Database upsertTermReportsBatch fallback to memory:', error);
+    console.error('Durable term reports batch save failed:', error);
+    throw new Error('Durable database is unavailable; term reports were not confirmed saved.');
   }
 }
 
@@ -575,8 +571,9 @@ export async function countAllPortalEntities(collectionName: string): Promise<nu
       .from(portalEntities)
       .where(eq(portalEntities.collection, collectionName));
     return rows.length;
-  } catch {
-    return memPortalEntities.get(collectionName)?.size ?? 0;
+  } catch (error) {
+    console.error(`Durable portal entity count failed (${collectionName}):`, error);
+    throw new Error('Durable database is unavailable; school records could not be verified.');
   }
 }
 
@@ -598,8 +595,8 @@ export async function queryPortalEntities<T extends { id?: string }>(
       .where(and(eq(portalEntities.collection, collectionName), eq(portalEntities.deleted, false)));
     return rows.map(r => normalizeEntityPayload(collectionName, r.payload as Record<string, unknown>) as unknown as T);
   } catch (error) {
-    console.warn(`Database queryPortalEntities(${collectionName}) fallback to memory:`, error);
-    return readMemory();
+    console.error(`Durable portal entity query failed (${collectionName}):`, error);
+    throw new Error('Durable database is unavailable; school records could not be loaded.');
   }
 }
 
@@ -677,12 +674,8 @@ export async function upsertPortalEntities(
         });
     }
   } catch (error) {
-    console.warn(`Database upsertPortalEntities(${collectionName}) fallback to memory:`, error);
-    for (const item of items) {
-      if (!item || !item.id) continue;
-      const existing = needsSecretPreservation ? bucket.get(item.id)?.payload : undefined;
-      bucket.set(item.id, { payload: normalizeEntityPayload(collectionName, item, existing), deleted: false });
-    }
+    console.error(`Durable portal entity batch save failed (${collectionName}):`, error);
+    throw new Error('Durable database is unavailable; school records were not confirmed saved.');
   }
 }
 
@@ -702,6 +695,7 @@ export async function markPortalEntityDeleted(
       .set({ deleted: true, updatedAt: new Date().toISOString() })
       .where(and(eq(portalEntities.collection, collectionName), eq(portalEntities.entityId, entityId)));
   } catch (error) {
-    console.warn(`Database markPortalEntityDeleted(${collectionName}, ${entityId}) fallback to memory:`, error);
+    console.error(`Durable portal entity deletion failed (${collectionName}, ${entityId}):`, error);
+    throw new Error('Durable database is unavailable; school record deletion was not confirmed.');
   }
 }
