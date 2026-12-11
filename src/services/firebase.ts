@@ -1411,7 +1411,7 @@ function invalidateCloudSyncStateCache() {
 
 const collectionSnapshotCache = new Map<string, { snapshot: QuerySnapshot<DocumentData>; fetchedAt: number }>();
 const inFlightCollectionQueries = new Map<string, Promise<QuerySnapshot<DocumentData>>>();
-const COLLECTION_CACHE_TTL_MS = 600_000; // Reuse unchanged collection snapshots for 10 minutes.
+const COLLECTION_CACHE_TTL_MS = 120_000;
 const COLLECTION_DOC_LIMITS: Record<string, number> = {
   admins: 150,
   teachers: 500,
@@ -6427,7 +6427,7 @@ export async function reconcileExamTargetComponentInBroadsheet(
 
 const submissionsFetchCache = new Map<string, { list: Submission[]; fetchedAt: number }>();
 const inFlightSubmissionsFetch = new Map<string, Promise<Submission[]>>();
-const SUBMISSIONS_CACHE_TTL_MS = 600_000; // Avoid re-reading the full submissions list on routine portal refreshes.
+const SUBMISSIONS_CACHE_TTL_MS = 60_000;
 
 function invalidateSubmissionsCache() {
   submissionsFetchCache.clear();
