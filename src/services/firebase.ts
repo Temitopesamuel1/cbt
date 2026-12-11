@@ -3388,9 +3388,39 @@ export async function fetchExaminations(
     : finalExams;
 }
 
+// Build legacy-compatible class labels for a targeted student query.
+const getExaminationClassAliases = (classGrade: string): string[] => {
+  const raw = (classGrade || '').trim();
+  if (!raw) return [];
+  const compact = raw.toLowerCase()
+    .replace(/senior\\s*secondary/g, 'ss')
+    .replace(/junior\\s*secondary/g, 'jss')
+    .replace(/[\\s._-]/g, '');
+  const match = compact.match(/^(ss|jss)(\\d+)$/);
+  const aliases = new Set<string>([
+    raw, compact, compact.toUpperCase(),
+    raw.replace(/\\s+/g, ''),
+    raw.replace(/\\s+/g, ' ')
+  ]);
+  if (match) {
+    const prefix = match[1].toUpperCase();
+    const number = match[2];
+    const full = prefix === 'SS' ? 'Senior Secondary' : 'Junior Secondary';
+    aliases.add(`${prefix}${number}`);
+    aliases.add(`${prefix} ${number}`);
+    aliases.add(`${full} ${number}`);
+    aliases.add(`${full.toLowerCase()} ${number}`);
+    aliases.add(`${full.replace(' ', '')} ${number}`);
+  }
+  // School-wide examinations must remain visible to every class.
+  ['all', 'All', 'ALL', 'all classes', 'All Classes'].forEach(v => aliases.add(v));
+  return Array.from(aliases).filter(Boolean).slice(0, 30);
+};
+
 export function subscribeExaminations(
   filterPublishedOnly: boolean,
-  callback: (exams: Examination[]) => void
+  callback: (exams: Examination[]) => void,
+  studentClassGrade?: string
 ): () => void {
   let firestoreExams: Examination[] = [];
   let hasAnyRemote = false;
@@ -3441,9 +3471,15 @@ export function subscribeExaminations(
 
   const releaseSyncState = retainSyncStateListener();
 
-  const examsQuery = filterPublishedOnly
-    ? query(collection(db, 'examinations'), where('status', '==', 'published'), limit(200))
-    : query(collection(db, 'examinations'), limit(500));
+  // Student portals read only their class cohort (plus school-wide exams).
+  // Filter publication status locally to avoid requiring a composite Firestore index.
+  // Admin/teacher callers omit studentClassGrade and retain the full collection query.
+  const classAliases = studentClassGrade ? getExaminationClassAliases(studentClassGrade) : [];
+  const examsQuery = studentClassGrade && classAliases.length > 0
+    ? query(collection(db, 'examinations'), where('classGrade', 'in', classAliases), limit(200))
+    : filterPublishedOnly
+      ? query(collection(db, 'examinations'), where('status', '==', 'published'), limit(200))
+      : query(collection(db, 'examinations'), limit(500));
 
   const unsubFirestore = attachGuardedSnapshot(() =>
     onSnapshot(
