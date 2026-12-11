@@ -219,8 +219,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   });
 
   // Load all institutional data (pass forceServer=true for manual Refresh button)
-  const loadSubmissions = async (forceServer = false) => {
-    if (submissionsLoaded && !forceServer) return;
+  const loadSubmissions = async (forceServer = false, refresh = false) => {
+    if (submissionsLoaded && !forceServer && !refresh) return;
     if (submissionsLoadInFlight.current) return submissionsLoadInFlight.current;
     const request = fetchSubmissions(undefined, undefined, forceServer)
       .then(value => {
@@ -285,7 +285,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     if (sections.has('subjects')) jobs.push(fetchSubjects(false).then(v => { if (v) setSubjects(v); }));
     if (sections.has('exams')) jobs.push(fetchExaminations(false, false).then(v => { if (v) setExams(v); }));
     if (sections.has('settings')) jobs.push(fetchSchoolSettings(false).then(v => { if (v) setSettings(v); }));
-    if (sections.has('submissions') && submissionsLoaded) jobs.push(loadSubmissions(true));
+    if (sections.has('submissions') && submissionsLoaded) jobs.push(loadSubmissions(false, true));
     await Promise.all(jobs);
   };
 
