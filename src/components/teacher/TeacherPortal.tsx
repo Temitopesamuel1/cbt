@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { motion } from 'motion/react';
 import { soundscape, triggerCelebrationConfetti } from '../../services/soundscape';
 import {
@@ -174,6 +174,12 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     setActiveTab(getTabFromRoute(currentSubroute));
   }, [currentSubroute]);
 
+  useEffect(() => {
+    if (activeTab === 'results' || activeTab === 'analytics') {
+      void loadTeacherSubmissions();
+    }
+  }, [activeTab]);
+
   const handleTabChange = (tab: string) => {
     soundscape.playSfx('click');
     setActiveTab(tab);
@@ -194,6 +200,8 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const [classes, setClasses] = useState<SchoolClass[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
+  const [submissionsLoaded, setSubmissionsLoaded] = useState(false);
+  const submissionsLoadInFlight = useRef<Promise<void> | null>(null);
   const [settings, setSettings] = useState<SchoolSettings>({
     schoolName: 'PRIME EDUTECH',
     academicSession: '2025/2026',
@@ -401,8 +409,23 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   // Search query
   const [searchQuery, setSearchQuery] = useState('');
 
+  // Load the large results collection only when a results view is opened.
+  const loadTeacherSubmissions = async (forceServer = false, refresh = false) => {
+    if (submissionsLoaded && !forceServer && !refresh) return;
+    if (submissionsLoadInFlight.current) return submissionsLoadInFlight.current;
+    const request = fetchSubmissions(undefined, undefined, forceServer)
+      .then(value => {
+        if (value) setSubmissions(value);
+        setSubmissionsLoaded(true);
+      })
+      .catch(err => console.warn('Teacher submissions load warning:', err))
+      .finally(() => { submissionsLoadInFlight.current = null; });
+    submissionsLoadInFlight.current = request;
+    return request;
+  };
+
   // Initial / on-demand institutional data load (cached unless forceServer=true)
-  const loadAllData = async (forceServer = false) => {
+  const loadAllData = async (forceServer = false, includeSubmissions = true) => {
     setLoading(true);
     try {
       const [
@@ -411,16 +434,14 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         fetchedClasses,
         fetchedSubjects,
         fetchedStudents,
-        fetchedSettings,
-        fetchedSubmissions
+        fetchedSettings
       ] = await Promise.all([
         fetchStaffMembers(forceServer),
         fetchExaminations(false, forceServer),
         fetchSchoolClasses(forceServer),
         fetchSubjects(forceServer),
         fetchStudents(undefined, forceServer),
-        fetchSchoolSettings(forceServer),
-        fetchSubmissions(undefined, undefined, forceServer)
+        fetchSchoolSettings(forceServer)
       ]);
 
       if (fetchedStaff && fetchedStaff.length > 0) {
@@ -452,7 +473,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       if (fetchedSubjects) setSubjects(fetchedSubjects);
       if (fetchedStudents) setStudents(fetchedStudents);
       if (fetchedSettings) setSettings(fetchedSettings);
-      if (fetchedSubmissions) setSubmissions(fetchedSubmissions);
+      if (includeSubmissions) await loadTeacherSubmissions(forceServer);
     } catch (err) {
       console.warn('Teacher data load warning:', err);
     } finally {
@@ -485,12 +506,12 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     if (sections.has('subjects')) jobs.push(fetchSubjects(false).then(v => { if (v) setSubjects(v); }));
     if (sections.has('students')) jobs.push(fetchStudents(undefined, false).then(v => { if (v) setStudents(v); }));
     if (sections.has('settings')) jobs.push(fetchSchoolSettings(false).then(v => { if (v) setSettings(v); }));
-    if (sections.has('submissions')) jobs.push(fetchSubmissions(undefined, undefined, false).then(v => { if (v) setSubmissions(v); }));
+    if (sections.has('submissions') && submissionsLoaded) jobs.push(loadTeacherSubmissions(false, true));
     await Promise.all(jobs);
   };
 
   useEffect(() => {
-    void loadAllData(false);
+    void loadAllData(false, false);
 
     const eventSections: Record<string, string> = {
       staffUpdated: 'staff', subjectsUpdated: 'subjects', classesUpdated: 'classes',
