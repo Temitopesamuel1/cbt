@@ -173,16 +173,14 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
   const refreshFromServer = async (showSpinner = false) => {
     if (showSpinner) setSyncingExams(true);
     try {
-      const [publishedExams, allSubs, allAttempts] = await Promise.all([
+      const [publishedExams, allAttempts] = await Promise.all([
         fetchExaminations(true, true),
-        fetchSubmissions(undefined, currentStudent.id),
         fetchStudentAttempts(currentStudent.id)
       ]);
       const classPeculiar = (publishedExams || []).filter(e =>
         isClassMatch(currentStudent.classGrade, e.classGrade)
       );
       setAvailableExams(classPeculiar);
-      if (allSubs) setStudentSubmissions(allSubs);
       if (allAttempts) setStudentAttempts(allAttempts);
     } catch (err) {
       console.warn('Error refreshing student dashboard from server:', err);
