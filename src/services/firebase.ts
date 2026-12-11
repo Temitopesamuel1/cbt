@@ -17,7 +17,9 @@ import {
   doc,
   setDoc,
   getDoc,
+  getDocFromCache,
   getDocs,
+  getDocsFromCache,
   getDocFromServer,
   getDocsFromServer,
   query,
@@ -1515,7 +1517,8 @@ async function getDocServerWithFallback(
   timeoutMs = 3500
 ): Promise<DocumentSnapshot<DocumentData>> {
   const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-  if (!isOnline || isFirestoreQuotaExhausted()) return getDoc(ref);
+  if (!isOnline) return getDoc(ref);
+  if (isFirestoreQuotaExhausted()) return getDocFromCache(ref);
   try {
     return await Promise.race([
       getDocFromServer(ref),
@@ -1534,7 +1537,8 @@ async function getDocsServerWithFallback(
   timeoutMs = 4500
 ): Promise<QuerySnapshot<DocumentData>> {
   const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
-  if (!isOnline || isFirestoreQuotaExhausted()) return getDocs(qRef);
+  if (!isOnline) return getDocs(qRef);
+  if (isFirestoreQuotaExhausted()) return getDocsFromCache(qRef);
   try {
     return await Promise.race([
       getDocsFromServer(qRef),
@@ -1610,6 +1614,18 @@ async function fetchCollectionAuthoritative(
   const colRef = collection(db, collectionPath);
   const maxLimit = COLLECTION_DOC_LIMITS[collectionPath] || 1000;
   const boundedQ = query(colRef, limit(maxLimit));
+
+  // Once the daily quota is exhausted, never issue a server-capable collection read.
+  // Use only the in-memory Firestore cache; if it is empty, surface an empty cache
+  // result rather than repeatedly retrying the exhausted server quota.
+  if (isFirestoreQuotaExhausted()) {
+    const cached = collectionSnapshotCache.get(collectionPath);
+    if (cached) return cached.snapshot;
+    const cachedOnly = await getDocsFromCache(boundedQ);
+    collectionSnapshotCache.set(collectionPath, { snapshot: cachedOnly, fetchedAt: Date.now() });
+    return cachedOnly;
+  }
+
   const loadPromise = (async (): Promise<QuerySnapshot<DocumentData>> => {
     try {
       const snap = forceServer
