@@ -371,30 +371,39 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleBatchDownloadExcel = () => {
-    if (printStudents.length === 0) return;
-    const caMeta = resolveCaWeights(activeSettings.caWeights);
-    exportBatchResultSlipsToExcel({
-      schoolName: activeSettings.schoolName,
-      address: activeSettings.address,
-      phone: activeSettings.phone,
-      email: activeSettings.email,
-      motto: activeSettings.motto,
-      resultTitle: activeSettings.resultTitle,
-      selectedClassLabel: selectedClass === 'All' ? 'All_Classes' : selectedClass,
-      academicSession: resolvedAcademicSession,
-      term: resolvedTerm,
-      caMeta,
-      entries: printStudents.map((stu) => {
-        const clsKey = (stu.classGrade || '').trim().toLowerCase().replace(/[\s.\-_]/g, '');
-        return {
-          student: stu,
-          report: reportsByStudentId.get(stu.id),
-          subjects: recordsByStudentId.get(stu.id) || [],
-          classAverageLabel: classAverageByClass.get(clsKey)
-        };
-      })
-    });
+  const [exportingBatchExcel, setExportingBatchExcel] = useState(false);
+
+  const handleBatchDownloadExcel = async () => {
+    if (printStudents.length === 0 || exportingBatchExcel) return;
+    setExportingBatchExcel(true);
+    try {
+      const caMeta = resolveCaWeights(activeSettings.caWeights);
+      await exportBatchResultSlipsToExcel({
+        schoolName: activeSettings.schoolName,
+        schoolLogo: activeSettings.schoolLogo,
+        address: activeSettings.address,
+        phone: activeSettings.phone,
+        email: activeSettings.email,
+        motto: activeSettings.motto,
+        resultTitle: activeSettings.resultTitle,
+        selectedClassLabel: selectedClass === 'All' ? 'All_Classes' : selectedClass,
+        academicSession: resolvedAcademicSession,
+        term: resolvedTerm,
+        orientation: printOrientation,
+        caMeta,
+        entries: printStudents.map((stu) => {
+          const clsKey = (stu.classGrade || '').trim().toLowerCase().replace(/[\s.\-_]/g, '');
+          return {
+            student: stu,
+            report: reportsByStudentId.get(stu.id),
+            subjects: recordsByStudentId.get(stu.id) || [],
+            classAverageLabel: classAverageByClass.get(clsKey)
+          };
+        })
+      });
+    } finally {
+      setExportingBatchExcel(false);
+    }
   };
 
   if (!isOpen) return null;
@@ -509,13 +518,17 @@ export const BatchResultSlipsModal: React.FC<BatchResultSlipsModalProps> = ({
             </button>
 
             <button
-              onClick={handleBatchDownloadExcel}
-              disabled={classStudents.length === 0 || batchLoading}
+              onClick={() => void handleBatchDownloadExcel()}
+              disabled={classStudents.length === 0 || batchLoading || exportingBatchExcel}
               className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-600 text-white font-bold rounded-lg shadow-sm flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-all"
-              title="Download multi-sheet Excel (.xlsx) workbook with Class Summary and individual student result sheets"
+              title="Download multi-sheet Excel (.xlsx) workbook with Class Summary and styled individual student result sheets"
             >
               <FileSpreadsheet className="w-4 h-4 text-emerald-200" />
-              <span>Batch Excel ({selectedStudentIds.size > 0 ? selectedStudentIds.size : classStudents.length})</span>
+              <span>
+                {exportingBatchExcel
+                  ? 'Building Excel...'
+                  : `Batch Excel (${selectedStudentIds.size > 0 ? selectedStudentIds.size : classStudents.length})`}
+              </span>
             </button>
 
             <button

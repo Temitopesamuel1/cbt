@@ -529,8 +529,9 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
         (caMeta.secondCaMax || 0) +
         (caMeta.examMax || 0) || 100;
 
-      exportOfficialResultSlipToExcel({
+      await exportOfficialResultSlipToExcel({
         schoolName: schoolSettings?.schoolName || "HONEY'S WORLD HIGH SCHOOL",
+        schoolLogo: schoolSettings?.schoolLogo,
         address: schoolSettings?.address,
         phone: schoolSettings?.phone,
         email: schoolSettings?.email,

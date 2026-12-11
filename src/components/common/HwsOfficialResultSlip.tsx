@@ -1152,44 +1152,55 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  // Download structured 2-sheet Excel (.xlsx) workbook of the student's report slip
-  const handleDownloadExcel = () => {
-    const sess = formData.academicSession || academicSession || '2025/2026';
-    const trm = formData.term || term || '1st Term';
-    const maxTotal =
-      (caMeta.assignmentMax || 0) +
-      (caMeta.firstCaMax || 0) +
-      (caMeta.secondCaMax || 0) +
-      (caMeta.examMax || 0) || 100;
-    const avgNumeric =
-      totals.subjectsWithScores > 0
-        ? Number((totals.grandTotal / totals.subjectsWithScores).toFixed(1))
-        : 0;
+  const [exportingExcel, setExportingExcel] = useState(false);
 
-    exportOfficialResultSlipToExcel({
-      schoolName: headerMeta.schoolName,
-      address: headerMeta.address,
-      phone: headerMeta.phone,
-      email: headerMeta.email,
-      motto: headerMeta.motto,
-      resultTitle: headerMeta.resultTitle,
-      student,
-      formData,
-      academicSession: sess,
-      term: trm,
-      subjects: displayedSubjects,
-      caMeta,
-      maxTotalPossible: maxTotal,
-      grandTotal: totals.grandTotal,
-      studentAverage: avgNumeric,
-      classAverageLabel: computedClassAverage || autoClassAverage || formData.classAverage || '-',
-      behaviours: formData.behaviours,
-      skills: formData.skills,
-      ratingLabelForScore: getRatingWord,
-      verificationId: verificationMeta.verificationId,
-      verificationDigest: verificationMeta.digest,
-      getLabel: (key, fallback) => getLabel(key) || fallback
-    });
+  // Download styled 2-page official result slip as Excel (.xlsx)
+  const handleDownloadExcel = async () => {
+    if (exportingExcel) return;
+    setExportingExcel(true);
+    try {
+      const sess = formData.academicSession || academicSession || '2025/2026';
+      const trm = formData.term || term || '1st Term';
+      const maxTotal =
+        (caMeta.assignmentMax || 0) +
+        (caMeta.firstCaMax || 0) +
+        (caMeta.secondCaMax || 0) +
+        (caMeta.examMax || 0) || 100;
+      const avgNumeric =
+        totals.subjectsWithScores > 0
+          ? Number((totals.grandTotal / totals.subjectsWithScores).toFixed(1))
+          : 0;
+
+      await exportOfficialResultSlipToExcel({
+        schoolName: headerMeta.schoolName,
+        schoolLogo: headerMeta.schoolLogo,
+        address: headerMeta.address,
+        phone: headerMeta.phone,
+        email: headerMeta.email,
+        motto: headerMeta.motto,
+        resultTitle: headerMeta.resultTitle,
+        student,
+        formData,
+        academicSession: sess,
+        term: trm,
+        subjects: displayedSubjects,
+        caMeta,
+        maxTotalPossible: maxTotal,
+        grandTotal: totals.grandTotal,
+        studentAverage: avgNumeric,
+        classAverageLabel: computedClassAverage || autoClassAverage || formData.classAverage || '-',
+        behaviours: formData.behaviours,
+        skills: formData.skills,
+        ratingLabelForScore: getRatingWord,
+        verificationId: verificationMeta.verificationId,
+        verificationDigest: verificationMeta.digest,
+        verifyUrl: verificationMeta.verifyUrl,
+        orientation: activeOrientation,
+        getLabel: (key, fallback) => getLabel(key) || fallback
+      });
+    } finally {
+      setExportingExcel(false);
+    }
   };
 
   // Behaviours list (with editable trait labels via customLabels)
@@ -2639,12 +2650,13 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
 
           <button
             type="button"
-            onClick={handleDownloadExcel}
-            className="px-3 py-1.5 text-xs font-bold bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg shadow-sm flex items-center gap-1.5 transition-colors cursor-pointer"
+            onClick={() => void handleDownloadExcel()}
+            disabled={exportingExcel}
+            className="px-3 py-1.5 text-xs font-bold bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg shadow-sm flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
             title="Download official report sheet as Microsoft Excel (.xlsx)"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-200" />
-            <span>Excel (.xlsx)</span>
+            <span>{exportingExcel ? 'Preparing Excel...' : 'Excel (.xlsx)'}</span>
           </button>
 
           <button
