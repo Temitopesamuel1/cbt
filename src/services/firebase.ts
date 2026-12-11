@@ -3754,7 +3754,7 @@ export async function fetchStudentAttempts(studentId: string): Promise<ExamAttem
 
   try {
     const q = query(collection(db, 'attempts'), where('studentId', '==', studentId));
-    const snap = await getDocsServerWithFallback(q, 3500).catch(() => getDocs(q));
+    const snap = await getDocsServerWithFallback(q, 3500).catch(() => getDocsFromCache(q));
     snap.forEach(d => {
       const data = { id: d.id, ...d.data() } as ExamAttempt;
       map.set(d.id, data);
@@ -5542,7 +5542,7 @@ export async function authenticateStudentByCode(rawCode: string): Promise<Studen
   const path = 'students';
   try {
     const qCode = query(collection(db, path), where('accessCode', '==', cleanCode));
-    const snapCode = await getDocsServerWithFallback(qCode, 3500).catch(() => getDocs(qCode));
+    const snapCode = await getDocsServerWithFallback(qCode, 3500).catch(() => getDocsFromCache(qCode));
     if (!snapCode.empty) {
       for (const docSnap of snapCode.docs) {
         if (deleted.has(docSnap.id)) continue;
@@ -5554,7 +5554,7 @@ export async function authenticateStudentByCode(rawCode: string): Promise<Studen
     }
 
     const qAdm = query(collection(db, path), where('admissionNumber', '==', cleanCode));
-    const snapAdm = await getDocsServerWithFallback(qAdm, 3500).catch(() => getDocs(qAdm));
+    const snapAdm = await getDocsServerWithFallback(qAdm, 3500).catch(() => getDocsFromCache(qAdm));
     if (!snapAdm.empty) {
       for (const docSnap of snapAdm.docs) {
         if (deleted.has(docSnap.id)) continue;
@@ -5591,7 +5591,7 @@ export async function authenticateStudent(
   const path = 'students';
   try {
     const q = query(collection(db, path), where('admissionNumber', '==', cleanAdm));
-    const snapshot = await getDocsServerWithFallback(q, 3500).catch(() => getDocs(q));
+    const snapshot = await getDocsServerWithFallback(q, 3500).catch(() => getDocsFromCache(q));
     if (!snapshot.empty) {
       for (const docSnap of snapshot.docs) {
         if (deleted.has(docSnap.id)) continue;
@@ -5731,7 +5731,7 @@ export async function createExamAttempt(attempt: ExamAttempt): Promise<void> {
 export async function getExamAttempt(attemptId: string): Promise<ExamAttempt | null> {
   try {
     const docRef = doc(db, 'attempts', attemptId);
-    const snap = await getDocServerWithFallback(docRef, 3500).catch(() => getDoc(docRef));
+    const snap = await getDocServerWithFallback(docRef, 3500).catch(() => getDocFromCache(docRef));
     if (snap.exists()) {
       const data = { id: snap.id, ...snap.data() } as ExamAttempt;
       try {
@@ -10896,7 +10896,7 @@ export async function signInParentWithGoogle(): Promise<{
     const matchedMap = new Map<string, Student>();
     try {
       const qParent = query(collection(db, 'students'), where('parentEmail', '==', email));
-      const snap = await getDocsServerWithFallback(qParent, 3000).catch(() => getDocs(qParent));
+      const snap = await getDocsServerWithFallback(qParent, 3000).catch(() => getDocsFromCache(qParent));
       snap.forEach(d => matchedMap.set(d.id, { ...(d.data() as Student), id: d.id }));
     } catch {}
 
