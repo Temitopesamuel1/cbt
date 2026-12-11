@@ -485,7 +485,10 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     let bc: BroadcastChannel | null = null;
     try {
       bc = new BroadcastChannel('prime_cbt_sync_channel');
-      bc.onmessage = () => scheduleLocalSync();
+      bc.onmessage = (ev) => {
+        const relevantTypes = new Set(["STAFF_UPDATED","STUDENTS_UPDATED","SUBJECTS_UPDATED","CLASSES_UPDATED","EXAMS_UPDATED","SUBMISSIONS_UPDATED","TIMER_RESTARTED","TIMER_EXTENDED","FORCE_SUBMIT_ATTEMPT","SCHOOL_SETTINGS_UPDATED"]);
+        if (relevantTypes.has(ev.data?.type)) scheduleLocalSync();
+      };
     } catch {}
 
     return () => {
