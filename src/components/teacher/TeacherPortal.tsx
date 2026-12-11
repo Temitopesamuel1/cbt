@@ -460,40 +460,80 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     }
   };
 
+  const refreshTeacherSections = async (sections: Set<string>) => {
+    const jobs: Promise<void>[] = [];
+    if (sections.has('staff')) jobs.push(fetchStaffMembers(false).then(v => {
+      if (!v || !v.length) return;
+      const targetId = activeStaff?.id || teacherStaff?.id;
+      const targetUnique = (activeStaff?.uniqueId || teacherStaff?.uniqueId || '').toUpperCase();
+      const targetEmail = (activeStaff?.email || teacherEmail || '').toLowerCase();
+      const matched = v.find(s =>
+        (targetId && s.id === targetId) ||
+        (targetUnique && s.uniqueId?.toUpperCase() === targetUnique) ||
+        (targetEmail && s.email?.toLowerCase() === targetEmail)
+      );
+      if (matched) {
+        setActiveStaff(matched);
+        try { sessionStorage.setItem('prime_edutech_active_teacher', JSON.stringify(matched)); } catch {}
+        if (onProfileUpdated) onProfileUpdated(matched);
+      }
+    }));
+    if (sections.has('exams')) jobs.push(fetchExaminations(false, false).then(v => {
+      if (v) { setExams(v); setSelectedExamId(prev => prev || v[0]?.id || ''); }
+    }));
+    if (sections.has('classes')) jobs.push(fetchSchoolClasses(false).then(v => { if (v) setClasses(v); }));
+    if (sections.has('subjects')) jobs.push(fetchSubjects(false).then(v => { if (v) setSubjects(v); }));
+    if (sections.has('students')) jobs.push(fetchStudents(undefined, false).then(v => { if (v) setStudents(v); }));
+    if (sections.has('settings')) jobs.push(fetchSchoolSettings(false).then(v => { if (v) setSettings(v); }));
+    if (sections.has('submissions')) jobs.push(fetchSubmissions(undefined, undefined, false).then(v => { if (v) setSubmissions(v); }));
+    await Promise.all(jobs);
+  };
+
   useEffect(() => {
     void loadAllData(false);
 
+    const eventSections: Record<string, string> = {
+      staffUpdated: 'staff', subjectsUpdated: 'subjects', classesUpdated: 'classes',
+      prime_cbt_exams_updated: 'exams', studentsUpdated: 'students',
+      schoolSettingsUpdated: 'settings', submissionsUpdated: 'submissions'
+    };
+    const typeSections: Record<string, string> = {
+      STAFF_UPDATED: 'staff', STUDENTS_UPDATED: 'students', SUBJECTS_UPDATED: 'subjects',
+      CLASSES_UPDATED: 'classes', EXAMS_UPDATED: 'exams', SUBMISSIONS_UPDATED: 'submissions',
+      TIMER_RESTARTED: 'exams', TIMER_EXTENDED: 'exams',
+      FORCE_SUBMIT_ATTEMPT: 'submissions', SCHOOL_SETTINGS_UPDATED: 'settings'
+    };
+    const pending = new Set<string>();
     let syncTimer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleLocalSync = () => {
+    const scheduleLocalSync = (section: string) => {
+      pending.add(section);
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(() => {
-        void loadAllData(false);
+        const sections = new Set(pending);
+        pending.clear();
+        void refreshTeacherSections(sections).catch(err => console.warn('Teacher targeted sync warning:', err));
       }, 250);
     };
 
-    const syncEvents = [
-      'staffUpdated',
-      'subjectsUpdated',
-      'classesUpdated',
-      'prime_cbt_exams_updated',
-      'studentsUpdated',
-      'schoolSettingsUpdated',
-      'submissionsUpdated'
-    ];
-    syncEvents.forEach(ev => window.addEventListener(ev, scheduleLocalSync));
+    const localHandlers = new Map<string, EventListener>();
+    Object.entries(eventSections).forEach(([eventName, section]) => {
+      const handler: EventListener = () => scheduleLocalSync(section);
+      localHandlers.set(eventName, handler);
+      window.addEventListener(eventName, handler);
+    });
 
     let bc: BroadcastChannel | null = null;
     try {
       bc = new BroadcastChannel('prime_cbt_sync_channel');
       bc.onmessage = (ev) => {
-        const relevantTypes = new Set(["STAFF_UPDATED","STUDENTS_UPDATED","SUBJECTS_UPDATED","CLASSES_UPDATED","EXAMS_UPDATED","SUBMISSIONS_UPDATED","TIMER_RESTARTED","TIMER_EXTENDED","FORCE_SUBMIT_ATTEMPT","SCHOOL_SETTINGS_UPDATED"]);
-        if (relevantTypes.has(ev.data?.type)) scheduleLocalSync();
+        const section = typeSections[ev.data?.type];
+        if (section) scheduleLocalSync(section);
       };
     } catch {}
 
     return () => {
       if (syncTimer) clearTimeout(syncTimer);
-      syncEvents.forEach(ev => window.removeEventListener(ev, scheduleLocalSync));
+      localHandlers.forEach((handler, eventName) => window.removeEventListener(eventName, handler));
       if (bc) {
         try { bc.close(); } catch {}
       }
