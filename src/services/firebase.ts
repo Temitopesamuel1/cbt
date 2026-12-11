@@ -331,7 +331,7 @@ function readFirestoreQuotaBlockUntil(): number {
     const stored = Number(window.localStorage.getItem(FIRESTORE_QUOTA_BLOCK_KEY) || 0);
     return Number.isFinite(stored) ? stored : 0;
   } catch {
-    return 0;
+    return lastQuotaExhaustedAt ? getNextPacificMidnight(new Date(lastQuotaExhaustedAt)) : 0;
   }
 }
 
