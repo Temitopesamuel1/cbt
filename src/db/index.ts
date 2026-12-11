@@ -57,3 +57,30 @@ try {
 }
 
 export { db };
+
+
+/**
+ * Read-only storage health check. Never exposes connection strings or credentials.
+ * A configured-but-unreachable database is not treated as durable storage.
+ */
+export async function getStorageHealth(): Promise<{
+  configured: boolean;
+  connected: boolean;
+  durable: boolean;
+  provider: 'postgresql' | 'memory';
+}> {
+  if (!isSqlConfigured) {
+    return { configured: false, connected: false, durable: false, provider: 'memory' };
+  }
+
+  try {
+    const pool = createPool();
+    if (!pool) {
+      return { configured: false, connected: false, durable: false, provider: 'memory' };
+    }
+    await pool.query('SELECT 1');
+    return { configured: true, connected: true, durable: true, provider: 'postgresql' };
+  } catch {
+    return { configured: true, connected: false, durable: false, provider: 'postgresql' };
+  }
+}
