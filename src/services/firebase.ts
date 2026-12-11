@@ -6771,15 +6771,28 @@ export async function fetchSubmissions(examId?: string, studentId?: string, forc
         q = query(collection(db, path), limit(1500));
       }
 
-      const [, snapshot, sqlSubs] = await Promise.all([
-        fetchCloudSyncState(forceServer).catch(() => null),
-        isFirestoreQuotaExhausted()
-          ? Promise.resolve(null)
-          : (forceServer ? getDocsServerWithFallback(q, 3500) : getDocs(q)).catch(() => null),
-        fetchPortalEntitiesFromCloudSql<Submission>('submissions', getFirebaseIdToken).catch(() => null)
-      ]);
+      // Prefer the durable SQL mirror for the school-wide results view. Every new
+      // submission is mirrored to SQL by saveSubmission(); avoid downloading the
+      // same large collection from Firestore when SQL already has the result set.
+      const sqlSubs = await fetchPortalEntitiesFromCloudSql<Submission>(
+        'submissions',
+        getFirebaseIdToken
+      ).catch(() => null);
 
-      const isAuthoritative = Boolean(snapshot && !snapshot.metadata.fromCache) || Array.isArray(sqlSubs);
+      let snapshot: QuerySnapshot<DocumentData> | null = null;
+      if (!Array.isArray(sqlSubs) || sqlSubs.length === 0) {
+        // Firestore remains the migration/empty-SQL fallback for older records.
+        const [, firestoreSnapshot] = await Promise.all([
+          fetchCloudSyncState(forceServer).catch(() => null),
+          isFirestoreQuotaExhausted()
+            ? Promise.resolve(null)
+            : (forceServer ? getDocsServerWithFallback(q, 3500) : getDocs(q)).catch(() => null)
+        ]);
+        snapshot = firestoreSnapshot;
+      }
+
+      const isAuthoritative = (Array.isArray(sqlSubs) && sqlSubs.length > 0) ||
+        Boolean(snapshot && !snapshot.metadata.fromCache);
       if (!isAuthoritative) {
         allLocal.forEach(s => {
           if (matches(s)) mergedMap.set(s.id || `${s.studentId}_${s.examId}_${s.submittedAt}`, s);
