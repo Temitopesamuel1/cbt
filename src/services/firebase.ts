@@ -804,7 +804,7 @@ export async function saveAdmin(admin: AdminUser): Promise<AdminUser> {
   invalidateCollectionCache('admins');
   broadcastEntitySync('adminsUpdated', 'ADMINS_UPDATED', { admin: dataToSave, adminId });
 
-  void savePortalEntitiesToCloudSql(
+  const sqlPromise = savePortalEntitiesToCloudSql(
     'admins',
     [dataToSave as unknown as { id: string } & Record<string, unknown>],
     getFirebaseIdToken
@@ -820,7 +820,7 @@ export async function saveAdmin(admin: AdminUser): Promise<AdminUser> {
     }
   });
 
-  await commitFirestoreFast(writePromise, OperationType.WRITE, `admins/${adminId}`);
+  await Promise.all([sqlPromise, commitFirestoreFast(writePromise, OperationType.WRITE, `admins/${adminId}`)]);
   return dataToSave;
 }
 
@@ -1864,7 +1864,7 @@ export async function saveStaffMember(staff: StaffMember): Promise<StaffMember> 
   // 2. Broadcast real-time update immediately across portals & tabs
   broadcastEntitySync('staffUpdated', 'STAFF_UPDATED', { staff: cleanStaff, staffId: cleanStaff.id });
 
-  void savePortalEntitiesToCloudSql(
+  const sqlPromise = savePortalEntitiesToCloudSql(
     'staff',
     [cleanStaff as unknown as { id: string } & Record<string, unknown>],
     getFirebaseIdToken
@@ -1881,7 +1881,7 @@ export async function saveStaffMember(staff: StaffMember): Promise<StaffMember> 
     }
   });
 
-  await commitFirestoreFast(writePromise, OperationType.WRITE, path);
+  await Promise.all([sqlPromise, commitFirestoreFast(writePromise, OperationType.WRITE, path)]);
 
   return cleanStaff;
 }
@@ -4979,7 +4979,7 @@ export async function saveStudent(student: Student): Promise<Student> {
   invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { student: cleanStudent, studentId: cleanStudent.id });
 
-  void savePortalEntitiesToCloudSql(
+  const sqlPromise = savePortalEntitiesToCloudSql(
     'students',
     [cleanStudent as unknown as { id: string } & Record<string, unknown>],
     getFirebaseIdToken
@@ -4995,7 +4995,7 @@ export async function saveStudent(student: Student): Promise<Student> {
     }
   });
 
-  await commitFirestoreFast(writePromise, OperationType.WRITE, path);
+  await Promise.all([sqlPromise, commitFirestoreFast(writePromise, OperationType.WRITE, path)]);
   return cleanStudent;
 }
 
@@ -7511,6 +7511,7 @@ async function commitCaRecordsBatchToFirestore(
   const sqlOk = Boolean(savedSql && savedSql.length === cleanRecords.length);
   if (sqlOk) {
     clearConfirmedDirtyCaRecords(cleanRecords);
+    clearLastFirestoreWriteFailure();
   } else if (confirmedRecords.length > 0) {
     clearConfirmedDirtyCaRecords(confirmedRecords);
   }
@@ -9226,6 +9227,7 @@ async function commitTermReportsBatchToFirestore(
   const [sqlOk, fsOk] = await Promise.all([sqlSavePromise, firestorePromise]);
   if (sqlOk) {
     clearConfirmedDirtyTermReports(cleanReports);
+    clearLastFirestoreWriteFailure();
   } else if (confirmedReports.length > 0) {
     clearConfirmedDirtyTermReports(confirmedReports);
   }

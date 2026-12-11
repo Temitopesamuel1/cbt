@@ -66,6 +66,7 @@ import { HwsOfficialResultSlip } from '../common/HwsOfficialResultSlip';
 import { StudentEvaluationEditorModal } from '../common/StudentEvaluationEditorModal';
 import { BatchResultSlipsModal } from '../common/BatchResultSlipsModal';
 import { MasterClassBroadsheetModal } from '../common/MasterClassBroadsheetModal';
+import { exportSubjectBroadsheetToExcel } from '../../utils/excelExport';
 
 interface AdminBroadsheetTabProps {
   students: Student[];
@@ -1250,6 +1251,43 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
     document.body.removeChild(link);
   };
 
+  // Export structured Excel (.xlsx) broadsheet
+  const handleExportExcel = () => {
+    exportSubjectBroadsheetToExcel({
+      schoolName: settings.schoolName,
+      classGrade: selectedClass,
+      subjectName: currentSubjectName,
+      academicSession,
+      term,
+      caMeta: caWeights,
+      rows: combinedEntries.map(entry => {
+        const rec = records[entry.studentId];
+        const asg = rec?.assignmentScore || 0;
+        const tst = rec?.firstCaScore ?? rec?.testScore ?? 0;
+        const proj = rec?.secondCaScore ?? rec?.projectScore ?? 0;
+        const ex = rec?.examScore || 0;
+        const tot = rec?.totalScore || (asg + tst + proj + ex);
+        const gr = normalizeDisplayGrade(rec?.grade, tot, rec?.manualGradeEdit) || (tot > 0 ? 'F' : '-');
+        const rem = rec?.remark || (tot > 0 ? calculateGrade(tot, settings.gradingScale).remark : '-');
+        return {
+          admissionNumber: rec?.admissionNumber || entry.admissionNumber,
+          studentName: rec?.studentName || entry.fullName,
+          assignmentScore: asg,
+          firstCaScore: tst,
+          secondCaScore: proj,
+          examScore: ex,
+          totalScore: tot,
+          grade: gr,
+          remark: rem,
+          teacherComment: rec?.teacherComment || ''
+        };
+      }),
+      classAverage: classAvg,
+      highestScore,
+      passRate
+    });
+  };
+
   // Memoized quick statistics across scored cohort rows (excludes blank/unentered rows)
   const { classAvg, highestScore, passRate } = useMemo(() => {
     let count = 0;
@@ -1349,6 +1387,15 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export CSV</span>
+          </button>
+
+          <button
+            onClick={handleExportExcel}
+            className="px-3 py-2 bg-emerald-700 hover:bg-emerald-600 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 cursor-pointer shadow-xs"
+            title="Download subject broadsheet as Excel (.xlsx)"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-200" />
+            <span>Export Excel</span>
           </button>
 
           <button

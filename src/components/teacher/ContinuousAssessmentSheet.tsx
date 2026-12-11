@@ -65,6 +65,7 @@ import { BatchResultSlipsModal } from '../common/BatchResultSlipsModal';
 import { HwsOfficialResultSlip } from '../common/HwsOfficialResultSlip';
 import { StudentEvaluationEditorModal } from '../common/StudentEvaluationEditorModal';
 import { MasterClassBroadsheetModal } from '../common/MasterClassBroadsheetModal';
+import { exportSubjectBroadsheetToExcel } from '../../utils/excelExport';
 
 interface ContinuousAssessmentSheetProps {
   teacherStaff?: StaffMember | null;
@@ -1102,6 +1103,45 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
     document.body.removeChild(link);
   };
 
+  // Export structured Excel (.xlsx) broadsheet
+  const handleExportExcel = () => {
+    if (classStudents.length === 0) {
+      setSaveStatus({ text: 'No students in this class cohort to export.', type: 'error' });
+      setTimeout(() => setSaveStatus(null), 4000);
+      return;
+    }
+
+    exportSubjectBroadsheetToExcel({
+      schoolName: (liveSettings || settings)?.schoolName || schoolName,
+      classGrade: selectedClassCode,
+      subjectName: activeSubject?.name || 'Subject',
+      academicSession,
+      term: currentTerm,
+      teacherName: teacherStaff?.fullName,
+      caMeta: caWeights,
+      rows: classStudents.map(student => {
+        const rec = getRecord(student);
+        const firstCa = rec.firstCaScore ?? rec.testScore ?? 0;
+        const secondCa = rec.secondCaScore ?? rec.projectScore ?? 0;
+        return {
+          admissionNumber: student.admissionNumber,
+          studentName: student.fullName,
+          assignmentScore: rec.assignmentScore || 0,
+          firstCaScore: firstCa,
+          secondCaScore: secondCa,
+          examScore: rec.examScore || 0,
+          totalScore: rec.totalScore || 0,
+          grade: rec.grade || '-',
+          remark: rec.remark || '-',
+          teacherComment: rec.teacherComment || ''
+        };
+      }),
+      classAverage: stats.avg,
+      highestScore: stats.high,
+      passRate: stats.passRate
+    });
+  };
+
   // Print function
   const handlePrint = () => {
     setIsPrinting(true);
@@ -1262,6 +1302,16 @@ export const ContinuousAssessmentSheet: React.FC<ContinuousAssessmentSheetProps>
             >
               <Download className="w-3.5 h-3.5 text-slate-500" />
               <span>Export CSV</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-600 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-2xs cursor-pointer"
+              title="Download subject broadsheet in Excel (.xlsx) format"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-200" />
+              <span>Export Excel</span>
             </button>
 
             <button

@@ -12,7 +12,8 @@ import {
   Eye,
   Upload,
   RotateCcw,
-  ShieldCheck
+  ShieldCheck,
+  FileSpreadsheet
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import {
@@ -49,6 +50,7 @@ import {
 import { compressLogoFile } from '../../services/imageUtils';
 import { DEFAULT_SCHOOL_SETTINGS, DEFAULT_SUBJECTS } from '../../data/initialSchoolData';
 import { buildResultVerificationId, computeResultDigest } from '../../utils/security';
+import { exportOfficialResultSlipToExcel } from '../../utils/excelExport';
 
 export type ResultPrintOrientation = 'portrait' | 'landscape';
 
@@ -1148,6 +1150,46 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+  };
+
+  // Download structured 2-sheet Excel (.xlsx) workbook of the student's report slip
+  const handleDownloadExcel = () => {
+    const sess = formData.academicSession || academicSession || '2025/2026';
+    const trm = formData.term || term || '1st Term';
+    const maxTotal =
+      (caMeta.assignmentMax || 0) +
+      (caMeta.firstCaMax || 0) +
+      (caMeta.secondCaMax || 0) +
+      (caMeta.examMax || 0) || 100;
+    const avgNumeric =
+      totals.subjectsWithScores > 0
+        ? Number((totals.grandTotal / totals.subjectsWithScores).toFixed(1))
+        : 0;
+
+    exportOfficialResultSlipToExcel({
+      schoolName: headerMeta.schoolName,
+      address: headerMeta.address,
+      phone: headerMeta.phone,
+      email: headerMeta.email,
+      motto: headerMeta.motto,
+      resultTitle: headerMeta.resultTitle,
+      student,
+      formData,
+      academicSession: sess,
+      term: trm,
+      subjects: displayedSubjects,
+      caMeta,
+      maxTotalPossible: maxTotal,
+      grandTotal: totals.grandTotal,
+      studentAverage: avgNumeric,
+      classAverageLabel: computedClassAverage || autoClassAverage || formData.classAverage || '-',
+      behaviours: formData.behaviours,
+      skills: formData.skills,
+      ratingLabelForScore: getRatingWord,
+      verificationId: verificationMeta.verificationId,
+      verificationDigest: verificationMeta.digest,
+      getLabel: (key, fallback) => getLabel(key) || fallback
+    });
   };
 
   // Behaviours list (with editable trait labels via customLabels)
@@ -2588,11 +2630,21 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
           <button
             type="button"
             onClick={handleDownloadSlip}
-            className="px-3 py-1.5 text-xs font-bold bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg shadow-sm flex items-center gap-1.5 transition-colors cursor-pointer"
-            title="Download standalone report sheet file for phone or PC"
+            className="px-3 py-1.5 text-xs font-bold bg-slate-700 hover:bg-slate-600 text-white rounded-lg shadow-sm flex items-center gap-1.5 transition-colors cursor-pointer"
+            title="Download standalone HTML report sheet for phone or PC"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Download Slip</span>
+            <span>Download HTML</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDownloadExcel}
+            className="px-3 py-1.5 text-xs font-bold bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg shadow-sm flex items-center gap-1.5 transition-colors cursor-pointer"
+            title="Download official report sheet as Microsoft Excel (.xlsx)"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-200" />
+            <span>Excel (.xlsx)</span>
           </button>
 
           <button

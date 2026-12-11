@@ -63,6 +63,17 @@ app.get('/healthz', (_req, res) => {
   res.status(200).send('OK');
 });
 
+const mergeEntityPool = <T extends { id?: string }>(defaults: T[], stored: T[]): T[] => {
+  const byId = new Map<string, T>();
+  defaults.forEach(item => {
+    if (item?.id) byId.set(item.id, item);
+  });
+  stored.forEach(item => {
+    if (item?.id) byId.set(item.id, { ...(byId.get(item.id) || {}), ...item });
+  });
+  return Array.from(byId.values());
+};
+
 // =========================================================================
 // Portal Authentication & Token Issuance (Firebase Auth + PostgreSQL Roster)
 // =========================================================================
@@ -99,7 +110,7 @@ app.post('/api/portal/login', async (req, res) => {
 
     if (role === 'admin') {
       const storedAdmins = await queryPortalEntities<AdminUser>('admins').catch(() => []);
-      const pool = storedAdmins.length > 0 ? storedAdmins : DEFAULT_ADMINS;
+      const pool = mergeEntityPool(DEFAULT_ADMINS, storedAdmins);
       const lowerEmail = cleanId.toLowerCase();
       const matched = pool.find(a => a.email && a.email.trim().toLowerCase() === lowerEmail);
       if (!matched || matched.status === 'suspended') {
@@ -124,7 +135,7 @@ app.post('/api/portal/login', async (req, res) => {
 
     if (role === 'teacher') {
       const storedStaff = await queryPortalEntities<StaffMember>('staff').catch(() => []);
-      const pool = storedStaff.length > 0 ? storedStaff : DEFAULT_STAFF;
+      const pool = mergeEntityPool(DEFAULT_STAFF, storedStaff);
       const upper = cleanId.toUpperCase();
       const lower = cleanId.toLowerCase();
       const matched = pool.find(
@@ -160,7 +171,7 @@ app.post('/api/portal/login', async (req, res) => {
 
     if (role === 'student') {
       const storedStudents = await queryPortalEntities<Student>('students').catch(() => []);
-      const pool = storedStudents.length > 0 ? storedStudents : DEFAULT_STUDENTS;
+      const pool = mergeEntityPool(DEFAULT_STUDENTS, storedStudents);
       const upper = cleanId.toUpperCase();
       const lower = cleanId.toLowerCase();
       const matched = pool.find(
@@ -221,7 +232,7 @@ app.get('/api/ca-records', requirePortalAuth, async (req: AuthRequest, res) => {
     let effectiveAdmissionNumber = actor.role === 'student' ? undefined : qAdm;
     if (actor.role === 'student') {
       const storedStudents = await queryPortalEntities<Student>('students').catch(() => []);
-      const stuPool = storedStudents.length > 0 ? storedStudents : DEFAULT_STUDENTS;
+      const stuPool = mergeEntityPool(DEFAULT_STUDENTS, storedStudents);
       const me = stuPool.find(s => s.id === actor.actorId);
       const adm = (me?.admissionNumber || '').trim();
       const normAdm = adm.toUpperCase();
@@ -321,7 +332,7 @@ app.get('/api/term-reports', requirePortalAuth, async (req: AuthRequest, res) =>
     let effectiveAdmissionNumber = actor.role === 'student' ? undefined : qAdm;
     if (actor.role === 'student') {
       const storedStudents = await queryPortalEntities<Student>('students').catch(() => []);
-      const stuPool = storedStudents.length > 0 ? storedStudents : DEFAULT_STUDENTS;
+      const stuPool = mergeEntityPool(DEFAULT_STUDENTS, storedStudents);
       const me = stuPool.find(s => s.id === actor.actorId);
       const adm = (me?.admissionNumber || '').trim();
       const normAdm = adm.toUpperCase();

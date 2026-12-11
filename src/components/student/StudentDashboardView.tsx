@@ -31,7 +31,8 @@ import {
   Download,
   KeyRound,
   Coffee,
-  X
+  X,
+  FileSpreadsheet
 } from 'lucide-react';
 import { useSoundscape, triggerCelebrationConfetti } from '../../services/soundscape';
 import {
@@ -68,13 +69,15 @@ import {
   fetchSchoolSettings,
   fetchAttendanceRecords,
   fetchClassTimetables,
-  fetchFeeRecords
+  fetchFeeRecords,
+  fetchStudentTermReport
 } from '../../services/firebase';
 import { StudentPracticeQuiz } from './StudentPracticeQuiz';
 import { StudentCumulativeTranscript } from './StudentCumulativeTranscript';
 import { StudentAiAdvisorView } from './StudentAiAdvisorView';
 import { StudentProfileView } from './StudentProfileView';
 import { HwsOfficialResultSlip } from '../common/HwsOfficialResultSlip';
+import { exportOfficialResultSlipToExcel } from '../../utils/excelExport';
 
 interface StudentDashboardViewProps {
   student: Student;
@@ -484,6 +487,76 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
     setCurrentStudent(updated);
     if (onUpdateStudent) {
       onUpdateStudent(updated);
+    }
+  };
+
+  const [downloadingExcel, setDownloadingExcel] = useState(false);
+
+  const handleDownloadExcelSlip = async () => {
+    if (currentStudent.resultWithheld || downloadingExcel) return;
+    setDownloadingExcel(true);
+    try {
+      const sess = selectedCaSession || schoolSettings?.academicSession || currentStudent.academicSession || '2025/2026';
+      const trm = selectedCaTerm !== 'All Terms' ? selectedCaTerm : (schoolSettings?.currentTerm || '1st Term');
+      const report = await fetchStudentTermReport(currentStudent.id, sess, trm, currentStudent).catch(() => null);
+
+      const safeSubjects = filteredCaRecords.map(r => {
+        const isWithheld = currentStudent.withheldSubjectIds?.some(
+          w => w.trim().toLowerCase() === r.subjectName.trim().toLowerCase()
+        );
+        if (!isWithheld) return r;
+        return {
+          ...r,
+          assignmentScore: 0,
+          firstCaScore: 0,
+          secondCaScore: 0,
+          testScore: 0,
+          projectScore: 0,
+          examScore: 0,
+          totalScore: 0,
+          grade: '-',
+          remark: 'WITHHELD',
+          teacherSignature: '-'
+        };
+      });
+
+      const released = safeSubjects.filter(s => s.remark !== 'WITHHELD');
+      const grandTotal = released.reduce((sum, r) => sum + (Number(r.totalScore) || 0), 0);
+      const studentAverage = released.length > 0 ? Number((grandTotal / released.length).toFixed(1)) : 0;
+      const maxTotal =
+        (caMeta.assignmentMax || 0) +
+        (caMeta.firstCaMax || 0) +
+        (caMeta.secondCaMax || 0) +
+        (caMeta.examMax || 0) || 100;
+
+      exportOfficialResultSlipToExcel({
+        schoolName: schoolSettings?.schoolName || "HONEY'S WORLD HIGH SCHOOL",
+        address: schoolSettings?.address,
+        phone: schoolSettings?.phone,
+        email: schoolSettings?.email,
+        motto: schoolSettings?.motto,
+        resultTitle: schoolSettings?.resultTitle,
+        student: currentStudent,
+        formData: report || {
+          studentName: currentStudent.fullName,
+          admissionNumber: currentStudent.admissionNumber,
+          classGrade: currentStudent.classGrade,
+          academicSession: sess,
+          term: trm as '1st Term' | '2nd Term' | '3rd Term'
+        },
+        academicSession: sess,
+        term: trm,
+        subjects: safeSubjects,
+        caMeta,
+        maxTotalPossible: maxTotal,
+        grandTotal,
+        studentAverage,
+        classAverageLabel: report?.classAverage || '-',
+        behaviours: report?.behaviours,
+        skills: report?.skills
+      });
+    } finally {
+      setDownloadingExcel(false);
     }
   };
 
@@ -987,14 +1060,27 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
                   <option value="All Terms">All Terms</option>
                 </select>
                 {!currentStudent.resultWithheld && (
-                  <button
-                    type="button"
-                    onClick={() => setShowOfficialReportSheet(prev => !prev)}
-                    className="px-4 py-2 bg-blue-900 hover:bg-blue-950 text-white font-bold text-xs rounded-xl shadow-sm flex items-center gap-1.5 cursor-pointer transition-all"
-                  >
-                    <Printer className="w-4 h-4 text-amber-300" />
-                    <span>{showOfficialReportSheet ? 'Show Table View' : 'View / Print Official 2-Page Report Sheet'}</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleDownloadExcelSlip()}
+                      disabled={downloadingExcel}
+                      className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-600 text-white font-bold text-xs rounded-xl shadow-sm flex items-center gap-1.5 cursor-pointer transition-all disabled:opacity-50"
+                      title="Download your official report sheet as Microsoft Excel (.xlsx)"
+                    >
+                      <FileSpreadsheet className="w-4 h-4 text-emerald-200" />
+                      <span>{downloadingExcel ? 'Preparing Excel...' : 'Download Excel (.xlsx)'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowOfficialReportSheet(prev => !prev)}
+                      className="px-4 py-2 bg-blue-900 hover:bg-blue-950 text-white font-bold text-xs rounded-xl shadow-sm flex items-center gap-1.5 cursor-pointer transition-all"
+                    >
+                      <Printer className="w-4 h-4 text-amber-300" />
+                      <span>{showOfficialReportSheet ? 'Show Table View' : 'View / Print Official 2-Page Report Sheet'}</span>
+                    </button>
+                  </>
                 )}
               </div>
             </div>

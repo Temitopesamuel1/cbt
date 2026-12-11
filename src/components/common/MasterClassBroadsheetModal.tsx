@@ -31,6 +31,7 @@ import {
   doesCaRecordBelongToStudent,
   getLastFirestoreWriteFailure
 } from '../../services/firebase';
+import { exportMasterBroadsheetToExcel } from '../../utils/excelExport';
 
 interface MasterClassBroadsheetModalProps {
   isOpen: boolean;
@@ -398,6 +399,28 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
     document.body.removeChild(link);
   };
 
+  const handleExportMasterExcel = () => {
+    exportMasterBroadsheetToExcel({
+      schoolName: settings?.schoolName || "HONEY'S WORLD HIGH SCHOOL",
+      classGrade,
+      academicSession,
+      term,
+      subjectNames: subjectColumns.map(c => c.name),
+      rows: rankedRows.map(row => ({
+        positionLabel: row.positionLabel,
+        admissionNumber: row.student.admissionNumber,
+        studentName: row.student.fullName,
+        subjectScores: subjectColumns.map(c => row.scoresBySubjectKey[c.key]?.totalScore ?? ''),
+        subjectsCount: row.subjectsCount,
+        totalScoreSum: row.totalScoreSum,
+        averagePct: row.averagePct,
+        gpa: row.gpa
+      })),
+      subjectAverages: subjectColumns.map(c => subjectAverages[c.key] ?? 0),
+      overallClassAverage
+    });
+  };
+
   if (!isOpen) return null;
 
   return (
@@ -447,8 +470,18 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
               disabled={rankedRows.length === 0}
               className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
             >
-              <Download className="w-3.5 h-3.5 text-emerald-400" />
+              <Download className="w-3.5 h-3.5 text-slate-300" />
               <span>Export CSV</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportMasterExcel}
+              disabled={rankedRows.length === 0}
+              className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-200" />
+              <span>Export Excel</span>
             </button>
 
             <button
