@@ -296,8 +296,44 @@ export interface FirestoreErrorInfo {
 export const FIRESTORE_UPGRADE_URL =
   'https://console.firebase.google.com/project/sacred-handler-38phd/firestore/databases/ai-studio-primecbtpractice-04b8cb97-2db7-4c39-a5cf-d6203d6d046e/data?openUpgradeDialog=true';
 
+const FIRESTORE_QUOTA_BLOCK_KEY = 'prime_cbt_firestore_quota_block_until';
 let lastQuotaExhaustedAt = 0;
 let lastQuotaBannerDispatchAt = 0;
+
+function getNextPacificMidnight(now = new Date()): number {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23'
+  });
+  const parts = Object.fromEntries(formatter.formatToParts(now).map(p => [p.type, p.value]));
+  const pacificAsUtc = Date.UTC(
+    Number(parts.year), Number(parts.month) - 1, Number(parts.day),
+    Number(parts.hour), Number(parts.minute), Number(parts.second)
+  );
+  const offset = pacificAsUtc - now.getTime();
+  let candidate = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day) + 1) - offset;
+  // Re-evaluate the Pacific UTC offset at the target date (covers daylight-saving changes).
+  const targetParts = Object.fromEntries(formatter.formatToParts(new Date(candidate)).map(p => [p.type, p.value]));
+  const targetAsUtc = Date.UTC(
+    Number(targetParts.year), Number(targetParts.month) - 1, Number(targetParts.day),
+    Number(targetParts.hour), Number(targetParts.minute), Number(targetParts.second)
+  );
+  const targetOffset = targetAsUtc - candidate;
+  candidate = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day) + 1) - targetOffset;
+  return candidate;
+}
+
+function readFirestoreQuotaBlockUntil(): number {
+  if (typeof window === 'undefined') return lastQuotaExhaustedAt ? getNextPacificMidnight(new Date(lastQuotaExhaustedAt)) : 0;
+  try {
+    const stored = Number(window.localStorage.getItem(FIRESTORE_QUOTA_BLOCK_KEY) || 0);
+    return Number.isFinite(stored) ? stored : 0;
+  } catch {
+    return 0;
+  }
+}
 
 export interface FirestoreWriteFailure {
   code: string;
@@ -388,13 +424,24 @@ export function isQuotaExceededError(error: unknown): boolean {
 }
 
 export function isFirestoreQuotaExhausted(): boolean {
-  return lastQuotaExhaustedAt > 0 && Date.now() - lastQuotaExhaustedAt < 180_000;
+  const now = Date.now();
+  const blockedUntil = readFirestoreQuotaBlockUntil();
+  if (blockedUntil > now) return true;
+  if (blockedUntil > 0 && typeof window !== 'undefined') {
+    try { window.localStorage.removeItem(FIRESTORE_QUOTA_BLOCK_KEY); } catch {}
+  }
+  return false;
 }
 
 export function reportFirestoreQuotaIfNeeded(error: unknown): boolean {
   if (!isQuotaExceededError(error)) return false;
   const now = Date.now();
   lastQuotaExhaustedAt = now;
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(FIRESTORE_QUOTA_BLOCK_KEY, String(getNextPacificMidnight(new Date(now))));
+    } catch {}
+  }
   if (typeof window !== 'undefined' && now - lastQuotaBannerDispatchAt > 30_000) {
     lastQuotaBannerDispatchAt = now;
     window.dispatchEvent(
