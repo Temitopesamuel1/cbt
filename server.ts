@@ -182,7 +182,7 @@ app.post('/api/portal/login', async (req, res) => {
 
     if (role === 'admin') {
       await ensureDefaultCollectionSeeded('admins');
-      const storedAdmins = await queryPortalEntities<AdminUser>('admins').catch(() => []);
+      const storedAdmins = await queryPortalEntities<AdminUser>('admins');
       const hasMain = storedAdmins.some(
         a => a.email && a.email.trim().toLowerCase() === 'fathertemitope@gmail.com'
       );
@@ -238,7 +238,7 @@ app.post('/api/portal/login', async (req, res) => {
 
     if (role === 'teacher') {
       await ensureDefaultCollectionSeeded('staff');
-      const storedStaff = await queryPortalEntities<StaffMember>('staff').catch(() => []);
+      const storedStaff = await queryPortalEntities<StaffMember>('staff');
       const upper = cleanId.toUpperCase();
       const lower = cleanId.toLowerCase();
       const matched = storedStaff.find(
@@ -295,7 +295,7 @@ app.post('/api/portal/login', async (req, res) => {
     }
 
     if (role === 'student') {
-      const storedStudents = await queryPortalEntities<Student>('students').catch(() => []);
+      const storedStudents = await queryPortalEntities<Student>('students');
       const pool = mergeEntityPool(DEFAULT_STUDENTS, storedStudents);
       const upper = cleanId.toUpperCase();
       const lower = cleanId.toLowerCase();
