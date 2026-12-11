@@ -62,7 +62,6 @@ import {
 import {
   fetchExaminations,
   subscribeExaminations,
-  fetchSubmissions,
   subscribeStudentSubmissions,
   fetchStudentAttempts,
   subscribeStudentAssessmentRecords,
