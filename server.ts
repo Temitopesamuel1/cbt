@@ -65,6 +65,12 @@ app.get('/healthz', (_req, res) => {
   res.status(200).send('OK');
 });
 
+app.get('/api/health/storage', async (_req, res) => {
+  const storage = await getStorageHealth();
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(storage.durable ? 200 : 503).json({ ok: storage.durable, ...storage });
+});
+
 const mergeEntityPool = <T extends { id?: string }>(defaults: T[], stored: T[]): T[] => {
   const byId = new Map<string, T>();
   defaults.forEach(item => {
