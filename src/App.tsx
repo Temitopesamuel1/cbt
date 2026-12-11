@@ -59,6 +59,7 @@ import {
   FIRESTORE_UPGRADE_URL,
   isFirestoreQuotaExhausted,
   clearCloudSqlPortalSession,
+  logoutPortalAuth,
   syncDeviceSnapshotToCloudSql
 } from './services/firebase';
 
@@ -505,7 +506,13 @@ export default function App() {
         ? new Date(matched.sessionRevokedBefore).getTime() || 0
         : 0;
       if (matched.status === 'suspended' || (revokedMs > 0 && revokedMs > issuedMs)) {
-        clearCloudSqlPortalSession();
+        if (matched.status !== 'suspended' && Date.now() - issuedMs < 5000) {
+          const bumped = new Date(revokedMs + 1000).toISOString();
+          setSessionIssuedAt(bumped);
+          try { sessionStorage.setItem(SESSION_ISSUED_KEY, bumped); } catch {}
+          return;
+        }
+        void logoutPortalAuth();
         setAdminEmail(null);
         setIsSessionLocked(false);
         try {
@@ -532,7 +539,13 @@ export default function App() {
           ? new Date(matched.sessionRevokedBefore).getTime() || 0
           : 0;
         if (matched.status !== 'active' || (revokedMs > 0 && revokedMs > issuedMs)) {
-          clearCloudSqlPortalSession();
+          if (matched.status === 'active' && Date.now() - issuedMs < 5000) {
+            const bumped = new Date(revokedMs + 1000).toISOString();
+            setSessionIssuedAt(bumped);
+            try { sessionStorage.setItem(SESSION_ISSUED_KEY, bumped); } catch {}
+            return;
+          }
+          void logoutPortalAuth();
           setTeacherStaff(null);
           setIsSessionLocked(false);
           try {
@@ -578,7 +591,13 @@ export default function App() {
           ? new Date(matched.sessionRevokedBefore).getTime() || 0
           : 0;
         if (matched.status === 'suspended' || (revokedMs > 0 && revokedMs > issuedMs)) {
-          clearCloudSqlPortalSession();
+          if (matched.status !== 'suspended' && Date.now() - issuedMs < 5000) {
+            const bumped = new Date(revokedMs + 1000).toISOString();
+            setSessionIssuedAt(bumped);
+            try { sessionStorage.setItem(SESSION_ISSUED_KEY, bumped); } catch {}
+            return;
+          }
+          void logoutPortalAuth();
           setStudentSession(null);
           setActiveExam(null);
           setActiveSubmission(null);
@@ -751,7 +770,7 @@ export default function App() {
   };
 
   const handleAdminLogout = () => {
-    clearCloudSqlPortalSession();
+    void logoutPortalAuth();
     setAdminEmail(null);
     setIsSessionLocked(false);
     try {
@@ -773,7 +792,7 @@ export default function App() {
   };
 
   const handleTeacherLogout = () => {
-    clearCloudSqlPortalSession();
+    void logoutPortalAuth();
     setTeacherStaff(null);
     setIsSessionLocked(false);
     try {
@@ -799,7 +818,7 @@ export default function App() {
   };
 
   const handleStudentLogout = () => {
-    clearCloudSqlPortalSession();
+    void logoutPortalAuth();
     setStudentSession(null);
     setActiveExam(null);
     setActiveSubmission(null);

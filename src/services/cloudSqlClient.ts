@@ -44,11 +44,13 @@ export function clearCloudSqlPortalSession(): void {
 }
 
 async function resolveBearerToken(getFirebaseToken: FirebaseTokenGetter): Promise<string | null> {
+  const portalToken = getStoredPortalApiToken();
+  if (portalToken) return portalToken;
   try {
     const fbToken = await getFirebaseToken();
     if (fbToken) return fbToken;
   } catch {}
-  return getStoredPortalApiToken();
+  return null;
 }
 
 export async function hasCloudSqlPortalSession(getFirebaseToken: FirebaseTokenGetter): Promise<boolean> {
@@ -72,7 +74,9 @@ async function fetchWithTimeout(
 
 export interface PortalSqlLoginResult {
   ok: boolean;
+  httpStatus?: number;
   requiresPassword?: boolean;
+  hasPassword?: boolean;
   error?: string;
   admin?: AdminUser;
   staff?: StaffMember;
@@ -101,6 +105,7 @@ export async function loginPortalToCloudSql(
     const data = (await res.json().catch(() => ({}))) as {
       token?: string;
       requiresPassword?: boolean;
+      hasPassword?: boolean;
       error?: string;
       admin?: AdminUser;
       staff?: StaffMember;
@@ -109,6 +114,7 @@ export async function loginPortalToCloudSql(
     if (!res.ok) {
       return {
         ok: false,
+        httpStatus: res.status,
         requiresPassword: Boolean(data?.requiresPassword),
         error: data?.error
       };
@@ -117,6 +123,8 @@ export async function loginPortalToCloudSql(
       setStoredPortalApiToken(data.token);
       return {
         ok: true,
+        httpStatus: res.status,
+        hasPassword: typeof data.hasPassword === 'boolean' ? data.hasPassword : undefined,
         admin: data.admin,
         staff: data.staff,
         student: data.student
@@ -124,6 +132,8 @@ export async function loginPortalToCloudSql(
     }
     return {
       ok: Boolean(fbToken),
+      httpStatus: res.status,
+      hasPassword: typeof data.hasPassword === 'boolean' ? data.hasPassword : undefined,
       admin: data?.admin,
       staff: data?.staff,
       student: data?.student

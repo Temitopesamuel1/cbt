@@ -13,7 +13,9 @@ import {
   DEFAULT_SUBJECTS
 } from './src/data/initialSchoolData.ts';
 import {
+  countAllPortalEntities,
   getOrCreateUser,
+  hashSecretServer,
   markCaRecordDeleted,
   markPortalEntityDeleted,
   queryCaRecords,
@@ -74,11 +76,66 @@ const mergeEntityPool = <T extends { id?: string }>(defaults: T[], stored: T[]):
   return Array.from(byId.values());
 };
 
+const seedLocks = new Map<string, Promise<void>>();
+
+async function ensureDefaultCollectionSeeded(collectionName: string): Promise<void> {
+  if (!['admins', 'staff', 'classes', 'subjects', 'settings'].includes(collectionName)) {
+    return;
+  }
+  const existingLock = seedLocks.get(collectionName);
+  if (existingLock) return existingLock;
+
+  const task = (async () => {
+    try {
+      const totalEver = await countAllPortalEntities(collectionName);
+      if (totalEver > 0) return;
+
+      if (collectionName === 'admins') {
+        await upsertPortalEntities(
+          'admins',
+          DEFAULT_ADMINS.map(a => ({
+            ...(a as unknown as Record<string, unknown>),
+            id: a.id,
+            passcode: a.passcode ? hashSecretServer(a.passcode) : hashSecretServer('admin2025')
+          }))
+        );
+      } else if (collectionName === 'staff') {
+        await upsertPortalEntities(
+          'staff',
+          DEFAULT_STAFF.map(s => ({ ...(s as unknown as Record<string, unknown>), id: s.id }))
+        );
+      } else if (collectionName === 'classes') {
+        await upsertPortalEntities(
+          'classes',
+          DEFAULT_SCHOOL_CLASSES.map(c => ({ ...(c as unknown as Record<string, unknown>), id: c.id }))
+        );
+      } else if (collectionName === 'subjects') {
+        await upsertPortalEntities(
+          'subjects',
+          DEFAULT_SUBJECTS.map(s => ({ ...(s as unknown as Record<string, unknown>), id: s.id }))
+        );
+      } else if (collectionName === 'settings') {
+        await upsertPortalEntities('settings', [
+          { id: 'school', ...(DEFAULT_SCHOOL_SETTINGS as unknown as Record<string, unknown>) }
+        ]);
+      }
+    } catch (err) {
+      console.warn(`Default seeding skipped for ${collectionName}:`, err);
+    } finally {
+      seedLocks.delete(collectionName);
+    }
+  })();
+
+  seedLocks.set(collectionName, task);
+  return task;
+}
+
 // =========================================================================
 // Portal Authentication & Token Issuance (Firebase Auth + PostgreSQL Roster)
 // =========================================================================
 app.post('/api/portal/login', async (req, res) => {
   try {
+    let verifiedFbUser: { uid: string; email: string; emailVerified?: boolean } | null = null;
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       const fbToken = authHeader.slice('Bearer '.length).trim();
@@ -86,16 +143,13 @@ app.post('/api/portal/login', async (req, res) => {
         try {
           const decoded = await adminAuth.verifyIdToken(fbToken);
           await getOrCreateUser(decoded.uid, decoded.email || '');
-          const token = signPortalSessionToken({
+          verifiedFbUser = {
             uid: decoded.uid,
-            role: 'firebase',
-            actorId: decoded.uid,
-            email: decoded.email || ''
-          });
-          res.json({ token, role: 'firebase', actorId: decoded.uid });
-          return;
+            email: (decoded.email || '').trim().toLowerCase(),
+            emailVerified: Boolean(decoded.email_verified)
+          };
         } catch {
-          // Fall through to credential verification if provided
+          // Fall through cleanly to credential verification
         }
       }
     }
@@ -108,21 +162,64 @@ app.post('/api/portal/login', async (req, res) => {
     const cleanId = String(identifier || '').trim();
     const cleanPw = String(password || '').trim();
 
+    // Only issue generic Firebase token when caller did not request a specific portal role
+    if (!role && verifiedFbUser) {
+      const token = signPortalSessionToken({
+        uid: verifiedFbUser.uid,
+        role: 'firebase',
+        actorId: verifiedFbUser.uid,
+        email: verifiedFbUser.email
+      });
+      res.json({ token, role: 'firebase', actorId: verifiedFbUser.uid });
+      return;
+    }
+
     if (role === 'admin') {
+      await ensureDefaultCollectionSeeded('admins');
       const storedAdmins = await queryPortalEntities<AdminUser>('admins').catch(() => []);
-      const pool = mergeEntityPool(DEFAULT_ADMINS, storedAdmins);
+      const hasMain = storedAdmins.some(
+        a => a.email && a.email.trim().toLowerCase() === 'fathertemitope@gmail.com'
+      );
+      const pool = hasMain ? storedAdmins : mergeEntityPool(DEFAULT_ADMINS, storedAdmins);
       const lowerEmail = cleanId.toLowerCase();
       const matched = pool.find(a => a.email && a.email.trim().toLowerCase() === lowerEmail);
-      if (!matched || matched.status === 'suspended') {
+
+      if (!matched) {
         res.status(401).json({ error: 'Invalid administrator credentials.' });
         return;
       }
-      const pwValid = matched.passcode ? verifySecretServer(cleanPw, matched.passcode) : true;
-      if (!pwValid) {
-        res.status(401).json({ error: 'Invalid administrator credentials.' });
+      if (matched.status === 'suspended') {
+        res.status(403).json({
+          error: `Access Suspended: The administrator account for "${matched.fullName}" has been suspended.`
+        });
         return;
       }
+
+      const googleEmailMatches = Boolean(
+        verifiedFbUser &&
+          verifiedFbUser.emailVerified &&
+          verifiedFbUser.email === lowerEmail
+      );
+
+      if (!googleEmailMatches) {
+        if (!cleanPw) {
+          res.status(401).json({ error: 'Please enter your administrative security key / password.' });
+          return;
+        }
+        const effectiveStoredPasscode =
+          matched.passcode && matched.passcode.trim()
+            ? matched.passcode
+            : lowerEmail === 'fathertemitope@gmail.com'
+            ? DEFAULT_ADMINS[0].passcode
+            : '';
+        if (!effectiveStoredPasscode || !verifySecretServer(cleanPw, effectiveStoredPasscode)) {
+          res.status(401).json({ error: 'Invalid administrator credentials.' });
+          return;
+        }
+      }
+
       const token = signPortalSessionToken({
+        uid: verifiedFbUser?.uid,
         role: 'admin',
         actorId: matched.id || lowerEmail,
         email: lowerEmail
@@ -134,23 +231,37 @@ app.post('/api/portal/login', async (req, res) => {
     }
 
     if (role === 'teacher') {
+      await ensureDefaultCollectionSeeded('staff');
       const storedStaff = await queryPortalEntities<StaffMember>('staff').catch(() => []);
-      const pool = mergeEntityPool(DEFAULT_STAFF, storedStaff);
       const upper = cleanId.toUpperCase();
       const lower = cleanId.toLowerCase();
-      const matched = pool.find(
+      const matched = storedStaff.find(
         s =>
-          s.status === 'active' &&
-          ((s.uniqueId && s.uniqueId.trim().toUpperCase() === upper) ||
-            (s.email && s.email.trim().toLowerCase() === lower))
+          (s.uniqueId && s.uniqueId.trim().toUpperCase() === upper) ||
+          (s.email && s.email.trim().toLowerCase() === lower)
       );
       if (!matched) {
         res.status(401).json({ error: 'Staff profile not found.' });
         return;
       }
-      if (matched.password && matched.password.trim() !== '') {
+      if (matched.status !== 'active') {
+        res.status(403).json({
+          error: `Your faculty account is currently marked as ${matched.status}. Please contact the institutional administrator.`
+        });
+        return;
+      }
+
+      const googleEmailMatches = Boolean(
+        verifiedFbUser &&
+          verifiedFbUser.emailVerified &&
+          matched.email &&
+          verifiedFbUser.email === matched.email.trim().toLowerCase()
+      );
+
+      const hasPassword = Boolean(matched.password && matched.password.trim() !== '');
+      if (!googleEmailMatches && hasPassword) {
         if (!cleanPw) {
-          res.status(401).json({ error: 'Password required.', requiresPassword: true });
+          res.status(401).json({ error: 'Please enter your account password to verify your login.', requiresPassword: true });
           return;
         }
         if (!verifySecretServer(cleanPw, matched.password)) {
@@ -158,14 +269,22 @@ app.post('/api/portal/login', async (req, res) => {
           return;
         }
       }
+
       const token = signPortalSessionToken({
+        uid: verifiedFbUser?.uid,
         role: 'teacher',
         actorId: matched.id,
         email: matched.email
       });
       const safeStaff = { ...matched };
       delete (safeStaff as Partial<StaffMember>).password;
-      res.json({ token, role: 'teacher', actorId: matched.id, staff: safeStaff });
+      res.json({
+        token,
+        role: 'teacher',
+        actorId: matched.id,
+        staff: safeStaff,
+        hasPassword
+      });
       return;
     }
 
@@ -186,7 +305,13 @@ app.post('/api/portal/login', async (req, res) => {
         res.status(401).json({ error: 'Student profile not found.' });
         return;
       }
-      if (matched.password && matched.password.trim() !== '') {
+      const googleEmailMatches = Boolean(
+        verifiedFbUser &&
+          verifiedFbUser.emailVerified &&
+          matched.email &&
+          verifiedFbUser.email === matched.email.trim().toLowerCase()
+      );
+      if (!googleEmailMatches && matched.password && matched.password.trim() !== '') {
         const isEmailLogin = cleanId.includes('@');
         if ((isEmailLogin || cleanPw) && !verifySecretServer(cleanPw, matched.password)) {
           res.status(401).json({ error: 'Incorrect student password.' });
@@ -198,6 +323,7 @@ app.post('/api/portal/login', async (req, res) => {
         }
       }
       const token = signPortalSessionToken({
+        uid: verifiedFbUser?.uid,
         role: 'student',
         actorId: matched.id,
         email: matched.email
@@ -384,6 +510,7 @@ app.get('/api/portal/entities/:collection', requirePortalAuth, async (req: AuthR
       res.status(400).json({ error: 'Invalid collection.' });
       return;
     }
+    await ensureDefaultCollectionSeeded(collection);
     const items = await queryPortalEntities<Record<string, unknown>>(collection);
     const sanitized =
       collection === 'admins' || collection === 'staff' || collection === 'students'
@@ -395,22 +522,6 @@ app.get('/api/portal/entities/:collection', requirePortalAuth, async (req: AuthR
             return copy;
           })
         : items;
-
-    // Seed defaults lazily on first read when empty so new sessions bootstrap cleanly
-    if (sanitized.length === 0) {
-      if (collection === 'classes') {
-        res.json({ items: DEFAULT_SCHOOL_CLASSES, durable: isSqlConfigured });
-        return;
-      }
-      if (collection === 'subjects') {
-        res.json({ items: DEFAULT_SUBJECTS, durable: isSqlConfigured });
-        return;
-      }
-      if (collection === 'settings') {
-        res.json({ items: [{ id: 'school', ...DEFAULT_SCHOOL_SETTINGS }], durable: isSqlConfigured });
-        return;
-      }
-    }
 
     res.json({ items: sanitized, durable: isSqlConfigured });
   } catch (error) {

@@ -497,7 +497,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       qualification: staffForm.qualification.trim(),
       courseOfStudy: staffForm.courseOfStudy.trim(),
       phoneNumber: staffForm.phoneNumber.trim(),
-      password: staffForm.password.trim() || editingStaff?.password || '',
+      password: staffForm.password.trim() || editingStaff?.password,
       avatarUrl: staffForm.avatarUrl.trim(),
       bio: staffForm.bio.trim(),
       createdAt: editingStaff?.createdAt || new Date().toISOString(),
@@ -669,10 +669,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const filteredStaff = staffList.filter(s => {
     const q = searchQuery.toLowerCase();
     return (
-      s.fullName.toLowerCase().includes(q) ||
-      s.email.toLowerCase().includes(q) ||
-      s.uniqueId.toLowerCase().includes(q) ||
-      s.assignedSubjectNames.some(sub => sub.toLowerCase().includes(q))
+      (s.fullName || '').toLowerCase().includes(q) ||
+      (s.email || '').toLowerCase().includes(q) ||
+      (s.uniqueId || '').toLowerCase().includes(q) ||
+      (s.assignedSubjectNames || []).some(sub => sub.toLowerCase().includes(q))
     );
   });
 

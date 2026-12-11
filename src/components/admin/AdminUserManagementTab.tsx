@@ -105,7 +105,7 @@ export const AdminUserManagementTab: React.FC<AdminUserManagementTabProps> = ({
       fullName: admin.fullName,
       email: admin.email,
       role: admin.role,
-      passcode: isHashedSecret(admin.passcode) ? '' : admin.passcode,
+      passcode: admin.passcode && !isHashedSecret(admin.passcode) ? admin.passcode : '',
       phoneNumber: admin.phoneNumber || '',
       status: admin.status
     });

@@ -1734,9 +1734,9 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                     <div className="text-xs text-slate-500 font-mono flex flex-wrap items-center gap-x-3 gap-y-1">
                       <span>Staff ID: <strong className="text-slate-900">{activeStaff.uniqueId}</strong></span>
                       <span>·</span>
-                      <span>Assigned Subject: <strong className="text-blue-900">{activeStaff.assignedSubjectNames.join(', ')}</strong></span>
+                      <span>Assigned Subject: <strong className="text-blue-900">{(activeStaff.assignedSubjectNames || []).join(', ') || 'General'}</strong></span>
                       <span>·</span>
-                      <span>Classes: <strong className="text-slate-700">{activeStaff.assignedClasses.join(', ')}</strong></span>
+                      <span>Classes: <strong className="text-slate-700">{(activeStaff.assignedClasses || []).join(', ') || 'Assigned Classes'}</strong></span>
                     </div>
                   </div>
                 </div>

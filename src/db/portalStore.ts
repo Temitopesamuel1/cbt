@@ -42,6 +42,15 @@ const getCaSecond = (r?: Partial<StudentAssessmentRecord>): number => {
     : (typeof r.projectScore === 'number' && Number.isFinite(r.projectScore) ? r.projectScore : 0);
 };
 
+export function hashSecretServer(plain: string): string {
+  const clean = (plain || '').trim();
+  if (!clean) return '';
+  if (clean.startsWith(HASH_PREFIX)) return clean;
+  const saltHex = crypto.randomBytes(12).toString('hex');
+  const digest = crypto.createHash('sha256').update(`${saltHex}:${clean}`).digest('hex');
+  return `${HASH_PREFIX}${saltHex}:${digest}`;
+}
+
 export function verifySecretServer(plain: string, stored?: string | null): boolean {
   if (!stored || !stored.trim()) return false;
   const cleanPlain = plain.trim();
@@ -520,6 +529,57 @@ export async function upsertTermReportsBatch(reports: StudentTermReportData[]): 
   }
 }
 
+function normalizeEntityPayload(
+  collectionName: string,
+  payload: Record<string, unknown>,
+  existing?: Record<string, unknown>
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = existing ? { ...existing, ...payload } : { ...payload };
+  if (collectionName === 'admins') {
+    const incomingPass = typeof payload.passcode === 'string' ? payload.passcode.trim() : '';
+    if (!incomingPass && typeof existing?.passcode === 'string' && existing.passcode.trim()) {
+      merged.passcode = existing.passcode;
+    }
+  } else if (collectionName === 'staff') {
+    const incomingPass = typeof payload.password === 'string' ? payload.password.trim() : '';
+    const explicitClear = payload._clearPassword === true;
+    delete merged._clearPassword;
+    if (!incomingPass && !explicitClear && typeof existing?.password === 'string' && existing.password.trim()) {
+      merged.password = existing.password;
+    }
+    merged.assignedSubjectIds = Array.isArray(merged.assignedSubjectIds) ? merged.assignedSubjectIds : [];
+    merged.assignedSubjectNames = Array.isArray(merged.assignedSubjectNames) ? merged.assignedSubjectNames : [];
+    merged.assignedClasses = Array.isArray(merged.assignedClasses) ? merged.assignedClasses : [];
+  } else if (collectionName === 'students') {
+    const incomingPass = typeof payload.password === 'string' ? payload.password.trim() : '';
+    const explicitClear = payload._clearPassword === true;
+    delete merged._clearPassword;
+    if (!incomingPass && !explicitClear && typeof existing?.password === 'string' && existing.password.trim()) {
+      merged.password = existing.password;
+    }
+    const incomingPin = typeof payload.parentPin === 'string' ? payload.parentPin.trim() : '';
+    if (!incomingPin && typeof existing?.parentPin === 'string' && existing.parentPin.trim()) {
+      merged.parentPin = existing.parentPin;
+    }
+  }
+  return merged;
+}
+
+export async function countAllPortalEntities(collectionName: string): Promise<number> {
+  if (!isSqlConfigured) {
+    return memPortalEntities.get(collectionName)?.size ?? 0;
+  }
+  try {
+    const rows = await db
+      .select({ entityId: portalEntities.entityId })
+      .from(portalEntities)
+      .where(eq(portalEntities.collection, collectionName));
+    return rows.length;
+  } catch {
+    return memPortalEntities.get(collectionName)?.size ?? 0;
+  }
+}
+
 export async function queryPortalEntities<T extends { id?: string }>(
   collectionName: string
 ): Promise<T[]> {
@@ -528,7 +588,7 @@ export async function queryPortalEntities<T extends { id?: string }>(
     if (!bucket) return [];
     return Array.from(bucket.values())
       .filter(entry => !entry.deleted)
-      .map(entry => entry.payload as unknown as T);
+      .map(entry => normalizeEntityPayload(collectionName, entry.payload) as unknown as T);
   };
   if (!isSqlConfigured) return readMemory();
   try {
@@ -536,7 +596,7 @@ export async function queryPortalEntities<T extends { id?: string }>(
       .select()
       .from(portalEntities)
       .where(and(eq(portalEntities.collection, collectionName), eq(portalEntities.deleted, false)));
-    return rows.map(r => r.payload as unknown as T);
+    return rows.map(r => normalizeEntityPayload(collectionName, r.payload as Record<string, unknown>) as unknown as T);
   } catch (error) {
     console.warn(`Database queryPortalEntities(${collectionName}) fallback to memory:`, error);
     return readMemory();
@@ -554,28 +614,63 @@ export async function upsertPortalEntities(
     bucket = new Map();
     memPortalEntities.set(collectionName, bucket);
   }
-  for (const item of items) {
-    if (!item || !item.id) continue;
-    bucket.set(item.id, { payload: item, deleted: false });
-  }
-  if (!isSqlConfigured) return;
-  try {
+
+  const needsSecretPreservation =
+    collectionName === 'admins' || collectionName === 'staff' || collectionName === 'students';
+
+  if (!isSqlConfigured) {
     for (const item of items) {
       if (!item || !item.id) continue;
-      const updatedAt = typeof item.updatedAt === 'string' && item.updatedAt ? item.updatedAt : nowIso;
+      const existing = needsSecretPreservation ? bucket.get(item.id)?.payload : undefined;
+      const merged = normalizeEntityPayload(collectionName, item, existing);
+      bucket.set(item.id, { payload: merged, deleted: false });
+    }
+    return;
+  }
+
+  try {
+    const existingMap = new Map<string, Record<string, unknown>>();
+    if (needsSecretPreservation) {
+      const ids = Array.from(new Set(items.map(i => i?.id).filter(Boolean)));
+      if (ids.length > 0) {
+        const existingRows = await db
+          .select({ entityId: portalEntities.entityId, payload: portalEntities.payload })
+          .from(portalEntities)
+          .where(and(eq(portalEntities.collection, collectionName), inArray(portalEntities.entityId, ids)));
+        existingRows.forEach(row => {
+          if (row.entityId && row.payload) {
+            existingMap.set(row.entityId, row.payload as Record<string, unknown>);
+          }
+        });
+      }
+    }
+
+    for (const item of items) {
+      if (!item || !item.id) continue;
+      const existing = existingMap.get(item.id) || (needsSecretPreservation ? bucket.get(item.id)?.payload : undefined);
+      const finalPayload = needsSecretPreservation
+        ? normalizeEntityPayload(collectionName, item, existing)
+        : normalizeEntityPayload(collectionName, item);
+      if (existing) existingMap.set(item.id, finalPayload);
+      bucket.set(item.id, { payload: finalPayload, deleted: false });
+
+      const updatedAt =
+        typeof finalPayload.updatedAt === 'string' && finalPayload.updatedAt
+          ? finalPayload.updatedAt
+          : nowIso;
       await db
         .insert(portalEntities)
         .values({
           collection: collectionName,
           entityId: item.id,
-          payload: item,
+          payload: finalPayload,
           deleted: false,
           updatedAt
         })
         .onConflictDoUpdate({
           target: [portalEntities.collection, portalEntities.entityId],
           set: {
-            payload: item,
+            payload: finalPayload,
             deleted: false,
             updatedAt
           }
@@ -583,6 +678,11 @@ export async function upsertPortalEntities(
     }
   } catch (error) {
     console.warn(`Database upsertPortalEntities(${collectionName}) fallback to memory:`, error);
+    for (const item of items) {
+      if (!item || !item.id) continue;
+      const existing = needsSecretPreservation ? bucket.get(item.id)?.payload : undefined;
+      bucket.set(item.id, { payload: normalizeEntityPayload(collectionName, item, existing), deleted: false });
+    }
   }
 }
 
