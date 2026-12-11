@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ShieldAlert,
   Users,
@@ -140,6 +140,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   });
 
   const [loading, setLoading] = useState(false);
+  const [submissionsLoaded, setSubmissionsLoaded] = useState(false);
+  const submissionsLoadInFlight = useRef<Promise<void> | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{
     title: string;
@@ -217,20 +219,36 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   });
 
   // Load all institutional data (pass forceServer=true for manual Refresh button)
-  const loadData = async (forceServer = false) => {
+  const loadSubmissions = async (forceServer = false) => {
+    if (submissionsLoaded && !forceServer) return;
+    if (submissionsLoadInFlight.current) return submissionsLoadInFlight.current;
+    const request = fetchSubmissions(undefined, undefined, forceServer)
+      .then(value => {
+        if (value) setSubmissions(value);
+        setSubmissionsLoaded(true);
+      })
+      .catch(err => {
+        console.warn('Admin submissions load error:', err);
+      })
+      .finally(() => {
+        submissionsLoadInFlight.current = null;
+      });
+    submissionsLoadInFlight.current = request;
+    return request;
+  };
+
+  const loadData = async (forceServer = false, includeSubmissions = true) => {
     setLoading(true);
     try {
-      const [adm, st, stu, cls, subs, ex, sett, subms] = await Promise.all([
+      const [adm, st, stu, cls, subs, ex, sett] = await Promise.all([
         fetchAdmins(forceServer),
         fetchStaffMembers(forceServer),
         fetchStudents(undefined, forceServer),
         fetchSchoolClasses(forceServer),
         fetchSubjects(forceServer),
         fetchExaminations(false, forceServer),
-        fetchSchoolSettings(forceServer),
-        fetchSubmissions(undefined, undefined, forceServer)
+        fetchSchoolSettings(forceServer)
       ]);
-
       if (adm) setAdmins(adm);
       if (st) setStaffList(st);
       if (stu) setStudents(stu);
@@ -238,7 +256,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       if (subs) setSubjects(subs);
       if (ex) setExams(ex);
       if (sett) setSettings(sett);
-      if (subms) setSubmissions(subms);
+      if (includeSubmissions) await loadSubmissions(forceServer);
     } catch (err) {
       console.warn('Admin load error:', err);
     } finally {
@@ -267,12 +285,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     if (sections.has('subjects')) jobs.push(fetchSubjects(false).then(v => { if (v) setSubjects(v); }));
     if (sections.has('exams')) jobs.push(fetchExaminations(false, false).then(v => { if (v) setExams(v); }));
     if (sections.has('settings')) jobs.push(fetchSchoolSettings(false).then(v => { if (v) setSettings(v); }));
-    if (sections.has('submissions')) jobs.push(fetchSubmissions(undefined, undefined, false).then(v => { if (v) setSubmissions(v); }));
+    if (sections.has('submissions') && submissionsLoaded) jobs.push(loadSubmissions(true));
     await Promise.all(jobs);
   };
 
   useEffect(() => {
-    void loadData(false);
+    void loadData(false, false);
 
     const eventSections: Record<string, string> = {
       adminsUpdated: 'admins', staffUpdated: 'staff', studentsUpdated: 'students',
@@ -321,6 +339,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (activeTab === 'submissions') void loadSubmissions();
+  }, [activeTab]);
 
   const showNotification = (text: string, type: 'success' | 'error' = 'success') => {
     setStatusMessage({ text, type });
@@ -780,7 +802,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               <span>Examinations</span>
             </div>
             <div className="text-xl font-black text-slate-900 mt-1">{exams.length}</div>
-            <div className="text-[10px] text-purple-600 font-semibold mt-0.5">{submissions.length} Submissions</div>
+            <div className="text-[10px] text-purple-600 font-semibold mt-0.5">{submissionsLoaded ? `${submissions.length} Submissions` : 'Open CBT Submissions to load'}</div>
           </div>
 
           <div className="bg-white rounded-xl border border-slate-200 p-3.5 shadow-xs">
