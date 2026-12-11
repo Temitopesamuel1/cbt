@@ -363,7 +363,7 @@ app.get('/api/ca-records', requirePortalAuth, async (req: AuthRequest, res) => {
 
     let effectiveAdmissionNumber = actor.role === 'student' ? undefined : qAdm;
     if (actor.role === 'student') {
-      const storedStudents = await queryPortalEntities<Student>('students').catch(() => []);
+      const storedStudents = await queryPortalEntities<Student>('students');
       const stuPool = mergeEntityPool(DEFAULT_STUDENTS, storedStudents);
       const me = stuPool.find(s => s.id === actor.actorId);
       const adm = (me?.admissionNumber || '').trim();
@@ -463,7 +463,7 @@ app.get('/api/term-reports', requirePortalAuth, async (req: AuthRequest, res) =>
 
     let effectiveAdmissionNumber = actor.role === 'student' ? undefined : qAdm;
     if (actor.role === 'student') {
-      const storedStudents = await queryPortalEntities<Student>('students').catch(() => []);
+      const storedStudents = await queryPortalEntities<Student>('students');
       const stuPool = mergeEntityPool(DEFAULT_STUDENTS, storedStudents);
       const me = stuPool.find(s => s.id === actor.actorId);
       const adm = (me?.admissionNumber || '').trim();
