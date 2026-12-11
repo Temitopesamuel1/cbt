@@ -174,12 +174,6 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     setActiveTab(getTabFromRoute(currentSubroute));
   }, [currentSubroute]);
 
-  useEffect(() => {
-    if (activeTab === 'results' || activeTab === 'analytics') {
-      void loadTeacherSubmissions();
-    }
-  }, [activeTab]);
-
   const handleTabChange = (tab: string) => {
     soundscape.playSfx('click');
     setActiveTab(tab);
@@ -480,6 +474,12 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (activeTab === 'results' || activeTab === 'analytics') {
+      void loadTeacherSubmissions();
+    }
+  }, [activeTab]);
 
   const refreshTeacherSections = async (sections: Set<string>) => {
     const jobs: Promise<void>[] = [];
