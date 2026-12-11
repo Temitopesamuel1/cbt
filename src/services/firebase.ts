@@ -2263,9 +2263,16 @@ export async function authenticateStaffWithCredentials(
     };
   }
 
-  // Case C: Fallback when Cloud SQL couldn't verify (offline, transient, or unsynced new local/Firestore teacher)
+  // Case C: Fallback when Cloud SQL couldn't verify (offline, transient, or unsynced new local/Firestore teacher).
+  // A 401 "Staff profile not found" means the server-side roster has no copy of this
+  // teacher; it does NOT prove the supplied credentials are invalid. During Firestore
+  // quota exhaustion, allow the already-cached local staff profile to authenticate.
+  const serverRosterMissingTeacher =
+    sqlLogin.httpStatus === 401 &&
+    !sqlLogin.requiresPassword &&
+    /staff profile not found/i.test(sqlLogin.error || '');
   let matchedStaff = localOrFbStaff ? normalizeStaffRecord(localOrFbStaff) : null;
-  if (!matchedStaff && !sqlLogin.httpStatus) {
+  if (!matchedStaff && (!sqlLogin.httpStatus || serverRosterMissingTeacher)) {
     const deleted = getTombstoneSet(DELETED_STAFF_KEY);
     const fallbackDefault = DEFAULT_STAFF.find(
       s => !deleted.has(s.id) &&
