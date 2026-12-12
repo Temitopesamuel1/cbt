@@ -2,10 +2,14 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from './schema.ts';
 
+// A database is configured only when every credential required for an authenticated
+// PostgreSQL connection is present. Missing passwords must never be mistaken for
+// a usable durable database.
 export const isSqlConfigured = Boolean(
-  process.env['SQL_HOST'] &&
-  process.env['SQL_DB_NAME'] &&
-  process.env['SQL_USER']
+  process.env['SQL_HOST']?.trim() &&
+  process.env['SQL_DB_NAME']?.trim() &&
+  process.env['SQL_USER']?.trim() &&
+  process.env['SQL_PASSWORD']
 );
 
 declare global {
@@ -20,8 +24,14 @@ export const createPool = () => {
       user: process.env['SQL_USER'],
       password: process.env['SQL_PASSWORD'],
       database: process.env['SQL_DB_NAME'],
-      max: 10,
-      connectionTimeoutMillis: 15000
+      port: Number(process.env['SQL_PORT'] || 5432),
+      // Supabase pooler connections require TLS. Keep certificate validation on.
+      ssl: process.env['SQL_SSL'] === 'false' ? false : { rejectUnauthorized: true },
+      max: Number(process.env['SQL_POOL_MAX'] || 5),
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 30000,
+      keepAlive: true,
+      application_name: 'honeysworld-school-cbt'
     });
 
     global._postgresPool.on('error', (err) => {
