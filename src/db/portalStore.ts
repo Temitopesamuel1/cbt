@@ -287,6 +287,9 @@ function filterTermReportsList(
 
 export async function getOrCreateUser(uid: string, email: string) {
   if (!isSqlConfigured) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
     const existing = memUsers.get(uid);
     const entry = { id: existing?.id ?? memUsers.size + 1, uid, email, createdAt: existing?.createdAt ?? new Date() };
     memUsers.set(uid, entry);
@@ -317,6 +320,9 @@ export async function queryCaRecords(filters: {
   term?: string;
 }): Promise<StudentAssessmentRecord[]> {
   if (!isSqlConfigured) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
     const active = Array.from(memCaRecords.values())
       .filter(entry => !entry.deleted)
       .map(entry => entry.record);
@@ -352,6 +358,9 @@ export async function upsertCaRecordsBatch(
   };
 
   if (!isSqlConfigured) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
     return upsertMemory();
   }
 
@@ -467,6 +476,9 @@ export async function queryTermReports(filters: {
   term?: string;
 }): Promise<StudentTermReportData[]> {
   if (!isSqlConfigured) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
     return filterTermReportsList(Array.from(memTermReports.values()), filters);
   }
   try {
@@ -563,6 +575,9 @@ function normalizeEntityPayload(
 
 export async function countAllPortalEntities(collectionName: string): Promise<number> {
   if (!isSqlConfigured) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
     return memPortalEntities.get(collectionName)?.size ?? 0;
   }
   try {
@@ -616,6 +631,9 @@ export async function upsertPortalEntities(
     collectionName === 'admins' || collectionName === 'staff' || collectionName === 'students';
 
   if (!isSqlConfigured) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
     for (const item of items) {
       if (!item || !item.id) continue;
       const existing = needsSecretPreservation ? bucket.get(item.id)?.payload : undefined;
