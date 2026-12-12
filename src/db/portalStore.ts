@@ -456,7 +456,12 @@ export async function markCaRecordDeleted(recordId: string): Promise<void> {
   if (existing) {
     memCaRecords.set(recordId, { ...existing, deleted: true });
   }
-  if (!isSqlConfigured) return;
+  if (!isSqlConfigured) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
+    return;
+  }
   try {
     await db
       .update(caRecords)
@@ -501,7 +506,12 @@ export async function upsertTermReportsBatch(reports: StudentTermReportData[]): 
       memTermReports.set(rep.id, { ...rep, updatedAt: rep.updatedAt || nowIso });
     }
   }
-  if (!isSqlConfigured) return;
+  if (!isSqlConfigured) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
+    return;
+  }
   try {
     for (const rep of reports) {
       if (!rep || !rep.id) continue;
@@ -602,7 +612,12 @@ export async function queryPortalEntities<T extends { id?: string }>(
       .filter(entry => !entry.deleted)
       .map(entry => normalizeEntityPayload(collectionName, entry.payload) as unknown as T);
   };
-  if (!isSqlConfigured) return readMemory();
+  if (!isSqlConfigured) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
+    return readMemory();
+  }
   try {
     const rows = await db
       .select()
@@ -706,7 +721,12 @@ export async function markPortalEntityDeleted(
   if (bucket && existing) {
     bucket.set(entityId, { ...existing, deleted: true });
   }
-  if (!isSqlConfigured) return;
+  if (!isSqlConfigured) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
+    return;
+  }
   try {
     await db
       .update(portalEntities)
