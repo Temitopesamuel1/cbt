@@ -57,7 +57,11 @@ const ALLOWED_COLLECTIONS = new Set([
   'classes',
   'examinations',
   'submissions',
-  'settings'
+  'settings',
+  'lesson_notes',
+  'attendance_records',
+  'class_timetables',
+  'fee_records'
 ]);
 
 // Health check endpoint
@@ -511,13 +515,21 @@ app.post('/api/term-reports/batch', requirePortalAuth, async (req: AuthRequest, 
 // =========================================================================
 app.get('/api/portal/entities/:collection', requirePortalAuth, async (req: AuthRequest, res) => {
   try {
+    const actor = req.portalActor!;
     const collection = String(req.params.collection || '').trim();
     if (!ALLOWED_COLLECTIONS.has(collection)) {
       res.status(400).json({ error: 'Invalid collection.' });
       return;
     }
     await ensureDefaultCollectionSeeded(collection);
-    const items = await queryPortalEntities<Record<string, unknown>>(collection);
+    let items = await queryPortalEntities<Record<string, unknown>>(collection);
+    if (actor.role === 'student') {
+      if (collection === 'fee_records') {
+        items = items.filter(item => item.studentId === actor.actorId);
+      } else if (collection === 'submissions') {
+        items = items.filter(item => item.studentId === actor.actorId);
+      }
+    }
     const sanitized =
       collection === 'admins' || collection === 'staff' || collection === 'students'
         ? items.map(item => {

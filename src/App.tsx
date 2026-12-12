@@ -60,7 +60,8 @@ import {
   isFirestoreQuotaExhausted,
   clearCloudSqlPortalSession,
   logoutPortalAuth,
-  syncDeviceSnapshotToCloudSql
+  syncDeviceSnapshotToCloudSql,
+  syncCloudSqlAndFirestore
 } from './services/firebase';
 
 const SESSION_ISSUED_KEY = 'hwhs_session_issued_at';
@@ -498,6 +499,7 @@ export default function App() {
   useEffect(() => {
     if (!adminEmail) return;
     void syncDeviceSnapshotToCloudSql('admin');
+    void syncCloudSqlAndFirestore(false).catch(() => {});
     const issuedMs = new Date(sessionIssuedAt).getTime() || 0;
     const unsub = subscribeAdmins((liveAdmins) => {
       const matched = liveAdmins.find(a => a.email.toLowerCase() === adminEmail.toLowerCase());
@@ -532,6 +534,7 @@ export default function App() {
   useEffect(() => {
     if (!teacherStaff?.id) return;
     void syncDeviceSnapshotToCloudSql('teacher');
+    void syncCloudSqlAndFirestore(false).catch(() => {});
     const issuedMs = new Date(sessionIssuedAt).getTime() || 0;
     const unsub = subscribeSingleStaffMember(teacherStaff.id, (matched) => {
       if (matched) {

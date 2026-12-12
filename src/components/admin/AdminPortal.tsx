@@ -63,7 +63,10 @@ import {
   fetchExaminations,
   fetchSubmissions,
   fetchAdmins,
-  promoteStudentsClassBatch
+  promoteStudentsClassBatch,
+  syncCloudSqlAndFirestore,
+  syncDeviceSnapshotToCloudSql,
+  hasPendingDualSyncOutbox
 } from '../../services/firebase';
 import { compressImageFile } from '../../services/imageUtils';
 import { StaffSlipsModal } from './StaffSlipsModal';
@@ -257,8 +260,31 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       if (ex) setExams(ex);
       if (sett) setSettings(sett);
       if (includeSubmissions) await loadSubmissions(forceServer);
+
+      void syncDeviceSnapshotToCloudSql('admin', forceServer);
+      if (forceServer || hasPendingDualSyncOutbox()) {
+        const syncRes = await syncCloudSqlAndFirestore(forceServer);
+        if (forceServer) {
+          if (syncRes.firestoreQuotaBlocked) {
+            showNotification(
+              `Primary database synced (${syncRes.syncedToSql} updated). Secondary copy queued for sync (${syncRes.queuedForFirestore} pending quota reset).`,
+              'success'
+            );
+          } else if (syncRes.syncedToSql > 0 || syncRes.syncedToFirestore > 0) {
+            showNotification(
+              `Both databases synced cleanly (${syncRes.syncedToSql} to Cloud SQL, ${syncRes.syncedToFirestore} to Firebase).`,
+              'success'
+            );
+          } else {
+            showNotification('Both databases refreshed and up to date.', 'success');
+          }
+        }
+      }
     } catch (err) {
       console.warn('Admin load error:', err);
+      if (forceServer) {
+        showNotification('Unable to complete full database refresh. Please check your connection.', 'error');
+      }
     } finally {
       setLoading(false);
     }

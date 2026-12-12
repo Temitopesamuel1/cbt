@@ -107,11 +107,13 @@ import {
   fetchCaRecordsFromCloudSql,
   fetchPortalEntitiesFromCloudSql,
   fetchTermReportsFromCloudSql,
+  getStoredPortalApiToken,
   hasCloudSqlPortalSession,
   loginPortalToCloudSql,
   saveCaRecordsToCloudSql,
   savePortalEntitiesToCloudSql,
-  saveTermReportsToCloudSql
+  saveTermReportsToCloudSql,
+  type PortalEntityCollection
 } from './cloudSqlClient';
 
 export { clearCloudSqlPortalSession };
@@ -190,7 +192,7 @@ export async function syncDeviceSnapshotToCloudSql(
 
       // Push admin, staff, and student directories immediately first so cross-device login works within milliseconds
       const pushEntities = async (
-        col: 'admins' | 'staff' | 'students' | 'subjects' | 'classes' | 'examinations' | 'submissions' | 'settings',
+        col: PortalEntityCollection,
         items: Array<{ id: string } & Record<string, unknown>>
       ) => {
         if (!items || items.length === 0) return;
@@ -208,6 +210,15 @@ export async function syncDeviceSnapshotToCloudSql(
         }
       })();
 
+      const lessonNotesRaw = (() => {
+        try {
+          const raw = localStorage.getItem('prime_cbt_saved_lesson_notes');
+          return raw ? (JSON.parse(raw) as LessonNote[]) : [];
+        } catch {
+          return [];
+        }
+      })();
+
       await Promise.all([
         pushEntities('admins', readLocalAdminsList() as unknown as Array<{ id: string } & Record<string, unknown>>),
         pushEntities('staff', readLocalStaffList() as unknown as Array<{ id: string } & Record<string, unknown>>),
@@ -216,6 +227,10 @@ export async function syncDeviceSnapshotToCloudSql(
         pushEntities('students', readLocalStudentsList() as unknown as Array<{ id: string } & Record<string, unknown>>),
         pushEntities('examinations', readLocalExaminations() as unknown as Array<{ id: string } & Record<string, unknown>>),
         pushEntities('submissions', readLocalSubmissionsList().filter(s => Boolean(s.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
+        pushEntities('lesson_notes', (Array.isArray(lessonNotesRaw) ? lessonNotesRaw : []).filter(n => Boolean(n?.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
+        pushEntities('attendance_records', readLocalAttendanceRecords().filter(r => Boolean(r?.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
+        pushEntities('class_timetables', readLocalTimetables().filter(t => Boolean(t?.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
+        pushEntities('fee_records', readLocalFeeRecords().filter(f => Boolean(f?.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
         settingsRaw
           ? pushEntities('settings', [{ id: 'school', ...(settingsRaw as unknown as Record<string, unknown>) }])
           : Promise.resolve()
@@ -270,6 +285,576 @@ export async function syncDeviceSnapshotToCloudSql(
   })();
 
   return inFlightCloudSqlSnapshotSync;
+}
+
+// =========================================================================
+// Bidirectional Mirroring Helpers (Cloud SQL <-> Firestore)
+// =========================================================================
+const FIRESTORE_COLLECTION_BY_SQL: Record<PortalEntityCollection, string> = {
+  admins: 'admins',
+  staff: 'teachers',
+  students: 'students',
+  subjects: 'subjects',
+  classes: 'classes',
+  examinations: 'examinations',
+  submissions: 'submissions',
+  settings: 'settings',
+  lesson_notes: 'lesson_notes',
+  attendance_records: 'attendance_records',
+  class_timetables: 'class_timetables',
+  fee_records: 'fee_records'
+};
+
+const FIRESTORE_ALLOWED_KEYS: Record<string, Set<string>> = {
+  admins: new Set([
+    'id', 'email', 'fullName', 'role', 'passcode', 'status',
+    'isMainSuperAdmin', 'phoneNumber', 'assignedPermissions',
+    'sessionRevokedBefore', 'createdAt', 'lastLoginAt', 'updatedAt'
+  ]),
+  teachers: new Set([
+    'id', 'uniqueId', 'fullName', 'email', 'assignedSubjectIds',
+    'assignedSubjectNames', 'assignedClasses', 'role', 'status',
+    'createdAt', 'password', 'qualification', 'courseOfStudy',
+    'phoneNumber', 'avatarUrl', 'bio', 'sessionRevokedBefore', 'updatedAt'
+  ]),
+  classes: new Set([
+    'id', 'name', 'code', 'arm', 'academicSession', 'studentCount', 'updatedAt'
+  ]),
+  subjects: new Set([
+    'id', 'name', 'code', 'department', 'updatedAt'
+  ]),
+  settings: new Set([
+    'schoolName', 'address', 'location', 'motto', 'phone', 'email', 'website',
+    'principalName', 'examOfficerName', 'resultTitle', 'resultSubtitle', 'securityNotice',
+    'academicSession', 'currentTerm', 'passMarkPercentage', 'allowImmediateResultViewing',
+    'studentIdPrefix', 'announcementBanner', 'schoolLogo', 'isStudentPortalActive',
+    'isTeacherPortalActive', 'caWeights', 'gradingScale', 'enableAiAdvisor',
+    'enablePracticeCenter', 'enableChatHub', 'enableLessonGenerator',
+    'nextTermBegins', 'nextTermFees', 'musicEnabled', 'activeMusicTrackId',
+    'musicVolume', 'customMusicTracks', 'updatedAt'
+  ]),
+  students: new Set([
+    'id', 'admissionNumber', 'firstName', 'surname', 'fullName',
+    'classGrade', 'classId', 'academicSession', 'status', 'registeredAt',
+    'accessCode', 'gender', 'passportUrl', 'email', 'password',
+    'phoneNumber', 'dateOfBirth', 'stateOfOrigin', 'department', 'bio',
+    'cgpa', 'resultWithheld', 'withheldSubjectIds', 'withheldReason',
+    'parentName', 'parentPhone', 'parentEmail', 'parentPin',
+    'sessionRevokedBefore', 'updatedAt'
+  ]),
+  examinations: new Set([
+    'id', 'title', 'subjectId', 'subjectName', 'classGrade', 'academicSession',
+    'term', 'examType', 'targetCaComponent', 'durationMinutes', 'totalQuestions',
+    'totalMarks', 'passingScore', 'instructions', 'teacherId', 'teacherName',
+    'status', 'shuffleQuestions', 'shuffleOptions', 'resultVisibility',
+    'startDate', 'endDate', 'enableAntiCheat', 'maxTabSwitches',
+    'requireFullscreen', 'requireHallPin', 'hallAccessPin', 'enforceSingleDevice',
+    'createdAt', 'updatedAt'
+  ]),
+  submissions: new Set([
+    'id', 'attemptId', 'examId', 'examTitle', 'subject', 'classGrade',
+    'academicSession', 'term', 'studentId', 'studentName', 'admissionNumber',
+    'score', 'totalQuestions', 'percentage', 'timeSpentSeconds', 'answers',
+    'theoryAnswers', 'gradingStatus', 'objectiveScore', 'objectiveMax',
+    'theoryScore', 'theoryMax', 'gradedBy', 'gradedAt',
+    'submittedAt', 'detailedResults', 'topicAnalysis', 'aiRevisionRecommendations',
+    'attemptNumber', 'sittingLabel', 'targetCaComponent'
+  ]),
+  lesson_notes: new Set([
+    'id', 'teacherId', 'teacherName', 'subjectName', 'classGrade',
+    'term', 'weekNumber', 'topic', 'subTopic', 'durationMinutes',
+    'behavioralObjectives', 'instructionalMaterials', 'previousKnowledge',
+    'content', 'visualsAndCharts', 'teacherActivities', 'studentActivities',
+    'evaluationQuestions', 'summary', 'assignment', 'createdAt', 'updatedAt'
+  ]),
+  attendance_records: new Set([
+    'id', 'date', 'classGrade', 'academicSession', 'term', 'markedBy', 'entries', 'updatedAt'
+  ]),
+  class_timetables: new Set([
+    'id', 'classGrade', 'academicSession', 'term', 'slots', 'updatedBy', 'updatedAt'
+  ]),
+  fee_records: new Set([
+    'id', 'studentId', 'studentName', 'admissionNumber', 'classGrade',
+    'academicSession', 'term', 'tuitionAmount', 'otherFeesAmount',
+    'discountAmount', 'totalBilled', 'amountPaid', 'balance', 'status',
+    'autoWithholdIfOwing', 'paymentHistory', 'updatedBy', 'updatedAt'
+  ]),
+  caRecords: new Set([
+    'id', 'studentId', 'studentName', 'admissionNumber', 'classGrade',
+    'subjectId', 'subjectName', 'academicSession', 'term',
+    'assignmentScore', 'firstCaScore', 'secondCaScore', 'projectScore',
+    'testScore', 'examScore', 'totalScore', 'grade', 'remark',
+    'classAverage', 'teacherSignature', 'cbtSubmissionId', 'examEntries',
+    'isAutoSynced', 'explicitlySaved', 'manualScoreEdit', 'manualGradeEdit',
+    'clearedComponents', 'teacherComment', 'updatedAt'
+  ]),
+  termReports: new Set([
+    'id', 'studentId', 'studentName', 'admissionNumber', 'classGrade',
+    'academicSession', 'term', 'age', 'house', 'sex', 'noInClass',
+    'department', 'category', 'classAverage', 'overallPosition',
+    'behaviours', 'skills', 'classTeacherRemarks', 'principalRemarks',
+    'nextTermBegins', 'nextTermFees', 'principalSignature',
+    'proprietressSignature', 'customLabels', 'updatedAt', 'updatedBy'
+  ])
+};
+
+function isValidFirestoreDocId(id: string): boolean {
+  return typeof id === 'string' && id.length >= 1 && id.length <= 180 && /^[a-zA-Z0-9_.-]+$/.test(id);
+}
+
+function getPortalSessionTokenPayload(): { role?: string; actorId?: string } | null {
+  try {
+    const tok = getStoredPortalApiToken();
+    if (!tok) return null;
+    const parts = tok.split('.');
+    if (parts.length < 2) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const decoded = typeof atob === 'function' ? atob(pad) : '';
+    if (!decoded) return null;
+    const parsed = JSON.parse(decoded) as { role?: string; actorId?: string };
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function getPortalSessionRoleFromClient(): 'admin' | 'teacher' | 'student' | null {
+  const payload = getPortalSessionTokenPayload();
+  const r = payload?.role;
+  if (r === 'admin' || r === 'teacher' || r === 'student') return r;
+  return null;
+}
+
+function canCurrentSessionWriteOrgFirestore(): boolean {
+  const role = getPortalSessionRoleFromClient();
+  if (role === 'admin' || role === 'teacher') return true;
+  if (role === 'student') return false;
+  return Boolean(auth.currentUser);
+}
+
+function canCurrentSessionWriteOrgCloudSql(): boolean {
+  const role = getPortalSessionRoleFromClient();
+  return role === 'admin' || role === 'teacher';
+}
+
+function getEntityTimestampMs(item: Record<string, unknown> | null | undefined): number {
+  if (!item) return 0;
+  const raw =
+    item.updatedAt ||
+    item.gradedAt ||
+    item.submittedAt ||
+    item.createdAt ||
+    item.registeredAt ||
+    item.lastLoginAt ||
+    item.issuedAt;
+  if (typeof raw !== 'string' || !raw) return 0;
+  const ms = new Date(raw).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function toFirestoreSafeEntityPayload(
+  fsCol: string,
+  raw: Record<string, unknown>,
+  options: { omitEmptySecrets?: boolean } = {}
+): Record<string, unknown> {
+  const allowed = FIRESTORE_ALLOWED_KEYS[fsCol];
+  const filtered: Record<string, unknown> = {};
+  if (allowed) {
+    Object.keys(raw).forEach(k => {
+      if (allowed.has(k) && raw[k] !== undefined) {
+        filtered[k] = raw[k];
+      }
+    });
+  } else {
+    Object.assign(filtered, raw);
+  }
+  if (fsCol === 'settings') {
+    delete filtered.id;
+  }
+  if (options.omitEmptySecrets !== false) {
+    (['passcode', 'password', 'parentPin'] as const).forEach(secretKey => {
+      if (secretKey in filtered) {
+        const val = filtered[secretKey];
+        if (typeof val !== 'string' || val.trim() === '') {
+          delete filtered[secretKey];
+        }
+      }
+    });
+  }
+  if (fsCol === 'examinations') {
+    if (typeof filtered.durationMinutes !== 'number' || filtered.durationMinutes < 1) {
+      filtered.durationMinutes = 30;
+    }
+    if (typeof filtered.totalQuestions !== 'number' || filtered.totalQuestions < 0) {
+      filtered.totalQuestions = 0;
+    }
+  }
+  return sanitizeFirestoreData(filtered);
+}
+
+const mirrorDiffLastRunAt = new Map<string, number>();
+const mirrorDiffInFlight = new Set<string>();
+
+function isValidForFirestoreRules(fsCol: string, payload: Record<string, unknown>): boolean {
+  switch (fsCol) {
+    case 'admins':
+      return Boolean(
+        typeof payload.email === 'string' && payload.email.length >= 3 &&
+        typeof payload.fullName === 'string' && payload.fullName.length >= 1 &&
+        typeof payload.role === 'string' && ['super_admin', 'admin', 'vice_principal', 'examination_officer'].includes(payload.role) &&
+        typeof payload.status === 'string' && ['active', 'suspended'].includes(payload.status)
+      );
+    case 'teachers':
+      return Boolean(
+        typeof payload.uniqueId === 'string' && payload.uniqueId.length >= 2 &&
+        typeof payload.fullName === 'string' && payload.fullName.length >= 1 &&
+        typeof payload.email === 'string' &&
+        typeof payload.status === 'string' && ['active', 'suspended'].includes(payload.status)
+      );
+    case 'students':
+      return Boolean(
+        typeof payload.admissionNumber === 'string' && payload.admissionNumber.length >= 1 &&
+        typeof payload.firstName === 'string' && payload.firstName.length >= 1 &&
+        typeof payload.surname === 'string' && payload.surname.length >= 1 &&
+        typeof payload.classGrade === 'string' && payload.classGrade.length >= 1 &&
+        typeof payload.status === 'string' && ['active', 'suspended', 'graduated'].includes(payload.status)
+      );
+    case 'classes':
+      return Boolean(typeof payload.name === 'string' && payload.name.length >= 1 && typeof payload.code === 'string' && payload.code.length >= 1 && typeof payload.academicSession === 'string');
+    case 'subjects':
+      return Boolean(typeof payload.name === 'string' && payload.name.length >= 1 && typeof payload.code === 'string' && payload.code.length >= 1 && typeof payload.department === 'string');
+    case 'settings':
+      return Boolean(typeof payload.schoolName === 'string' && payload.schoolName.length >= 1 && typeof payload.academicSession === 'string' && typeof payload.currentTerm === 'string');
+    case 'examinations':
+      return Boolean(typeof payload.title === 'string' && payload.title.length >= 1 && typeof payload.subjectName === 'string' && typeof payload.classGrade === 'string' && typeof payload.teacherId === 'string' && typeof payload.status === 'string' && ['draft', 'published', 'archived'].includes(payload.status));
+    case 'submissions':
+      return Boolean(typeof payload.examId === 'string' && typeof payload.studentName === 'string' && typeof payload.admissionNumber === 'string' && typeof payload.score === 'number' && typeof payload.totalQuestions === 'number' && payload.totalQuestions >= 1 && typeof payload.percentage === 'number' && typeof payload.submittedAt === 'string');
+    case 'lesson_notes':
+      return Boolean(typeof payload.teacherId === 'string' && typeof payload.subjectName === 'string' && typeof payload.classGrade === 'string' && typeof payload.topic === 'string');
+    case 'attendance_records':
+      return Boolean(typeof payload.date === 'string' && payload.date.length >= 4 && typeof payload.classGrade === 'string' && typeof payload.academicSession === 'string' && typeof payload.term === 'string' && typeof payload.markedBy === 'string' && payload.entries && typeof payload.entries === 'object');
+    case 'class_timetables':
+      return Boolean(typeof payload.classGrade === 'string' && typeof payload.academicSession === 'string' && typeof payload.term === 'string' && Array.isArray(payload.slots));
+    case 'fee_records':
+      return Boolean(typeof payload.studentId === 'string' && typeof payload.studentName === 'string' && typeof payload.admissionNumber === 'string' && typeof payload.academicSession === 'string' && typeof payload.term === 'string' && typeof payload.totalBilled === 'number' && typeof payload.amountPaid === 'number' && typeof payload.balance === 'number' && typeof payload.status === 'string' && ['paid', 'partial', 'unpaid', 'waived'].includes(payload.status));
+    default:
+      return true;
+  }
+}
+
+async function mirrorCollectionDiffBetweenDatabases(
+  col: PortalEntityCollection,
+  fsItems: Array<Record<string, unknown>>,
+  sqlItems: Array<Record<string, unknown>>,
+  options?: {
+    force?: boolean;
+    localLookup?: Map<string, Record<string, unknown>>;
+    deletionField?: DeletionField;
+  }
+): Promise<{ pushedToSql: number; pushedToFirestore: number }> {
+  const result = { pushedToSql: 0, pushedToFirestore: 0 };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return result;
+
+  const lockKey = `col:${col}`;
+  if (mirrorDiffInFlight.has(lockKey)) return result;
+  const now = Date.now();
+  const lastAt = mirrorDiffLastRunAt.get(lockKey) || 0;
+  if (!options?.force && now - lastAt < 15_000) return result;
+
+  mirrorDiffInFlight.add(lockKey);
+  mirrorDiffLastRunAt.set(lockKey, now);
+
+  try {
+    const fsCol = FIRESTORE_COLLECTION_BY_SQL[col];
+    const fsById = new Map<string, Record<string, unknown>>();
+    fsItems.forEach(item => {
+      const id = col === 'settings' ? 'school' : String(item?.id || '').trim();
+      if (id) fsById.set(id, { ...item, id });
+    });
+
+    const sqlById = new Map<string, Record<string, unknown>>();
+    sqlItems.forEach(item => {
+      const id = col === 'settings' ? 'school' : String(item?.id || '').trim();
+      if (id) sqlById.set(id, { ...item, id });
+    });
+
+    const missingOrNewerInSql: Array<{ id: string } & Record<string, unknown>> = [];
+    const missingOrNewerInFs: Array<{ id: string; data: Record<string, unknown> }> = [];
+
+    fsById.forEach((fsItem, id) => {
+      const sqlItem = sqlById.get(id);
+      if (!sqlItem || getEntityTimestampMs(fsItem) > getEntityTimestampMs(sqlItem) + 500) {
+        missingOrNewerInSql.push({ ...fsItem, id } as { id: string } & Record<string, unknown>);
+      }
+    });
+
+    sqlById.forEach((sqlItem, id) => {
+      const fsItem = fsById.get(id);
+      if (!fsItem || getEntityTimestampMs(sqlItem) > getEntityTimestampMs(fsItem) + 500) {
+        const mergedWithSecrets: Record<string, unknown> = { ...sqlItem };
+        if (col === 'admins' || col === 'staff' || col === 'students') {
+          const localMatch = options?.localLookup?.get(id);
+          const fsMatch = fsItem;
+          (['passcode', 'password', 'parentPin'] as const).forEach(secKey => {
+            if (typeof mergedWithSecrets[secKey] !== 'string' || !String(mergedWithSecrets[secKey]).trim()) {
+              const candidate =
+                (typeof localMatch?.[secKey] === 'string' && String(localMatch[secKey]).trim()) ||
+                (typeof fsMatch?.[secKey] === 'string' && String(fsMatch[secKey]).trim()) ||
+                '';
+              if (candidate) {
+                mergedWithSecrets[secKey] = candidate;
+              }
+            }
+          });
+        }
+        const safePayload = toFirestoreSafeEntityPayload(fsCol, mergedWithSecrets, { omitEmptySecrets: true });
+        if (isValidFirestoreDocId(id) && isValidForFirestoreRules(fsCol, safePayload)) {
+          missingOrNewerInFs.push({ id, data: safePayload });
+        }
+      }
+    });
+
+    // 1. Firestore -> Cloud SQL
+    const sessionRole = getPortalSessionRoleFromClient();
+    const actorId = getPortalSessionTokenPayload()?.actorId;
+    const sqlPushItems =
+      sessionRole === 'student'
+        ? col === 'submissions' && actorId
+          ? missingOrNewerInSql.filter(i => i.studentId === actorId)
+          : []
+        : canCurrentSessionWriteOrgCloudSql()
+        ? missingOrNewerInSql
+        : [];
+
+    if (sqlPushItems.length > 0) {
+      for (let i = 0; i < sqlPushItems.length; i += 150) {
+        const chunk = sqlPushItems.slice(i, i + 150);
+        const ok = await savePortalEntitiesToCloudSql(col, chunk, getFirebaseIdToken).catch(() => false);
+        if (ok) result.pushedToSql += chunk.length;
+      }
+    }
+
+    // 2. Cloud SQL -> Firestore
+    if (missingOrNewerInFs.length > 0 && canCurrentSessionWriteOrgFirestore() && !isFirestoreQuotaExhausted()) {
+      const committedIds: string[] = [];
+      for (let i = 0; i < missingOrNewerInFs.length; i += 250) {
+        const chunk = missingOrNewerInFs.slice(i, i + 250);
+        try {
+          const batch = writeBatch(db);
+          chunk.forEach(({ id, data }) => {
+            batch.set(doc(db, fsCol, id), data, { merge: true });
+          });
+          await batch.commit();
+          committedIds.push(...chunk.map(c => c.id));
+        } catch (batchErr) {
+          if (reportFirestoreQuotaIfNeeded(batchErr)) break;
+          for (const entry of chunk) {
+            try {
+              await setDoc(doc(db, fsCol, entry.id), entry.data, { merge: true });
+              committedIds.push(entry.id);
+            } catch (docErr) {
+              if (reportFirestoreQuotaIfNeeded(docErr)) break;
+            }
+          }
+        }
+      }
+      result.pushedToFirestore = committedIds.length;
+      if (committedIds.length > 0 && options?.deletionField && !isFirestoreQuotaExhausted()) {
+        void clearCloudDeletionsBatch(options.deletionField, committedIds).catch(() => {});
+      }
+    }
+  } finally {
+    mirrorDiffInFlight.delete(lockKey);
+  }
+
+  return result;
+}
+
+async function mirrorCaRecordsDiffBetweenDatabases(
+  fsRecords: StudentAssessmentRecord[],
+  sqlRecords: StudentAssessmentRecord[],
+  force = false
+): Promise<{ pushedToSql: number; pushedToFirestore: number }> {
+  const result = { pushedToSql: 0, pushedToFirestore: 0 };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return result;
+
+  const lockKey = 'caRecords';
+  if (mirrorDiffInFlight.has(lockKey)) return result;
+  const now = Date.now();
+  const lastAt = mirrorDiffLastRunAt.get(lockKey) || 0;
+  if (!force && now - lastAt < 15_000) return result;
+
+  mirrorDiffInFlight.add(lockKey);
+  mirrorDiffLastRunAt.set(lockKey, now);
+
+  try {
+    const fsMap = new Map<string, StudentAssessmentRecord>();
+    fsRecords.forEach(r => { if (r?.id) fsMap.set(r.id, r); });
+    const sqlMap = new Map<string, StudentAssessmentRecord>();
+    sqlRecords.forEach(r => { if (r?.id) sqlMap.set(r.id, r); });
+
+    const missingInSql: StudentAssessmentRecord[] = [];
+    const missingInFs: StudentAssessmentRecord[] = [];
+
+    fsMap.forEach((fsRec, id) => {
+      const sqlRec = sqlMap.get(id);
+      if (!sqlRec || getEntityTimestampMs(fsRec as unknown as Record<string, unknown>) > getEntityTimestampMs(sqlRec as unknown as Record<string, unknown>) + 500) {
+        missingInSql.push(fsRec);
+      }
+    });
+
+    sqlMap.forEach((sqlRec, id) => {
+      const fsRec = fsMap.get(id);
+      if (!fsRec || getEntityTimestampMs(sqlRec as unknown as Record<string, unknown>) > getEntityTimestampMs(fsRec as unknown as Record<string, unknown>) + 500) {
+        missingInFs.push(normalizeCleanCaRecord(sqlRec));
+      }
+    });
+
+    const role = getPortalSessionRoleFromClient();
+    const actorId = getPortalSessionTokenPayload()?.actorId;
+    const sqlPush =
+      role === 'student'
+        ? missingInSql.filter(r => r.studentId === actorId && Boolean(r.isAutoSynced) && !r.manualScoreEdit)
+        : canCurrentSessionWriteOrgCloudSql()
+        ? missingInSql
+        : [];
+
+    if (sqlPush.length > 0) {
+      for (let i = 0; i < sqlPush.length; i += 150) {
+        const chunk = sqlPush.slice(i, i + 150);
+        const saved = await saveCaRecordsToCloudSql(chunk, getFirebaseIdToken).catch(() => null);
+        if (saved && saved.length > 0) result.pushedToSql += saved.length;
+      }
+    }
+
+    if (missingInFs.length > 0 && canCurrentSessionWriteOrgFirestore() && !isFirestoreQuotaExhausted()) {
+      for (let i = 0; i < missingInFs.length; i += 250) {
+        const chunk = missingInFs.slice(i, i + 250);
+        try {
+          const batch = writeBatch(db);
+          chunk.forEach(rec => {
+            if (!isValidFirestoreDocId(rec.id)) return;
+            batch.set(doc(db, 'caRecords', rec.id), toFirestoreCaRecordPayload(rec, caLegacyRuleSchemaOnly), { merge: true });
+          });
+          await batch.commit();
+          result.pushedToFirestore += chunk.length;
+        } catch (err) {
+          if (reportFirestoreQuotaIfNeeded(err)) break;
+          if (!caLegacyRuleSchemaOnly && isPermissionDeniedError(err) && chunk.some(hasExtendedCaRuleFields)) {
+            try {
+              const compatBatch = writeBatch(db);
+              chunk.forEach(rec => {
+                if (!isValidFirestoreDocId(rec.id)) return;
+                compatBatch.set(doc(db, 'caRecords', rec.id), toFirestoreCaRecordPayload(rec, true), { merge: true });
+              });
+              await compatBatch.commit();
+              caLegacyRuleSchemaOnly = true;
+              result.pushedToFirestore += chunk.length;
+              continue;
+            } catch (compatErr) {
+              if (reportFirestoreQuotaIfNeeded(compatErr)) break;
+            }
+          }
+          for (const rec of chunk) {
+            if (!isValidFirestoreDocId(rec.id)) continue;
+            try {
+              await setDoc(doc(db, 'caRecords', rec.id), toFirestoreCaRecordPayload(rec, caLegacyRuleSchemaOnly), { merge: true });
+              result.pushedToFirestore += 1;
+            } catch (docErr) {
+              if (reportFirestoreQuotaIfNeeded(docErr)) break;
+            }
+          }
+        }
+      }
+    }
+  } finally {
+    mirrorDiffInFlight.delete(lockKey);
+  }
+
+  return result;
+}
+
+async function mirrorTermReportsDiffBetweenDatabases(
+  fsReports: StudentTermReportData[],
+  sqlReports: StudentTermReportData[],
+  force = false
+): Promise<{ pushedToSql: number; pushedToFirestore: number }> {
+  const result = { pushedToSql: 0, pushedToFirestore: 0 };
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return result;
+
+  const lockKey = 'termReports';
+  if (mirrorDiffInFlight.has(lockKey)) return result;
+  const now = Date.now();
+  const lastAt = mirrorDiffLastRunAt.get(lockKey) || 0;
+  if (!force && now - lastAt < 15_000) return result;
+
+  mirrorDiffInFlight.add(lockKey);
+  mirrorDiffLastRunAt.set(lockKey, now);
+
+  try {
+    const fsMap = new Map<string, StudentTermReportData>();
+    fsReports.forEach(r => { if (r?.id) fsMap.set(r.id, r); });
+    const sqlMap = new Map<string, StudentTermReportData>();
+    sqlReports.forEach(r => { if (r?.id) sqlMap.set(r.id, r); });
+
+    const missingInSql: StudentTermReportData[] = [];
+    const missingInFs: StudentTermReportData[] = [];
+
+    fsMap.forEach((fsRep, id) => {
+      const sqlRep = sqlMap.get(id);
+      if (!sqlRep || getEntityTimestampMs(fsRep as unknown as Record<string, unknown>) > getEntityTimestampMs(sqlRep as unknown as Record<string, unknown>) + 500) {
+        missingInSql.push(fsRep);
+      }
+    });
+
+    sqlMap.forEach((sqlRep, id) => {
+      const fsRep = fsMap.get(id);
+      if (!fsRep || getEntityTimestampMs(sqlRep as unknown as Record<string, unknown>) > getEntityTimestampMs(fsRep as unknown as Record<string, unknown>) + 500) {
+        missingInFs.push(sqlRep);
+      }
+    });
+
+    if (missingInSql.length > 0 && canCurrentSessionWriteOrgCloudSql()) {
+      for (let i = 0; i < missingInSql.length; i += 150) {
+        const chunk = missingInSql.slice(i, i + 150);
+        const ok = await saveTermReportsToCloudSql(chunk, getFirebaseIdToken).catch(() => false);
+        if (ok) result.pushedToSql += chunk.length;
+      }
+    }
+
+    if (missingInFs.length > 0 && canCurrentSessionWriteOrgFirestore() && !isFirestoreQuotaExhausted()) {
+      for (let i = 0; i < missingInFs.length; i += 250) {
+        const chunk = missingInFs.slice(i, i + 250);
+        try {
+          const batch = writeBatch(db);
+          chunk.forEach(rep => {
+            if (!isValidFirestoreDocId(rep.id)) return;
+            const payload = toFirestoreSafeEntityPayload('termReports', rep as unknown as Record<string, unknown>, { omitEmptySecrets: false });
+            batch.set(doc(db, 'termReports', rep.id), payload, { merge: true });
+          });
+          await batch.commit();
+          result.pushedToFirestore += chunk.length;
+        } catch (err) {
+          if (reportFirestoreQuotaIfNeeded(err)) break;
+          for (const rep of chunk) {
+            if (!isValidFirestoreDocId(rep.id)) continue;
+            try {
+              const payload = toFirestoreSafeEntityPayload('termReports', rep as unknown as Record<string, unknown>, { omitEmptySecrets: false });
+              await setDoc(doc(db, 'termReports', rep.id), payload, { merge: true });
+              result.pushedToFirestore += 1;
+            } catch (docErr) {
+              if (reportFirestoreQuotaIfNeeded(docErr)) break;
+            }
+          }
+        }
+      }
+    }
+  } finally {
+    mirrorDiffInFlight.delete(lockKey);
+  }
+
+  return result;
 }
 
 export enum OperationType {
@@ -710,13 +1295,15 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
       fetchPortalEntitiesFromCloudSql<AdminUser>('admins', getFirebaseIdToken).catch(() => null)
     ]);
 
+    const localBefore = readLocalAdminsList();
     // Always seed from local cache first so locally cached passcode hashes are preserved
-    readLocalAdminsList().forEach(a => {
+    localBefore.forEach(a => {
       if (!deleted.has(a.id) && !pendingAdminDeletes.has(a.id)) {
         mergedMap.set(a.id, a);
       }
     });
 
+    const fsRaw: AdminUser[] = [];
     if (Array.isArray(sqlAdmins)) {
       sqlAdmins.forEach(sa => {
         if (!sa?.id || deleted.has(sa.id) || pendingAdminDeletes.has(sa.id)) return;
@@ -728,6 +1315,7 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
       snapshot.forEach(docSnap => {
         if (deleted.has(docSnap.id) || pendingAdminDeletes.has(docSnap.id)) return;
         const fAdmin = { id: docSnap.id, ...docSnap.data() } as AdminUser;
+        fsRaw.push(fAdmin);
         mergedMap.set(fAdmin.id, pickNewerAdmin(mergedMap.get(fAdmin.id), fAdmin));
       });
     }
@@ -746,6 +1334,16 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
       if (snapshot && !snapshot.metadata.fromCache && !isFirestoreQuotaExhausted()) {
         setDoc(doc(db, 'admins', mainAdmin.id), sanitizeFirestoreData(mainAdmin), { merge: true }).catch(() => {});
       }
+    }
+
+    if (snapshot && !snapshot.metadata.fromCache && Array.isArray(sqlAdmins)) {
+      const localLookup = new Map(localBefore.map(a => [a.id, a as unknown as Record<string, unknown>]));
+      void mirrorCollectionDiffBetweenDatabases(
+        'admins',
+        fsRaw as unknown as Array<Record<string, unknown>>,
+        sqlAdmins as unknown as Array<Record<string, unknown>>,
+        { force: forceServer, localLookup, deletionField: 'deletedAdminIds' }
+      ).catch(() => {});
     }
   } catch (error) {
     console.warn('Firestore fetchAdmins notice (using cache):', error);
@@ -800,8 +1398,12 @@ export async function saveAdmin(admin: AdminUser): Promise<AdminUser> {
     delete (baseRecord as Partial<AdminUser>).passcode;
   }
   const dataToSave = sanitizeFirestoreData<AdminUser>(baseRecord);
+  const fsPayload = toFirestoreSafeEntityPayload('admins', dataToSave as unknown as Record<string, unknown>, {
+    omitEmptySecrets: true
+  });
 
   pendingAdminSaves.set(adminId, dataToSave);
+  stageEntityForFirestoreSync('admins', adminId, fsPayload);
 
   try {
     const list = readLocalAdminsList().filter(
@@ -820,9 +1422,10 @@ export async function saveAdmin(admin: AdminUser): Promise<AdminUser> {
   ).catch(() => false);
 
   const writePromise = Promise.all([
-    setDoc(doc(db, 'admins', adminId), dataToSave, { merge: true }),
+    setDoc(doc(db, 'admins', adminId), fsPayload, { merge: true }),
     clearCloudDeletion('deletedAdminIds', adminId)
   ]).then(() => {
+    clearEntityFromFirestoreOutbox('admins', adminId, dataToSave.updatedAt);
     const curr = pendingAdminSaves.get(adminId);
     if (curr && curr.updatedAt === dataToSave.updatedAt) {
       pendingAdminSaves.delete(adminId);
@@ -850,6 +1453,7 @@ export async function deleteAdmin(adminId: string): Promise<void> {
   pendingAdminSaves.delete(adminId);
   pendingAdminDeletes.add(adminId);
   addTombstone(DELETED_ADMINS_KEY, adminId);
+  stageEntityDeleteForFirestoreSync('admins', [adminId]);
 
   try {
     writeLocalAdminsList(readLocalAdminsList().filter(a => a.id !== adminId));
@@ -858,16 +1462,23 @@ export async function deleteAdmin(adminId: string): Promise<void> {
   invalidateCollectionCache('admins');
   broadcastEntitySync('adminsUpdated', 'ADMINS_UPDATED', { adminId, deleted: true });
 
-  void deletePortalEntityInCloudSql('admins', adminId, getFirebaseIdToken).catch(() => false);
+  const sqlPromise = deletePortalEntityInCloudSql('admins', adminId, getFirebaseIdToken).catch(() => false);
 
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'admins', adminId)),
     recordCloudDeletion('deletedAdminIds', [adminId])
-  ]).finally(() => {
-    pendingAdminDeletes.delete(adminId);
-  });
+  ])
+    .then(() => {
+      clearEntityDeleteFromFirestoreOutbox('admins', [adminId]);
+    })
+    .finally(() => {
+      pendingAdminDeletes.delete(adminId);
+    });
 
-  await commitFirestoreFast(delPromise, OperationType.DELETE, `admins/${adminId}`);
+  await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(delPromise, OperationType.DELETE, `admins/${adminId}`)
+  ]);
 }
 
 export function subscribeAdmins(callback: (admins: AdminUser[]) => void): () => void {
@@ -1327,6 +1938,483 @@ function writeDirtyCaRecordsStorage(mapObj: Record<string, StudentAssessmentReco
     });
   } catch {}
 })();
+
+// =========================================================================
+// Persistent Dual-Database Outbox & Bidirectional Reconciler (Cloud SQL <-> Firestore)
+// =========================================================================
+const DIRTY_ENTITIES_OUTBOX_KEY = 'hwhs_dual_sync_outbox_v1';
+
+interface PersistentEntityOutbox {
+  writes: Record<string, Record<string, Record<string, unknown>>>;
+  deletes: Record<string, string[]>;
+}
+
+const DELETION_FIELD_BY_COLLECTION: Partial<Record<PortalEntityCollection, DeletionField>> = {
+  admins: 'deletedAdminIds',
+  staff: 'deletedStaffIds',
+  students: 'deletedStudentIds',
+  classes: 'deletedClassIds',
+  subjects: 'deletedSubjectIds',
+  examinations: 'deletedExamIds',
+  submissions: 'deletedSubmissionIds',
+  lesson_notes: 'deletedLessonNoteIds'
+};
+
+function readPersistentEntityOutbox(): PersistentEntityOutbox {
+  try {
+    const raw = localStorage.getItem(DIRTY_ENTITIES_OUTBOX_KEY);
+    if (!raw) return { writes: {}, deletes: {} };
+    const parsed = JSON.parse(raw) as Partial<PersistentEntityOutbox>;
+    return {
+      writes: parsed?.writes && typeof parsed.writes === 'object' ? parsed.writes : {},
+      deletes: parsed?.deletes && typeof parsed.deletes === 'object' ? parsed.deletes : {}
+    };
+  } catch {
+    return { writes: {}, deletes: {} };
+  }
+}
+
+function writePersistentEntityOutbox(outbox: PersistentEntityOutbox): void {
+  try {
+    const hasWrites = Object.values(outbox.writes).some(bucket => bucket && Object.keys(bucket).length > 0);
+    const hasDeletes = Object.values(outbox.deletes).some(arr => Array.isArray(arr) && arr.length > 0);
+    if (!hasWrites && !hasDeletes) {
+      localStorage.removeItem(DIRTY_ENTITIES_OUTBOX_KEY);
+      void idbSet(DIRTY_ENTITIES_OUTBOX_KEY, { writes: {}, deletes: {} });
+    } else {
+      safeLocalStorageSet(DIRTY_ENTITIES_OUTBOX_KEY, JSON.stringify(outbox), 'critical');
+      void idbSet(DIRTY_ENTITIES_OUTBOX_KEY, outbox);
+    }
+  } catch {}
+}
+
+function stageEntityForFirestoreSync(
+  col: PortalEntityCollection,
+  id: string,
+  payload: Record<string, unknown>
+): void {
+  if (!id) return;
+  const outbox = readPersistentEntityOutbox();
+  if (!outbox.writes[col]) outbox.writes[col] = {};
+  outbox.writes[col][id] = payload;
+  if (Array.isArray(outbox.deletes[col])) {
+    outbox.deletes[col] = outbox.deletes[col].filter(d => d !== id);
+    if (outbox.deletes[col].length === 0) delete outbox.deletes[col];
+  }
+  writePersistentEntityOutbox(outbox);
+}
+
+function clearEntityFromFirestoreOutbox(
+  col: PortalEntityCollection,
+  id: string,
+  expectedUpdatedAt?: string
+): void {
+  if (!id) return;
+  const outbox = readPersistentEntityOutbox();
+  const bucket = outbox.writes[col];
+  if (!bucket || !bucket[id]) return;
+  if (
+    expectedUpdatedAt &&
+    typeof bucket[id].updatedAt === 'string' &&
+    bucket[id].updatedAt !== expectedUpdatedAt
+  ) {
+    return;
+  }
+  delete bucket[id];
+  if (Object.keys(bucket).length === 0) delete outbox.writes[col];
+  writePersistentEntityOutbox(outbox);
+}
+
+function stageEntityDeleteForFirestoreSync(col: PortalEntityCollection, ids: string[]): void {
+  if (!ids || ids.length === 0) return;
+  const outbox = readPersistentEntityOutbox();
+  const bucket = outbox.writes[col];
+  if (bucket) {
+    ids.forEach(id => { delete bucket[id]; });
+    if (Object.keys(bucket).length === 0) delete outbox.writes[col];
+  }
+  const existingDeletes = new Set(Array.isArray(outbox.deletes[col]) ? outbox.deletes[col] : []);
+  ids.forEach(id => { if (id) existingDeletes.add(id); });
+  outbox.deletes[col] = Array.from(existingDeletes);
+  writePersistentEntityOutbox(outbox);
+}
+
+function clearEntityDeleteFromFirestoreOutbox(col: PortalEntityCollection, ids: string[]): void {
+  if (!ids || ids.length === 0) return;
+  const idSet = new Set(ids);
+  const outbox = readPersistentEntityOutbox();
+  const list = outbox.deletes[col];
+  if (!Array.isArray(list)) return;
+  const remaining = list.filter(id => !idSet.has(id));
+  if (remaining.length === 0) delete outbox.deletes[col];
+  else outbox.deletes[col] = remaining;
+  writePersistentEntityOutbox(outbox);
+}
+
+function applyOutboxWritesIntoPendingMaps(outbox: PersistentEntityOutbox): void {
+  const applyBucket = <T extends { id?: string }>(
+    col: PortalEntityCollection,
+    targetMap: Map<string, T>,
+    deletedSet: Set<string>
+  ) => {
+    const bucket = outbox.writes[col];
+    if (!bucket) return;
+    Object.entries(bucket).forEach(([id, raw]) => {
+      if (raw && id && !deletedSet.has(id)) {
+        const existing = targetMap.get(id) as unknown as Record<string, unknown> | undefined;
+        if (!existing || getEntityTimestampMs(raw) >= getEntityTimestampMs(existing)) {
+          targetMap.set(id, { ...raw, id } as unknown as T);
+        }
+      }
+    });
+  };
+
+  applyBucket<AdminUser>('admins', pendingAdminSaves, getTombstoneSet(DELETED_ADMINS_KEY));
+  applyBucket<StaffMember>('staff', pendingStaffSaves, getTombstoneSet(DELETED_STAFF_KEY));
+  applyBucket<Student>('students', pendingStudentSaves, getTombstoneSet(DELETED_STUDENTS_KEY));
+  applyBucket<SchoolClass>('classes', pendingClassSaves, getTombstoneSet(DELETED_CLASSES_KEY));
+  applyBucket<Subject>('subjects', pendingSubjectSaves, getTombstoneSet(DELETED_SUBJECTS_KEY));
+  applyBucket<Examination>('examinations', pendingExamSaves, getDeletedExamIds());
+  applyBucket<Submission>('submissions', pendingSubmissionSaves, getTombstoneSet(DELETED_SUBMISSIONS_KEY));
+  applyBucket<LessonNote>('lesson_notes', pendingLessonNoteSaves, getTombstoneSet(DELETED_LESSON_NOTES_KEY));
+
+  const settingsBucket = outbox.writes.settings;
+  if (settingsBucket?.school) {
+    const rawSettings = settingsBucket.school as unknown as SchoolSettings;
+    if (!pendingSchoolSettingsSave || getEntityTimestampMs(rawSettings as unknown as Record<string, unknown>) >= getEntityTimestampMs(pendingSchoolSettingsSave as unknown as Record<string, unknown>)) {
+      pendingSchoolSettingsSave = rawSettings;
+    }
+  }
+}
+
+(function hydratePersistentEntityOutbox() {
+  try {
+    applyOutboxWritesIntoPendingMaps(readPersistentEntityOutbox());
+    if (typeof window !== 'undefined') {
+      void (async () => {
+        try {
+          const idbOutbox = await idbGet<PersistentEntityOutbox>(DIRTY_ENTITIES_OUTBOX_KEY);
+          if (idbOutbox && typeof idbOutbox === 'object') {
+            applyOutboxWritesIntoPendingMaps({
+              writes: idbOutbox.writes || {},
+              deletes: idbOutbox.deletes || {}
+            });
+          }
+        } catch {}
+      })();
+    }
+  } catch {}
+})();
+
+export function hasPendingDualSyncOutbox(): boolean {
+  if (pendingCaRecordSaves.size > 0 || pendingTermReportSaves.size > 0) return true;
+  const outbox = readPersistentEntityOutbox();
+  const hasWrites = Object.values(outbox.writes).some(b => b && Object.keys(b).length > 0);
+  const hasDeletes = Object.values(outbox.deletes).some(d => Array.isArray(d) && d.length > 0);
+  return hasWrites || hasDeletes;
+}
+
+export function getPendingDualSyncCount(): number {
+  const outbox = readPersistentEntityOutbox();
+  let count = pendingCaRecordSaves.size + pendingTermReportSaves.size;
+  Object.values(outbox.writes).forEach(b => { if (b) count += Object.keys(b).length; });
+  Object.values(outbox.deletes).forEach(d => { if (Array.isArray(d)) count += d.length; });
+  return count;
+}
+
+let inFlightEntityOutboxFlush: Promise<{ flushed: number; remaining: number; firestoreQuotaBlocked: boolean }> | null = null;
+
+export async function flushDirtyPortalEntitiesToFirestore(): Promise<{
+  flushed: number;
+  remaining: number;
+  firestoreQuotaBlocked: boolean;
+}> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { flushed: 0, remaining: getPendingDualSyncCount(), firestoreQuotaBlocked: isFirestoreQuotaExhausted() };
+  }
+  if (isFirestoreQuotaExhausted()) {
+    return { flushed: 0, remaining: getPendingDualSyncCount(), firestoreQuotaBlocked: true };
+  }
+  if (!canCurrentSessionWriteOrgFirestore()) {
+    return { flushed: 0, remaining: getPendingDualSyncCount(), firestoreQuotaBlocked: false };
+  }
+  if (inFlightEntityOutboxFlush) return inFlightEntityOutboxFlush;
+
+  inFlightEntityOutboxFlush = (async () => {
+    let flushed = 0;
+    try {
+      const outbox = readPersistentEntityOutbox();
+      const orderedCollections: PortalEntityCollection[] = [
+        'settings', 'classes', 'subjects', 'admins', 'staff', 'students',
+        'examinations', 'lesson_notes', 'submissions',
+        'attendance_records', 'class_timetables', 'fee_records'
+      ];
+
+      for (const col of orderedCollections) {
+        if (isFirestoreQuotaExhausted()) break;
+        const fsCol = FIRESTORE_COLLECTION_BY_SQL[col];
+        const delField = DELETION_FIELD_BY_COLLECTION[col];
+
+        // Flush pending deletes first
+        const delIds = Array.isArray(outbox.deletes[col]) ? [...outbox.deletes[col]] : [];
+        if (delIds.length > 0) {
+          const clearedIds: string[] = [];
+          for (const id of delIds) {
+            if (isFirestoreQuotaExhausted()) break;
+            if (!isValidFirestoreDocId(id)) {
+              clearedIds.push(id);
+              continue;
+            }
+            try {
+              await deleteDoc(doc(db, fsCol, id));
+              if (col === 'examinations') {
+                await deleteExamQuestionsSubcollection(id);
+              }
+              clearedIds.push(id);
+              flushed += 1;
+            } catch (err) {
+              if (reportFirestoreQuotaIfNeeded(err)) break;
+            }
+          }
+          if (clearedIds.length > 0) {
+            if (delField && !isFirestoreQuotaExhausted()) {
+              await recordCloudDeletion(delField, clearedIds).catch(() => {});
+            }
+            clearEntityDeleteFromFirestoreOutbox(col, clearedIds);
+          }
+        }
+
+        // Flush pending writes
+        const bucket = outbox.writes[col];
+        if (!bucket || Object.keys(bucket).length === 0) continue;
+        const entries = Object.entries(bucket);
+        const committedIds: Array<{ id: string; updatedAt?: string }> = [];
+
+        for (const [id, raw] of entries) {
+          if (isFirestoreQuotaExhausted()) break;
+          if (!isValidFirestoreDocId(id)) {
+            clearEntityFromFirestoreOutbox(col, id);
+            continue;
+          }
+          const payload = toFirestoreSafeEntityPayload(fsCol, raw, { omitEmptySecrets: true });
+          if (!isValidForFirestoreRules(fsCol, payload)) {
+            clearEntityFromFirestoreOutbox(col, id);
+            continue;
+          }
+          try {
+            await setDoc(doc(db, fsCol, id), payload, { merge: true });
+            committedIds.push({ id, updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined });
+            flushed += 1;
+          } catch (err) {
+            if (reportFirestoreQuotaIfNeeded(err)) break;
+          }
+        }
+
+        committedIds.forEach(({ id, updatedAt }) => {
+          clearEntityFromFirestoreOutbox(col, id, updatedAt);
+        });
+        if (committedIds.length > 0 && delField && !isFirestoreQuotaExhausted()) {
+          await clearCloudDeletionsBatch(delField, committedIds.map(c => c.id)).catch(() => {});
+        }
+      }
+
+      if (!isFirestoreQuotaExhausted() && pendingCaRecordSaves.size > 0) {
+        const caRes = await flushDirtyCaRecords().catch(() => ({ flushed: 0, remaining: pendingCaRecordSaves.size, syncedToCloud: false }));
+        flushed += caRes.flushed;
+      }
+      if (!isFirestoreQuotaExhausted() && pendingTermReportSaves.size > 0) {
+        const repRes = await flushDirtyTermReports().catch(() => ({ flushed: 0, remaining: pendingTermReportSaves.size, syncedToCloud: false }));
+        flushed += repRes.flushed;
+      }
+
+      return {
+        flushed,
+        remaining: getPendingDualSyncCount(),
+        firestoreQuotaBlocked: isFirestoreQuotaExhausted()
+      };
+    } finally {
+      inFlightEntityOutboxFlush = null;
+    }
+  })();
+
+  return inFlightEntityOutboxFlush;
+}
+
+export interface DualDatabaseSyncResult {
+  syncedToSql: number;
+  syncedToFirestore: number;
+  queuedForFirestore: number;
+  firestoreQuotaBlocked: boolean;
+  sqlAvailable: boolean;
+}
+
+let inFlightFullDualSync: Promise<DualDatabaseSyncResult> | null = null;
+
+/**
+ * Reconciles every institutional collection bidirectionally between Cloud SQL (PostgreSQL) and Firebase Firestore.
+ * Safe under Firestore daily quota limits: never loses writes when Firestore is exhausted, never overwrites
+ * stored hashed passwords/passcodes, and always converges both databases when both are reachable.
+ */
+export async function syncCloudSqlAndFirestore(force = false): Promise<DualDatabaseSyncResult> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      syncedToSql: 0,
+      syncedToFirestore: 0,
+      queuedForFirestore: getPendingDualSyncCount(),
+      firestoreQuotaBlocked: isFirestoreQuotaExhausted(),
+      sqlAvailable: false
+    };
+  }
+  if (inFlightFullDualSync && !force) return inFlightFullDualSync;
+
+  inFlightFullDualSync = (async (): Promise<DualDatabaseSyncResult> => {
+    let syncedToSql = 0;
+    let syncedToFirestore = 0;
+    const sqlAvailable = await hasCloudSqlPortalSession(getFirebaseIdToken).catch(() => false);
+
+    // 1. Push any local snapshot diffs into Cloud SQL first (and clear dirty outboxes into SQL)
+    if (sqlAvailable && canCurrentSessionWriteOrgCloudSql()) {
+      await syncDeviceSnapshotToCloudSql(undefined, force).catch(() => {});
+    }
+
+    // 2. If forced and currently blocked locally, test whether Firestore quota has reset (e.g. past midnight PT)
+    if (force && isFirestoreQuotaExhausted()) {
+      await testConnection(true).catch(() => false);
+    }
+
+    // 3. Flush durable entity, CA, and TermReport outboxes to Firestore when writable
+    if (!isFirestoreQuotaExhausted() && canCurrentSessionWriteOrgFirestore()) {
+      const flushRes = await flushDirtyPortalEntitiesToFirestore().catch(() => ({
+        flushed: 0,
+        remaining: getPendingDualSyncCount(),
+        firestoreQuotaBlocked: isFirestoreQuotaExhausted()
+      }));
+      syncedToFirestore += flushRes.flushed;
+    }
+
+    // 4. Reconcile entity collections + CA records + Term Reports symmetrically between Cloud SQL and Firestore
+    if (sqlAvailable && !isFirestoreQuotaExhausted() && canCurrentSessionWriteOrgFirestore()) {
+      const reconcileCollection = async (
+        col: PortalEntityCollection,
+        localLookup?: Map<string, Record<string, unknown>>
+      ) => {
+        if (isFirestoreQuotaExhausted()) return;
+        const fsCol = FIRESTORE_COLLECTION_BY_SQL[col];
+        const deletionField = DELETION_FIELD_BY_COLLECTION[col];
+
+        const [sqlItems, fsItems] = await Promise.all([
+          fetchPortalEntitiesFromCloudSql<Record<string, unknown>>(col, getFirebaseIdToken).catch(() => null),
+          col === 'settings'
+            ? getDocServerWithFallback(doc(db, 'settings', 'school'), 3500)
+                .then(snap => (snap.exists() ? [{ id: 'school', ...(snap.data() as Record<string, unknown>) }] : []))
+                .catch(err => {
+                  reportFirestoreQuotaIfNeeded(err);
+                  return null;
+                })
+            : fetchCollectionAuthoritative(fsCol, force)
+                .then(snap => {
+                  const arr: Array<Record<string, unknown>> = [];
+                  snap.forEach(d => arr.push({ id: d.id, ...(d.data() as Record<string, unknown>) }));
+                  return arr;
+                })
+                .catch(err => {
+                  reportFirestoreQuotaIfNeeded(err);
+                  return null;
+                })
+        ]);
+
+        if (Array.isArray(sqlItems) && Array.isArray(fsItems)) {
+          const diff = await mirrorCollectionDiffBetweenDatabases(col, fsItems, sqlItems, {
+            force,
+            localLookup,
+            deletionField
+          });
+          syncedToSql += diff.pushedToSql;
+          syncedToFirestore += diff.pushedToFirestore;
+        }
+      };
+
+      const adminLookup = new Map(readLocalAdminsList().map(a => [a.id, a as unknown as Record<string, unknown>]));
+      const staffLookup = new Map(readLocalStaffList().map(s => [s.id, s as unknown as Record<string, unknown>]));
+      const studentLookup = new Map(readLocalStudentsList().map(s => [s.id, s as unknown as Record<string, unknown>]));
+
+      // Sync parent entities strictly before dependent entities (classes/subjects/examinations before submissions)
+      await Promise.all([
+        reconcileCollection('settings'),
+        reconcileCollection('classes'),
+        reconcileCollection('subjects'),
+        reconcileCollection('admins', adminLookup),
+        reconcileCollection('staff', staffLookup),
+        reconcileCollection('students', studentLookup)
+      ]);
+
+      await Promise.all([
+        reconcileCollection('examinations'),
+        reconcileCollection('lesson_notes'),
+        reconcileCollection('attendance_records'),
+        reconcileCollection('class_timetables'),
+        reconcileCollection('fee_records')
+      ]);
+
+      await reconcileCollection('submissions');
+
+      // Reconcile CA records & Term Reports across Cloud SQL and Firestore
+      if (!isFirestoreQuotaExhausted()) {
+        const [sqlCa, fsCaSnap, sqlReports, fsRepSnap] = await Promise.all([
+          fetchCaRecordsFromCloudSql({}, getFirebaseIdToken).catch(() => null),
+          fetchCollectionAuthoritative('caRecords', force).catch(() => null),
+          fetchTermReportsFromCloudSql({}, getFirebaseIdToken).catch(() => null),
+          fetchCollectionAuthoritative('termReports', force).catch(() => null)
+        ]);
+
+        if (Array.isArray(sqlCa) && fsCaSnap) {
+          const fsCa: StudentAssessmentRecord[] = [];
+          fsCaSnap.forEach(d => fsCa.push({ ...(d.data() as StudentAssessmentRecord), id: d.id }));
+          const caDiff = await mirrorCaRecordsDiffBetweenDatabases(fsCa, sqlCa, force);
+          syncedToSql += caDiff.pushedToSql;
+          syncedToFirestore += caDiff.pushedToFirestore;
+        }
+
+        if (Array.isArray(sqlReports) && fsRepSnap) {
+          const fsReps: StudentTermReportData[] = [];
+          fsRepSnap.forEach(d => fsReps.push({ ...(d.data() as StudentTermReportData), id: d.id }));
+          const repDiff = await mirrorTermReportsDiffBetweenDatabases(fsReps, sqlReports, force);
+          syncedToSql += repDiff.pushedToSql;
+          syncedToFirestore += repDiff.pushedToFirestore;
+        }
+      }
+    }
+
+    return {
+      syncedToSql,
+      syncedToFirestore,
+      queuedForFirestore: getPendingDualSyncCount(),
+      firestoreQuotaBlocked: isFirestoreQuotaExhausted(),
+      sqlAvailable
+    };
+  })();
+
+  try {
+    return await inFlightFullDualSync;
+  } finally {
+    inFlightFullDualSync = null;
+  }
+}
+
+if (typeof window !== 'undefined') {
+  const tryFlushAllOutboxes = () => {
+    if (navigator.onLine === false) return;
+    if (hasPendingDualSyncOutbox() && !isFirestoreQuotaExhausted() && canCurrentSessionWriteOrgFirestore()) {
+      void flushDirtyPortalEntitiesToFirestore().catch(() => {});
+    }
+  };
+  window.addEventListener('online', tryFlushAllOutboxes);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      tryFlushAllOutboxes();
+    }
+  });
+}
 
 function getTombstoneSet(storageKey: string): Set<string> {
   try {
@@ -1839,10 +2927,12 @@ export async function fetchStaffMembers(forceServer = false): Promise<StaffMembe
       fetchPortalEntitiesFromCloudSql<StaffMember>('staff', getFirebaseIdToken).catch(() => null)
     ]);
 
-    readLocalStaffList().forEach(s => {
+    const localBefore = readLocalStaffList();
+    localBefore.forEach(s => {
       if (!deleted.has(s.id) && !pendingStaffDeletes.has(s.id)) mergedMap.set(s.id, normalizeStaffRecord(s));
     });
 
+    const fsRaw: StaffMember[] = [];
     if (Array.isArray(sqlStaff)) {
       sqlStaff.forEach(ss => {
         if (!ss?.id || deleted.has(ss.id) || pendingStaffDeletes.has(ss.id)) return;
@@ -1854,6 +2944,7 @@ export async function fetchStaffMembers(forceServer = false): Promise<StaffMembe
       snapshot.forEach(docSnap => {
         if (deleted.has(docSnap.id) || pendingStaffDeletes.has(docSnap.id)) return;
         const fStaff = { id: docSnap.id, ...docSnap.data() } as StaffMember;
+        fsRaw.push(fStaff);
         mergedMap.set(fStaff.id, normalizeStaffRecord(pickNewerStaff(mergedMap.get(fStaff.id), fStaff)));
       });
     }
@@ -1867,6 +2958,16 @@ export async function fetchStaffMembers(forceServer = false): Promise<StaffMembe
     const hasRemoteSource = Array.isArray(sqlStaff) || Boolean(snapshot && !snapshot.metadata.fromCache);
     if (mergedMap.size === 0 && !hasRemoteSource) {
       DEFAULT_STAFF.filter(s => !deleted.has(s.id)).forEach(s => mergedMap.set(s.id, normalizeStaffRecord(s)));
+    }
+
+    if (snapshot && !snapshot.metadata.fromCache && Array.isArray(sqlStaff)) {
+      const localLookup = new Map(localBefore.map(s => [s.id, s as unknown as Record<string, unknown>]));
+      void mirrorCollectionDiffBetweenDatabases(
+        'staff',
+        fsRaw as unknown as Array<Record<string, unknown>>,
+        sqlStaff as unknown as Array<Record<string, unknown>>,
+        { force: forceServer, localLookup, deletionField: 'deletedStaffIds' }
+      ).catch(() => {});
     }
   } catch (error) {
     console.warn('Fallback to cached staff roster:', error);
@@ -1920,8 +3021,12 @@ export async function saveStaffMember(staff: StaffMember): Promise<StaffMember> 
     delete staffDraft.password;
   }
   const cleanStaff = sanitizeFirestoreData<StaffMember>(staffDraft);
+  const fsPayload = toFirestoreSafeEntityPayload('teachers', cleanStaff as unknown as Record<string, unknown>, {
+    omitEmptySecrets: true
+  });
 
   pendingStaffSaves.set(cleanStaff.id, cleanStaff);
+  stageEntityForFirestoreSync('staff', cleanStaff.id, fsPayload);
 
   // 1. Update local cache immediately
   try {
@@ -1947,9 +3052,10 @@ export async function saveStaffMember(staff: StaffMember): Promise<StaffMember> 
 
   // 3. Persist to Firestore cleanly and clear tombstone if any
   const writePromise = Promise.all([
-    setDoc(doc(db, 'teachers', cleanStaff.id), cleanStaff, { merge: true }),
+    setDoc(doc(db, 'teachers', cleanStaff.id), fsPayload, { merge: true }),
     clearCloudDeletion('deletedStaffIds', cleanStaff.id)
   ]).then(() => {
+    clearEntityFromFirestoreOutbox('staff', cleanStaff.id, cleanStaff.updatedAt);
     const curr = pendingStaffSaves.get(cleanStaff.id);
     if (curr && curr.updatedAt === cleanStaff.updatedAt) {
       pendingStaffSaves.delete(cleanStaff.id);
@@ -1973,6 +3079,7 @@ export async function deleteStaffMember(staffId: string): Promise<void> {
   pendingStaffSaves.delete(staffId);
   pendingStaffDeletes.add(staffId);
   addTombstone(DELETED_STAFF_KEY, staffId);
+  stageEntityDeleteForFirestoreSync('staff', [staffId]);
 
   try {
     const list = readLocalStaffList().filter(s => s.id !== staffId);
@@ -1982,16 +3089,23 @@ export async function deleteStaffMember(staffId: string): Promise<void> {
   invalidateCollectionCache('teachers');
   broadcastEntitySync('staffUpdated', 'STAFF_UPDATED', { staffId, deleted: true });
 
-  void deletePortalEntityInCloudSql('staff', staffId, getFirebaseIdToken).catch(() => false);
+  const sqlPromise = deletePortalEntityInCloudSql('staff', staffId, getFirebaseIdToken).catch(() => false);
 
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'teachers', staffId)),
     recordCloudDeletion('deletedStaffIds', [staffId])
-  ]).finally(() => {
-    pendingStaffDeletes.delete(staffId);
-  });
+  ])
+    .then(() => {
+      clearEntityDeleteFromFirestoreOutbox('staff', [staffId]);
+    })
+    .finally(() => {
+      pendingStaffDeletes.delete(staffId);
+    });
 
-  await commitFirestoreFast(delPromise, OperationType.DELETE, path);
+  await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(delPromise, OperationType.DELETE, path)
+  ]);
 }
 
 export function subscribeStaffMembers(callback: (staff: StaffMember[]) => void): () => void {
@@ -2525,7 +3639,11 @@ export async function updateTeacherProfile(staffId: string, updates: Partial<Sta
   } catch {}
 
   mergedStaff = normalizeStaffRecord(mergedStaff);
+  const fsStaffPayload = toFirestoreSafeEntityPayload('teachers', mergedStaff as unknown as Record<string, unknown>, {
+    omitEmptySecrets: true
+  });
   pendingStaffSaves.set(staffId, mergedStaff);
+  stageEntityForFirestoreSync('staff', staffId, fsStaffPayload);
 
   // Update active session if it belongs to this teacher
   try {
@@ -2551,6 +3669,7 @@ export async function updateTeacherProfile(staffId: string, updates: Partial<Sta
 
   // 3. Persist to Firestore
   const writePromise = setDoc(doc(db, 'teachers', staffId), cleanUpdates, { merge: true }).then(() => {
+    clearEntityFromFirestoreOutbox('staff', staffId, mergedStaff.updatedAt);
     const curr = pendingStaffSaves.get(staffId);
     if (curr && curr.updatedAt === mergedStaff.updatedAt) {
       pendingStaffSaves.delete(staffId);
@@ -2622,6 +3741,7 @@ export async function fetchSchoolClasses(forceServer = false): Promise<SchoolCla
       });
     }
 
+    const fsRaw: SchoolClass[] = [];
     if (Array.isArray(sqlClasses)) {
       sqlClasses.forEach(sc => {
         if (!sc?.id || deleted.has(sc.id) || pendingClassDeletes.has(sc.id)) return;
@@ -2633,6 +3753,7 @@ export async function fetchSchoolClasses(forceServer = false): Promise<SchoolCla
       snapshot.forEach(docSnap => {
         if (deleted.has(docSnap.id) || pendingClassDeletes.has(docSnap.id)) return;
         const fc = { id: docSnap.id, ...docSnap.data() } as SchoolClass;
+        fsRaw.push(fc);
         mergedMap.set(fc.id, { ...(mergedMap.get(fc.id) || {}), ...fc });
       });
     }
@@ -2643,6 +3764,15 @@ export async function fetchSchoolClasses(forceServer = false): Promise<SchoolCla
 
     if (mergedMap.size === 0 && !isAuthoritative && !isSchoolBootstrapped()) {
       DEFAULT_SCHOOL_CLASSES.filter(c => !deleted.has(c.id)).forEach(c => mergedMap.set(c.id, c));
+    }
+
+    if (snapshot && !snapshot.metadata.fromCache && Array.isArray(sqlClasses)) {
+      void mirrorCollectionDiffBetweenDatabases(
+        'classes',
+        fsRaw as unknown as Array<Record<string, unknown>>,
+        sqlClasses as unknown as Array<Record<string, unknown>>,
+        { force: forceServer, deletionField: 'deletedClassIds' }
+      ).catch(() => {});
     }
   } catch (error) {
     console.warn('Fallback to cached school classes:', error);
@@ -2667,7 +3797,9 @@ export async function saveSchoolClass(c: SchoolClass): Promise<void> {
     ...c,
     updatedAt: new Date().toISOString()
   });
+  const fsPayload = toFirestoreSafeEntityPayload('classes', cleanClass as unknown as Record<string, unknown>);
   pendingClassSaves.set(cleanClass.id, cleanClass);
+  stageEntityForFirestoreSync('classes', cleanClass.id, fsPayload);
 
   try {
     const list = readLocalClassesList();
@@ -2680,23 +3812,31 @@ export async function saveSchoolClass(c: SchoolClass): Promise<void> {
   invalidateCollectionCache('classes');
   broadcastEntitySync('classesUpdated', 'CLASSES_UPDATED', { classObj: cleanClass, classId: cleanClass.id });
 
-  void savePortalEntitiesToCloudSql(
+  const sqlPromise = savePortalEntitiesToCloudSql(
     'classes',
     [cleanClass as unknown as { id: string } & Record<string, unknown>],
     getFirebaseIdToken
   ).catch(() => false);
 
   const writePromise = Promise.all([
-    setDoc(doc(db, 'classes', cleanClass.id), cleanClass, { merge: true }),
+    setDoc(doc(db, 'classes', cleanClass.id), fsPayload, { merge: true }),
     clearCloudDeletion('deletedClassIds', cleanClass.id)
   ]).then(() => {
+    clearEntityFromFirestoreOutbox('classes', cleanClass.id, cleanClass.updatedAt);
     const curr = pendingClassSaves.get(cleanClass.id);
     if (curr && curr.updatedAt === cleanClass.updatedAt) {
       pendingClassSaves.delete(cleanClass.id);
     }
   });
 
-  await commitFirestoreFast(writePromise, OperationType.WRITE, path);
+  const [sqlResult, fbResult] = await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(writePromise, OperationType.WRITE, path)
+  ]);
+  const sqlSaved = sqlResult.status === 'fulfilled' && Boolean(sqlResult.value);
+  if (!sqlSaved && fbResult.status === 'rejected') {
+    throw fbResult.reason;
+  }
 }
 
 export async function deleteSchoolClass(classId: string): Promise<void> {
@@ -2704,6 +3844,7 @@ export async function deleteSchoolClass(classId: string): Promise<void> {
   pendingClassSaves.delete(classId);
   pendingClassDeletes.add(classId);
   addTombstone(DELETED_CLASSES_KEY, classId);
+  stageEntityDeleteForFirestoreSync('classes', [classId]);
 
   try {
     const list = readLocalClassesList().filter(c => c.id !== classId);
@@ -2713,16 +3854,23 @@ export async function deleteSchoolClass(classId: string): Promise<void> {
   invalidateCollectionCache('classes');
   broadcastEntitySync('classesUpdated', 'CLASSES_UPDATED', { classId, deleted: true });
 
-  void deletePortalEntityInCloudSql('classes', classId, getFirebaseIdToken).catch(() => false);
+  const sqlPromise = deletePortalEntityInCloudSql('classes', classId, getFirebaseIdToken).catch(() => false);
 
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'classes', classId)),
     recordCloudDeletion('deletedClassIds', [classId])
-  ]).finally(() => {
-    pendingClassDeletes.delete(classId);
-  });
+  ])
+    .then(() => {
+      clearEntityDeleteFromFirestoreOutbox('classes', [classId]);
+    })
+    .finally(() => {
+      pendingClassDeletes.delete(classId);
+    });
 
-  await commitFirestoreFast(delPromise, OperationType.DELETE, path);
+  await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(delPromise, OperationType.DELETE, path)
+  ]);
 }
 
 export function subscribeSchoolClasses(callback: (classes: SchoolClass[]) => void): () => void {
@@ -2846,6 +3994,7 @@ export async function fetchSubjects(forceServer = false): Promise<Subject[]> {
       });
     }
 
+    const fsRaw: Subject[] = [];
     if (Array.isArray(sqlSubjects)) {
       sqlSubjects.forEach(ss => {
         if (!ss?.id || deleted.has(ss.id) || pendingSubjectDeletes.has(ss.id)) return;
@@ -2857,6 +4006,7 @@ export async function fetchSubjects(forceServer = false): Promise<Subject[]> {
       snapshot.forEach(docSnap => {
         if (deleted.has(docSnap.id) || pendingSubjectDeletes.has(docSnap.id)) return;
         const fs = { id: docSnap.id, ...docSnap.data() } as Subject;
+        fsRaw.push(fs);
         mergedMap.set(fs.id, { ...(mergedMap.get(fs.id) || {}), ...fs });
       });
     }
@@ -2867,6 +4017,15 @@ export async function fetchSubjects(forceServer = false): Promise<Subject[]> {
 
     if (mergedMap.size === 0 && !isAuthoritative && !isSchoolBootstrapped()) {
       DEFAULT_SUBJECTS.filter(s => !deleted.has(s.id)).forEach(s => mergedMap.set(s.id, s));
+    }
+
+    if (snapshot && !snapshot.metadata.fromCache && Array.isArray(sqlSubjects)) {
+      void mirrorCollectionDiffBetweenDatabases(
+        'subjects',
+        fsRaw as unknown as Array<Record<string, unknown>>,
+        sqlSubjects as unknown as Array<Record<string, unknown>>,
+        { force: forceServer, deletionField: 'deletedSubjectIds' }
+      ).catch(() => {});
     }
   } catch (error) {
     console.warn('Fallback to cached subjects:', error);
@@ -2891,7 +4050,9 @@ export async function saveSubject(sub: Subject): Promise<void> {
     ...sub,
     updatedAt: new Date().toISOString()
   });
+  const fsPayload = toFirestoreSafeEntityPayload('subjects', cleanSub as unknown as Record<string, unknown>);
   pendingSubjectSaves.set(cleanSub.id, cleanSub);
+  stageEntityForFirestoreSync('subjects', cleanSub.id, fsPayload);
 
   try {
     const list = readLocalSubjectsList();
@@ -2904,23 +4065,31 @@ export async function saveSubject(sub: Subject): Promise<void> {
   invalidateCollectionCache('subjects');
   broadcastEntitySync('subjectsUpdated', 'SUBJECTS_UPDATED', { subject: cleanSub, subjectId: cleanSub.id });
 
-  void savePortalEntitiesToCloudSql(
+  const sqlPromise = savePortalEntitiesToCloudSql(
     'subjects',
     [cleanSub as unknown as { id: string } & Record<string, unknown>],
     getFirebaseIdToken
   ).catch(() => false);
 
   const writePromise = Promise.all([
-    setDoc(doc(db, 'subjects', cleanSub.id), cleanSub, { merge: true }),
+    setDoc(doc(db, 'subjects', cleanSub.id), fsPayload, { merge: true }),
     clearCloudDeletion('deletedSubjectIds', cleanSub.id)
   ]).then(() => {
+    clearEntityFromFirestoreOutbox('subjects', cleanSub.id, cleanSub.updatedAt);
     const curr = pendingSubjectSaves.get(cleanSub.id);
     if (curr && curr.updatedAt === cleanSub.updatedAt) {
       pendingSubjectSaves.delete(cleanSub.id);
     }
   });
 
-  await commitFirestoreFast(writePromise, OperationType.WRITE, path);
+  const [sqlResult, fbResult] = await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(writePromise, OperationType.WRITE, path)
+  ]);
+  const sqlSaved = sqlResult.status === 'fulfilled' && Boolean(sqlResult.value);
+  if (!sqlSaved && fbResult.status === 'rejected') {
+    throw fbResult.reason;
+  }
 }
 
 export async function deleteSubject(subjectId: string): Promise<void> {
@@ -2928,6 +4097,7 @@ export async function deleteSubject(subjectId: string): Promise<void> {
   pendingSubjectSaves.delete(subjectId);
   pendingSubjectDeletes.add(subjectId);
   addTombstone(DELETED_SUBJECTS_KEY, subjectId);
+  stageEntityDeleteForFirestoreSync('subjects', [subjectId]);
 
   try {
     const list = readLocalSubjectsList().filter(s => s.id !== subjectId);
@@ -2937,16 +4107,23 @@ export async function deleteSubject(subjectId: string): Promise<void> {
   invalidateCollectionCache('subjects');
   broadcastEntitySync('subjectsUpdated', 'SUBJECTS_UPDATED', { subjectId, deleted: true });
 
-  void deletePortalEntityInCloudSql('subjects', subjectId, getFirebaseIdToken).catch(() => false);
+  const sqlPromise = deletePortalEntityInCloudSql('subjects', subjectId, getFirebaseIdToken).catch(() => false);
 
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'subjects', subjectId)),
     recordCloudDeletion('deletedSubjectIds', [subjectId])
-  ]).finally(() => {
-    pendingSubjectDeletes.delete(subjectId);
-  });
+  ])
+    .then(() => {
+      clearEntityDeleteFromFirestoreOutbox('subjects', [subjectId]);
+    })
+    .finally(() => {
+      pendingSubjectDeletes.delete(subjectId);
+    });
 
-  await commitFirestoreFast(delPromise, OperationType.DELETE, path);
+  await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(delPromise, OperationType.DELETE, path)
+  ]);
 }
 
 export function subscribeSubjects(callback: (subjects: Subject[]) => void): () => void {
@@ -3093,6 +4270,16 @@ export async function fetchSchoolSettings(forceServer = false): Promise<SchoolSe
         const fbTs = fbData ? new Date(fbData.updatedAt || 0).getTime() || 0 : 0;
         const sqlTs = sqlRecord ? new Date(sqlRecord.updatedAt || 0).getTime() || 0 : 0;
         const data = (sqlTs >= fbTs && sqlRecord ? sqlRecord : fbData) as SchoolSettings;
+
+        if (snap && !snap.metadata.fromCache && Array.isArray(sqlSettings)) {
+          void mirrorCollectionDiffBetweenDatabases(
+            'settings',
+            fbData ? [{ id: 'school', ...(fbData as unknown as Record<string, unknown>) }] : [],
+            sqlRecord ? [{ ...(sqlRecord as unknown as Record<string, unknown>), id: 'school' }] : [],
+            { force: forceServer }
+          ).catch(() => {});
+        }
+
         if (!data.schoolName || data.schoolName === 'PRIME EDUTECH') {
           const merged = normalizeSchoolSettingsData({
             ...data,
@@ -3162,9 +4349,11 @@ export async function saveSchoolSettings(settings: SchoolSettings): Promise<void
     caWeights: resolveCaWeights(settings.caWeights),
     updatedAt: new Date().toISOString()
   });
+  const fsPayload = toFirestoreSafeEntityPayload('settings', cleanSettings as unknown as Record<string, unknown>);
   pendingSchoolSettingsSave = cleanSettings;
   schoolSettingsCache = cleanSettings;
   schoolSettingsFetchedAt = Date.now();
+  stageEntityForFirestoreSync('settings', 'school', fsPayload);
 
   try {
     localStorage.setItem('prime_edutech_school_settings', JSON.stringify(cleanSettings));
@@ -3172,19 +4361,27 @@ export async function saveSchoolSettings(settings: SchoolSettings): Promise<void
 
   broadcastEntitySync('schoolSettingsUpdated', 'SCHOOL_SETTINGS_UPDATED', cleanSettings);
 
-  void savePortalEntitiesToCloudSql(
+  const sqlPromise = savePortalEntitiesToCloudSql(
     'settings',
     [{ id: 'school', ...(cleanSettings as unknown as Record<string, unknown>) }],
     getFirebaseIdToken
   ).catch(() => false);
 
-  const writePromise = setDoc(doc(db, 'settings', 'school'), cleanSettings, { merge: true }).then(() => {
+  const writePromise = setDoc(doc(db, 'settings', 'school'), fsPayload, { merge: true }).then(() => {
+    clearEntityFromFirestoreOutbox('settings', 'school', cleanSettings.updatedAt);
     if (pendingSchoolSettingsSave?.updatedAt === cleanSettings.updatedAt) {
       pendingSchoolSettingsSave = null;
     }
   });
 
-  await commitFirestoreFast(writePromise, OperationType.WRITE, path);
+  const [sqlResult, fbResult] = await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(writePromise, OperationType.WRITE, path)
+  ]);
+  const sqlSaved = sqlResult.status === 'fulfilled' && Boolean(sqlResult.value);
+  if (!sqlSaved && fbResult.status === 'rejected') {
+    throw fbResult.reason;
+  }
 }
 
 export function subscribeSchoolSettings(callback: (settings: SchoolSettings) => void): () => void {
@@ -3341,10 +4538,12 @@ export async function fetchExaminations(
       });
     }
 
+    const fsRaw: Examination[] = [];
     if (snapshot) {
       snapshot.forEach(docSnap => {
         if (!latestDeleted.has(docSnap.id) && !pendingExamDeletes.has(docSnap.id)) {
           const remoteExam = { id: docSnap.id, ...docSnap.data() } as Examination;
+          fsRaw.push(remoteExam);
           mergedMap[docSnap.id] = pickNewerExam(mergedMap[docSnap.id], remoteExam);
         }
       });
@@ -3355,6 +4554,15 @@ export async function fetchExaminations(
         mergedMap[id] = pickNewerExam(mergedMap[id], pExam);
       }
     });
+
+    if (snapshot && !snapshot.metadata.fromCache && Array.isArray(sqlExams)) {
+      void mirrorCollectionDiffBetweenDatabases(
+        'examinations',
+        fsRaw as unknown as Array<Record<string, unknown>>,
+        sqlExams as unknown as Array<Record<string, unknown>>,
+        { force: forceServer, deletionField: 'deletedExamIds' }
+      ).catch(() => {});
+    }
 
     const finalExams = Object.values(mergedMap)
       .filter(e => !latestDeleted.has(e.id) && !pendingExamDeletes.has(e.id))
@@ -3584,7 +4792,11 @@ export async function saveExamination(exam: Examination): Promise<void> {
     updatedAt: new Date().toISOString()
   };
   const cleanExam = sanitizeFirestoreData(normalizedExam);
+  const fsPayload = toFirestoreSafeEntityPayload('examinations', cleanExam as unknown as Record<string, unknown>, {
+    omitEmptySecrets: false
+  });
   pendingExamSaves.set(cleanExam.id, cleanExam);
+  stageEntityForFirestoreSync('examinations', cleanExam.id, fsPayload);
 
   // 1. Immediately mirror to localStorage without resurrecting default exams
   try {
@@ -3599,7 +4811,7 @@ export async function saveExamination(exam: Examination): Promise<void> {
   // 2. Broadcast immediately to student portals and all browser tabs
   broadcastExamSync('EXAM_SAVED', { examId: cleanExam.id, status: cleanExam.status });
 
-  void savePortalEntitiesToCloudSql(
+  const sqlPromise = savePortalEntitiesToCloudSql(
     'examinations',
     [cleanExam as unknown as { id: string } & Record<string, unknown>],
     getFirebaseIdToken
@@ -3608,16 +4820,24 @@ export async function saveExamination(exam: Examination): Promise<void> {
   // 3. Sync directly to Firestore and remove any cloud deletion tombstone
   const path = `examinations/${cleanExam.id}`;
   const writePromise = Promise.all([
-    setDoc(doc(db, 'examinations', cleanExam.id), cleanExam, { merge: true }),
+    setDoc(doc(db, 'examinations', cleanExam.id), fsPayload, { merge: true }),
     clearCloudDeletion('deletedExamIds', cleanExam.id)
   ]).then(() => {
+    clearEntityFromFirestoreOutbox('examinations', cleanExam.id, cleanExam.updatedAt);
     const curr = pendingExamSaves.get(cleanExam.id);
     if (curr && curr.updatedAt === cleanExam.updatedAt) {
       pendingExamSaves.delete(cleanExam.id);
     }
   });
 
-  await commitFirestoreFast(writePromise, OperationType.WRITE, path);
+  const [sqlResult, fbResult] = await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(writePromise, OperationType.WRITE, path)
+  ]);
+  const sqlSaved = sqlResult.status === 'fulfilled' && Boolean(sqlResult.value);
+  if (!sqlSaved && fbResult.status === 'rejected') {
+    throw fbResult.reason;
+  }
 }
 
 async function deleteExamQuestionsSubcollection(examId: string): Promise<void> {
@@ -3634,6 +4854,7 @@ export async function deleteExamination(examId: string): Promise<void> {
   pendingExamDeletes.add(examId);
   markExamAsDeleted(examId);
   markSchoolBootstrappedLocal();
+  stageEntityDeleteForFirestoreSync('examinations', [examId]);
 
   // Update localStorage immediately
   try {
@@ -3649,18 +4870,25 @@ export async function deleteExamination(examId: string): Promise<void> {
   invalidateCollectionCache('examinations');
   broadcastExamSync('EXAM_DELETED', { examId });
 
-  void deletePortalEntityInCloudSql('examinations', examId, getFirebaseIdToken).catch(() => false);
+  const sqlPromise = deletePortalEntityInCloudSql('examinations', examId, getFirebaseIdToken).catch(() => false);
 
   const path = `examinations/${examId}`;
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'examinations', examId)),
     deleteExamQuestionsSubcollection(examId),
     recordCloudDeletion('deletedExamIds', [examId])
-  ]).finally(() => {
-    pendingExamDeletes.delete(examId);
-  });
+  ])
+    .then(() => {
+      clearEntityDeleteFromFirestoreOutbox('examinations', [examId]);
+    })
+    .finally(() => {
+      pendingExamDeletes.delete(examId);
+    });
 
-  await commitFirestoreFast(delPromise, OperationType.DELETE, path, 12000);
+  await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(delPromise, OperationType.DELETE, path, 12000)
+  ]);
 }
 
 // Mass Delete Examinations
@@ -3672,6 +4900,7 @@ export async function deleteExaminationsBatch(examIds: string[]): Promise<void> 
   });
   markExamsAsDeletedBatch(examIds);
   markSchoolBootstrappedLocal();
+  stageEntityDeleteForFirestoreSync('examinations', examIds);
 
   const idSet = new Set(examIds);
   try {
@@ -3687,9 +4916,9 @@ export async function deleteExaminationsBatch(examIds: string[]): Promise<void> 
   invalidateCollectionCache('examinations');
   broadcastExamSync('EXAMS_BATCH_DELETED', { examIds });
 
-  examIds.forEach(id => {
-    void deletePortalEntityInCloudSql('examinations', id, getFirebaseIdToken).catch(() => false);
-  });
+  const sqlPromises = Promise.allSettled(
+    examIds.map(id => deletePortalEntityInCloudSql('examinations', id, getFirebaseIdToken).catch(() => false))
+  );
 
   const delPromise = Promise.all([
     ...examIds.map(async (id) => {
@@ -3697,11 +4926,18 @@ export async function deleteExaminationsBatch(examIds: string[]): Promise<void> 
       await deleteExamQuestionsSubcollection(id);
     }),
     recordCloudDeletion('deletedExamIds', examIds)
-  ]).finally(() => {
-    examIds.forEach(id => pendingExamDeletes.delete(id));
-  });
+  ])
+    .then(() => {
+      clearEntityDeleteFromFirestoreOutbox('examinations', examIds);
+    })
+    .finally(() => {
+      examIds.forEach(id => pendingExamDeletes.delete(id));
+    });
 
-  await commitFirestoreFast(delPromise, OperationType.DELETE, 'examinations/batch', 12000);
+  await Promise.allSettled([
+    sqlPromises,
+    commitFirestoreFast(delPromise, OperationType.DELETE, 'examinations/batch', 12000)
+  ]);
 }
 
 // Restart Student Exam Timer & Unlock Retake (Preserves all prior exam submissions as 1st Exam, 2nd Exam, etc.)
@@ -4919,7 +6155,6 @@ const pickNewerLessonNote = (a: LessonNote | undefined, b: LessonNote): LessonNo
 };
 
 export async function fetchLessonNotes(teacherId?: string, forceServer = false): Promise<LessonNote[]> {
-  await fetchCloudSyncState(forceServer).catch(() => null);
   const deleted = getTombstoneSet(DELETED_LESSON_NOTES_KEY);
   let cachedList: LessonNote[] = [];
   try {
@@ -4936,10 +6171,14 @@ export async function fetchLessonNotes(teacherId?: string, forceServer = false):
     const q = teacherId
       ? query(collection(db, 'lesson_notes'), where('teacherId', '==', teacherId))
       : collection(db, 'lesson_notes');
-    const snapshot = forceServer
-      ? await getDocsServerWithFallback(q, 4500)
-      : await getDocs(q);
-    const isAuthoritative = !snapshot.metadata.fromCache;
+    const [, snapshot, sqlNotes] = await Promise.all([
+      isFirestoreQuotaExhausted() ? Promise.resolve(null) : fetchCloudSyncState(forceServer).catch(() => null),
+      isFirestoreQuotaExhausted()
+        ? Promise.resolve(null)
+        : (forceServer ? getDocsServerWithFallback(q, 4500) : getDocs(q)).catch(() => null),
+      fetchPortalEntitiesFromCloudSql<LessonNote>('lesson_notes', getFirebaseIdToken).catch(() => null)
+    ]);
+    const isAuthoritative = Boolean(snapshot && !snapshot.metadata.fromCache) || Array.isArray(sqlNotes);
 
     const mergedMap: Record<string, LessonNote> = {};
     if (!isAuthoritative) {
@@ -4952,17 +6191,40 @@ export async function fetchLessonNotes(teacherId?: string, forceServer = false):
       });
     }
 
-    snapshot.forEach(docSnap => {
-      if (deleted.has(docSnap.id) || pendingLessonNoteDeletes.has(docSnap.id)) return;
-      const note = { id: docSnap.id, ...docSnap.data() } as LessonNote;
+    const matchingSqlNotes = Array.isArray(sqlNotes)
+      ? sqlNotes.filter(
+          n => n?.id && !deleted.has(n.id) && !pendingLessonNoteDeletes.has(n.id) && (!teacherId || n.teacherId === teacherId)
+        )
+      : [];
+
+    matchingSqlNotes.forEach(note => {
       mergedMap[note.id] = pickNewerLessonNote(mergedMap[note.id], note);
     });
+
+    const fsRaw: LessonNote[] = [];
+    if (snapshot) {
+      snapshot.forEach(docSnap => {
+        if (deleted.has(docSnap.id) || pendingLessonNoteDeletes.has(docSnap.id)) return;
+        const note = { id: docSnap.id, ...docSnap.data() } as LessonNote;
+        fsRaw.push(note);
+        mergedMap[note.id] = pickNewerLessonNote(mergedMap[note.id], note);
+      });
+    }
 
     pendingLessonNoteSaves.forEach((pn, id) => {
       if (!deleted.has(id) && !pendingLessonNoteDeletes.has(id)) {
         mergedMap[id] = pickNewerLessonNote(mergedMap[id], pn);
       }
     });
+
+    if (snapshot && !snapshot.metadata.fromCache && Array.isArray(sqlNotes)) {
+      void mirrorCollectionDiffBetweenDatabases(
+        'lesson_notes',
+        fsRaw as unknown as Array<Record<string, unknown>>,
+        matchingSqlNotes as unknown as Array<Record<string, unknown>>,
+        { force: forceServer, deletionField: 'deletedLessonNoteIds' }
+      ).catch(() => {});
+    }
 
     const allNotes = Object.values(mergedMap).sort(
       (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
@@ -4987,7 +6249,11 @@ export async function saveLessonNote(note: LessonNote): Promise<void> {
     ...note,
     updatedAt: new Date().toISOString()
   });
+  const fsPayload = toFirestoreSafeEntityPayload('lesson_notes', cleanNote as unknown as Record<string, unknown>, {
+    omitEmptySecrets: false
+  });
   pendingLessonNoteSaves.set(cleanNote.id, cleanNote);
+  stageEntityForFirestoreSync('lesson_notes', cleanNote.id, fsPayload);
 
   try {
     const raw = localStorage.getItem('prime_cbt_saved_lesson_notes');
@@ -4998,23 +6264,38 @@ export async function saveLessonNote(note: LessonNote): Promise<void> {
 
   broadcastEntitySync('lessonNotesUpdated', 'LESSON_NOTES_UPDATED', { noteId: cleanNote.id });
 
+  const sqlPromise = savePortalEntitiesToCloudSql(
+    'lesson_notes',
+    [cleanNote as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
   const writePromise = Promise.all([
-    setDoc(doc(db, 'lesson_notes', cleanNote.id), cleanNote, { merge: true }),
+    setDoc(doc(db, 'lesson_notes', cleanNote.id), fsPayload, { merge: true }),
     clearCloudDeletion('deletedLessonNoteIds', cleanNote.id)
   ]).then(() => {
+    clearEntityFromFirestoreOutbox('lesson_notes', cleanNote.id, cleanNote.updatedAt);
     const curr = pendingLessonNoteSaves.get(cleanNote.id);
     if (curr && curr.updatedAt === cleanNote.updatedAt) {
       pendingLessonNoteSaves.delete(cleanNote.id);
     }
   });
 
-  await commitFirestoreFast(writePromise, OperationType.WRITE, `lesson_notes/${cleanNote.id}`);
+  const [sqlResult, fbResult] = await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(writePromise, OperationType.WRITE, `lesson_notes/${cleanNote.id}`)
+  ]);
+  const sqlSaved = sqlResult.status === 'fulfilled' && Boolean(sqlResult.value);
+  if (!sqlSaved && fbResult.status === 'rejected') {
+    throw fbResult.reason;
+  }
 }
 
 export async function deleteLessonNote(noteId: string): Promise<void> {
   pendingLessonNoteSaves.delete(noteId);
   pendingLessonNoteDeletes.add(noteId);
   addTombstone(DELETED_LESSON_NOTES_KEY, noteId);
+  stageEntityDeleteForFirestoreSync('lesson_notes', [noteId]);
 
   try {
     pruneLocalStorageListByIds('prime_cbt_saved_lesson_notes', [noteId]);
@@ -5022,14 +6303,23 @@ export async function deleteLessonNote(noteId: string): Promise<void> {
 
   broadcastEntitySync('lessonNotesUpdated', 'LESSON_NOTES_UPDATED', { noteId, deleted: true });
 
+  const sqlPromise = deletePortalEntityInCloudSql('lesson_notes', noteId, getFirebaseIdToken).catch(() => false);
+
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'lesson_notes', noteId)),
     recordCloudDeletion('deletedLessonNoteIds', [noteId])
-  ]).finally(() => {
-    pendingLessonNoteDeletes.delete(noteId);
-  });
+  ])
+    .then(() => {
+      clearEntityDeleteFromFirestoreOutbox('lesson_notes', [noteId]);
+    })
+    .finally(() => {
+      pendingLessonNoteDeletes.delete(noteId);
+    });
 
-  await commitFirestoreFast(delPromise, OperationType.DELETE, `lesson_notes/${noteId}`);
+  await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(delPromise, OperationType.DELETE, `lesson_notes/${noteId}`)
+  ]);
 }
 
 // Student Management methods
@@ -5097,8 +6387,9 @@ export async function fetchStudents(classGrade?: string, forceServer = false): P
     ]);
 
     const isAuthoritative = Boolean(snapshot && !snapshot.metadata.fromCache) || Array.isArray(sqlStudents);
+    const localBefore = readLocalStudentsList();
 
-    readLocalStudentsList().forEach(s => {
+    localBefore.forEach(s => {
       if (!deleted.has(s.id) && !pendingStudentDeletes.has(s.id)) mergedMap.set(s.id, s);
     });
 
@@ -5113,6 +6404,7 @@ export async function fetchStudents(classGrade?: string, forceServer = false): P
       });
     }
 
+    const fsRaw: Student[] = [];
     if (snapshot) {
       snapshot.forEach(docSnap => {
         if (deleted.has(docSnap.id) || pendingStudentDeletes.has(docSnap.id)) return;
@@ -5122,6 +6414,7 @@ export async function fetchStudents(classGrade?: string, forceServer = false): P
             ? data.accessCode.trim().toUpperCase()
             : deriveDeterministicStudentAccessCode(docSnap.id);
         const fStu: Student = { ...data, id: docSnap.id, accessCode };
+        fsRaw.push(fStu);
         mergedMap.set(fStu.id, pickNewerStudent(mergedMap.get(fStu.id), fStu));
       });
     }
@@ -5134,6 +6427,19 @@ export async function fetchStudents(classGrade?: string, forceServer = false): P
 
     if (mergedMap.size === 0 && !isAuthoritative && !isSchoolBootstrapped()) {
       DEFAULT_STUDENTS.filter(s => !deleted.has(s.id)).forEach(s => mergedMap.set(s.id, s));
+    }
+
+    if (snapshot && !snapshot.metadata.fromCache && Array.isArray(sqlStudents)) {
+      const localLookup = new Map(localBefore.map(s => [s.id, s as unknown as Record<string, unknown>]));
+      const sqlForMirror = classGrade
+        ? sqlStudents.filter(s => s.classGrade === classGrade)
+        : sqlStudents;
+      void mirrorCollectionDiffBetweenDatabases(
+        'students',
+        fsRaw as unknown as Array<Record<string, unknown>>,
+        sqlForMirror as unknown as Array<Record<string, unknown>>,
+        { force: forceServer, localLookup, deletionField: 'deletedStudentIds' }
+      ).catch(() => {});
     }
   } catch (error) {
     console.warn('Fallback to cached students directory:', error);
@@ -5161,43 +6467,52 @@ export async function saveStudent(student: Student): Promise<Student> {
   pendingStudentDeletes.delete(student.id);
   removeTombstone(DELETED_STUDENTS_KEY, student.id);
 
+  const existingLocal = readLocalStudentsList().find(s => s.id === student.id);
   const accessCode =
     student.accessCode && student.accessCode.trim() !== ''
       ? student.accessCode.trim().toUpperCase()
-      : generateStudentAccessCode();
+      : existingLocal?.accessCode || generateStudentAccessCode();
 
-  const hashedStudentPassword =
-    student.password && student.password.trim() !== ''
-      ? await hashSecret(student.password.trim())
-      : '';
+  const resolvedRawPassword =
+    typeof student.password === 'string' && student.password.trim() !== ''
+      ? student.password.trim()
+      : (existingLocal?.password?.trim() || '');
+  const hashedStudentPassword = resolvedRawPassword ? await hashSecret(resolvedRawPassword) : '';
 
-  const hashedParentPin =
-    student.parentPin && student.parentPin.trim() !== ''
-      ? await hashSecret(student.parentPin.trim())
-      : '';
+  const resolvedRawParentPin =
+    typeof student.parentPin === 'string' && student.parentPin.trim() !== ''
+      ? student.parentPin.trim()
+      : (existingLocal?.parentPin?.trim() || '');
+  const hashedParentPin = resolvedRawParentPin ? await hashSecret(resolvedRawParentPin) : '';
 
   const cleanStudent = sanitizeFirestoreData<Student>({
+    ...existingLocal,
     ...student,
     accessCode,
-    email: student.email ?? '',
+    email: student.email ?? existingLocal?.email ?? '',
     password: hashedStudentPassword,
-    passportUrl: student.passportUrl ?? '',
-    phoneNumber: student.phoneNumber ?? '',
-    parentName: student.parentName ?? '',
-    parentPhone: student.parentPhone ?? '',
-    parentEmail: (student.parentEmail ?? '').trim().toLowerCase(),
+    passportUrl: student.passportUrl ?? existingLocal?.passportUrl ?? '',
+    phoneNumber: student.phoneNumber ?? existingLocal?.phoneNumber ?? '',
+    parentName: student.parentName ?? existingLocal?.parentName ?? '',
+    parentPhone: student.parentPhone ?? existingLocal?.parentPhone ?? '',
+    parentEmail: (student.parentEmail ?? existingLocal?.parentEmail ?? '').trim().toLowerCase(),
     parentPin: hashedParentPin,
     withheldReason: student.withheldReason ?? '',
-    bio: student.bio ?? '',
-    department: student.department ?? '',
-    gender: student.gender ?? '',
-    dateOfBirth: student.dateOfBirth ?? '',
-    stateOfOrigin: student.stateOfOrigin ?? '',
+    bio: student.bio ?? existingLocal?.bio ?? '',
+    department: student.department ?? existingLocal?.department ?? '',
+    gender: student.gender ?? existingLocal?.gender ?? '',
+    dateOfBirth: student.dateOfBirth ?? existingLocal?.dateOfBirth ?? '',
+    stateOfOrigin: student.stateOfOrigin ?? existingLocal?.stateOfOrigin ?? '',
     withheldSubjectIds: Array.isArray(student.withheldSubjectIds) ? student.withheldSubjectIds : [],
     updatedAt: new Date().toISOString()
   });
 
+  const fsPayload = toFirestoreSafeEntityPayload('students', cleanStudent as unknown as Record<string, unknown>, {
+    omitEmptySecrets: true
+  });
+
   pendingStudentSaves.set(cleanStudent.id, cleanStudent);
+  stageEntityForFirestoreSync('students', cleanStudent.id, fsPayload);
 
   try {
     const list = readLocalStudentsList();
@@ -5231,16 +6546,24 @@ export async function saveStudent(student: Student): Promise<Student> {
   ).catch(() => false);
 
   const writePromise = Promise.all([
-    setDoc(doc(db, 'students', cleanStudent.id), cleanStudent, { merge: true }),
+    setDoc(doc(db, 'students', cleanStudent.id), fsPayload, { merge: true }),
     clearCloudDeletion('deletedStudentIds', cleanStudent.id)
   ]).then(() => {
+    clearEntityFromFirestoreOutbox('students', cleanStudent.id, cleanStudent.updatedAt);
     const curr = pendingStudentSaves.get(cleanStudent.id);
     if (curr && curr.updatedAt === cleanStudent.updatedAt) {
       pendingStudentSaves.delete(cleanStudent.id);
     }
   });
 
-  await Promise.all([sqlPromise, commitFirestoreFast(writePromise, OperationType.WRITE, path)]);
+  const [sqlResult, fbResult] = await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(writePromise, OperationType.WRITE, path)
+  ]);
+  const sqlSaved = sqlResult.status === 'fulfilled' && Boolean(sqlResult.value);
+  if (!sqlSaved && fbResult.status === 'rejected') {
+    throw fbResult.reason;
+  }
   return cleanStudent;
 }
 
@@ -5252,32 +6575,42 @@ export async function saveStudentsBatch(
   }
 
   const now = new Date().toISOString();
+  const existingById = new Map(readLocalStudentsList().map(s => [s.id, s]));
   const cleanList: Student[] = studentsList.map(student => {
     pendingStudentDeletes.delete(student.id);
     removeTombstone(DELETED_STUDENTS_KEY, student.id);
+    const prev = existingById.get(student.id);
     const accessCode =
       student.accessCode && student.accessCode.trim() !== ''
         ? student.accessCode.trim().toUpperCase()
-        : generateStudentAccessCode();
+        : prev?.accessCode || generateStudentAccessCode();
     return sanitizeFirestoreData<Student>({
+      ...prev,
       ...student,
       accessCode,
-      email: student.email ?? '',
-      password: student.password ?? '',
-      passportUrl: student.passportUrl ?? '',
-      phoneNumber: student.phoneNumber ?? '',
+      email: student.email ?? prev?.email ?? '',
+      password: student.password || prev?.password || '',
+      parentPin: student.parentPin || prev?.parentPin || '',
+      passportUrl: student.passportUrl ?? prev?.passportUrl ?? '',
+      phoneNumber: student.phoneNumber ?? prev?.phoneNumber ?? '',
       withheldReason: student.withheldReason ?? '',
-      bio: student.bio ?? '',
-      department: student.department ?? '',
-      gender: student.gender ?? '',
-      dateOfBirth: student.dateOfBirth ?? '',
-      stateOfOrigin: student.stateOfOrigin ?? '',
+      bio: student.bio ?? prev?.bio ?? '',
+      department: student.department ?? prev?.department ?? '',
+      gender: student.gender ?? prev?.gender ?? '',
+      dateOfBirth: student.dateOfBirth ?? prev?.dateOfBirth ?? '',
+      stateOfOrigin: student.stateOfOrigin ?? prev?.stateOfOrigin ?? '',
       withheldSubjectIds: Array.isArray(student.withheldSubjectIds) ? student.withheldSubjectIds : [],
       updatedAt: now
     });
   });
 
-  cleanList.forEach(s => pendingStudentSaves.set(s.id, s));
+  cleanList.forEach(s => {
+    pendingStudentSaves.set(s.id, s);
+    const fsPayload = toFirestoreSafeEntityPayload('students', s as unknown as Record<string, unknown>, {
+      omitEmptySecrets: true
+    });
+    stageEntityForFirestoreSync('students', s.id, fsPayload);
+  });
 
   try {
     const existing = readLocalStudentsList();
@@ -5297,6 +6630,7 @@ export async function saveStudentsBatch(
   ).catch(() => false);
 
   let syncedToCloud = false;
+  let fsCommitted = false;
   try {
     const commitBatch = async () => {
       const CHUNK_SIZE = 350;
@@ -5304,11 +6638,15 @@ export async function saveStudentsBatch(
         const chunk = cleanList.slice(i, i + CHUNK_SIZE);
         const batch = writeBatch(db);
         chunk.forEach(s => {
-          batch.set(doc(db, 'students', s.id), s, { merge: true });
+          const fsPayload = toFirestoreSafeEntityPayload('students', s as unknown as Record<string, unknown>, {
+            omitEmptySecrets: true
+          });
+          batch.set(doc(db, 'students', s.id), fsPayload, { merge: true });
         });
         await batch.commit();
       }
       await clearCloudDeletionsBatch('deletedStudentIds', cleanList.map(s => s.id));
+      fsCommitted = true;
     };
 
     const [, sqlOk] = await Promise.all([
@@ -5317,13 +6655,16 @@ export async function saveStudentsBatch(
         : commitFirestoreFast(commitBatch(), OperationType.WRITE, 'students/batch', 15000).catch(() => {}),
       sqlBatchPromise
     ]);
-    syncedToCloud = Boolean(sqlOk) || !isFirestoreQuotaExhausted();
-    cleanList.forEach(s => {
-      const curr = pendingStudentSaves.get(s.id);
-      if (curr && curr.updatedAt === s.updatedAt) {
-        pendingStudentSaves.delete(s.id);
-      }
-    });
+    syncedToCloud = Boolean(sqlOk) || fsCommitted;
+    if (fsCommitted) {
+      cleanList.forEach(s => {
+        clearEntityFromFirestoreOutbox('students', s.id, s.updatedAt);
+        const curr = pendingStudentSaves.get(s.id);
+        if (curr && curr.updatedAt === s.updatedAt) {
+          pendingStudentSaves.delete(s.id);
+        }
+      });
+    }
   } catch (err) {
     console.warn('Batch student cloud write warning (saved locally):', err);
     syncedToCloud = await sqlBatchPromise;
@@ -5363,6 +6704,7 @@ export async function deleteStudent(studentId: string): Promise<void> {
   pendingStudentSaves.delete(studentId);
   pendingStudentDeletes.add(studentId);
   addTombstone(DELETED_STUDENTS_KEY, studentId);
+  stageEntityDeleteForFirestoreSync('students', [studentId]);
 
   try {
     writeLocalStudentsList(readLocalStudentsList().filter(s => s.id !== studentId));
@@ -5371,16 +6713,23 @@ export async function deleteStudent(studentId: string): Promise<void> {
   invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { studentId, deleted: true });
 
-  void deletePortalEntityInCloudSql('students', studentId, getFirebaseIdToken).catch(() => false);
+  const sqlPromise = deletePortalEntityInCloudSql('students', studentId, getFirebaseIdToken).catch(() => false);
 
   const delPromise = Promise.all([
     deleteDoc(doc(db, 'students', studentId)),
     recordCloudDeletion('deletedStudentIds', [studentId])
-  ]).finally(() => {
-    pendingStudentDeletes.delete(studentId);
-  });
+  ])
+    .then(() => {
+      clearEntityDeleteFromFirestoreOutbox('students', [studentId]);
+    })
+    .finally(() => {
+      pendingStudentDeletes.delete(studentId);
+    });
 
-  await commitFirestoreFast(delPromise, OperationType.DELETE, path);
+  await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(delPromise, OperationType.DELETE, path)
+  ]);
 }
 
 export function subscribeStudents(callback: (students: Student[]) => void): () => void {
@@ -6081,7 +7430,11 @@ export async function saveSubmission(submission: Submission): Promise<string> {
     attemptNumber: computedAttemptNumber,
     sittingLabel
   });
+  const fsPayload = toFirestoreSafeEntityPayload('submissions', cleanSub as unknown as Record<string, unknown>, {
+    omitEmptySecrets: false
+  });
   pendingSubmissionSaves.set(subId, cleanSub);
+  stageEntityForFirestoreSync('submissions', subId, fsPayload);
 
   // Mutate caller object so immediate result slip displays exact sitting label & ID
   submission.id = subId;
@@ -6108,9 +7461,10 @@ export async function saveSubmission(submission: Submission): Promise<string> {
         ? Promise.resolve()
         : commitFirestoreFast(
             Promise.all([
-              setDoc(doc(db, path, subId), cleanSub, { merge: true }),
+              setDoc(doc(db, path, subId), fsPayload, { merge: true }),
               clearCloudDeletion('deletedSubmissionIds', subId)
             ]).then(() => {
+              clearEntityFromFirestoreOutbox('submissions', subId);
               pendingSubmissionSaves.delete(subId);
             }),
             OperationType.WRITE,
@@ -6800,19 +8154,23 @@ export async function fetchSubmissions(examId?: string, studentId?: string, forc
       }
 
       const remoteSubs: Submission[] = [];
+      const matchingSqlSubs: Submission[] = [];
       if (Array.isArray(sqlSubs)) {
         sqlSubs.forEach(sub => {
           if (!sub || (sub.id && (deleted.has(sub.id) || pendingSubmissionDeletes.has(sub.id)))) return;
           if (!matches(sub)) return;
+          matchingSqlSubs.push(sub);
           remoteSubs.push(sub);
           mergedMap.set(sub.id || `${sub.studentId}_${sub.examId}_${sub.submittedAt}`, sub);
         });
       }
 
+      const fsRaw: Submission[] = [];
       if (snapshot) {
         snapshot.forEach(docSnap => {
           if (deleted.has(docSnap.id) || pendingSubmissionDeletes.has(docSnap.id)) return;
           const sub = { id: docSnap.id, ...docSnap.data() } as Submission;
+          fsRaw.push(sub);
           remoteSubs.push(sub);
           mergedMap.set(sub.id || `${sub.studentId}_${sub.examId}_${sub.submittedAt}`, sub);
         });
@@ -6823,6 +8181,15 @@ export async function fetchSubmissions(examId?: string, studentId?: string, forc
           mergedMap.set(id, ps);
         }
       });
+
+      if (snapshot && !snapshot.metadata.fromCache && Array.isArray(sqlSubs)) {
+        void mirrorCollectionDiffBetweenDatabases(
+          'submissions',
+          fsRaw as unknown as Array<Record<string, unknown>>,
+          matchingSqlSubs as unknown as Array<Record<string, unknown>>,
+          { force: forceServer, deletionField: 'deletedSubmissionIds' }
+        ).catch(() => {});
+      }
 
       if (isAuthoritative) {
         const preserved = allLocal.filter(s => !matches(s));
@@ -8445,26 +9812,30 @@ export async function fetchAssessmentRecords(
         ? Promise.resolve({ docs: [] as Array<{ id: string; data: StudentAssessmentRecord }>, isAuthoritative: false, hadError: false })
         : executeSingleFieldCaQueries(queries, forceServer);
 
-      const [, , { docs, isAuthoritative }, sqlRecords] = await Promise.all([
+      const [, , { docs, isAuthoritative, hadError }, sqlRecords] = await Promise.all([
         flushTask,
         syncStateTask,
         firestoreTask,
         sqlFetchTask
       ]);
 
+      const filteredSqlRecords: StudentAssessmentRecord[] = [];
       if (Array.isArray(sqlRecords)) {
         sqlRecords.forEach(rec => {
           if (!rec?.id || deleted.has(rec.id) || pendingCaRecordDeletes.has(rec.id)) return;
           if (matchesFilters(rec)) {
+            filteredSqlRecords.push(rec);
             mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
           }
         });
       }
 
+      const fsFilteredRecords: StudentAssessmentRecord[] = [];
       docs.forEach(({ id, data }) => {
         if (deleted.has(id) || pendingCaRecordDeletes.has(id)) return;
         const rec = { ...data, id } as StudentAssessmentRecord;
         if (matchesFilters(rec)) {
+          fsFilteredRecords.push(rec);
           mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
         }
       });
@@ -8475,6 +9846,10 @@ export async function fetchAssessmentRecords(
           mergedMap[id] = pickNewerRecord(mergedMap[id], pRec);
         }
       });
+
+      if (isAuthoritative && !hadError && !isFirestoreQuotaExhausted() && Array.isArray(sqlRecords)) {
+        void mirrorCaRecordsDiffBetweenDatabases(fsFilteredRecords, filteredSqlRecords, forceServer).catch(() => {});
+      }
 
       const sqlAuthoritative = Array.isArray(sqlRecords);
       if (isAuthoritative || sqlAuthoritative || docs.length > 0) {
@@ -8648,18 +10023,20 @@ export async function deleteAssessmentRecord(recordId: string): Promise<void> {
 
   const sqlDel = deleteCaRecordInCloudSql(cleanId, getFirebaseIdToken).catch(() => false);
   const delPromise = isFirestoreQuotaExhausted()
-    ? sqlDel.finally(() => {
+    ? Promise.resolve().finally(() => {
         pendingCaRecordDeletes.delete(cleanId);
       })
     : Promise.all([
-        sqlDel,
         deleteDoc(doc(db, 'caRecords', cleanId)),
         recordCloudDeletion('deletedCaRecordIds', [cleanId])
       ]).finally(() => {
         pendingCaRecordDeletes.delete(cleanId);
       });
 
-  await commitFirestoreFast(delPromise, OperationType.DELETE, `caRecords/${cleanId}`);
+  await Promise.allSettled([
+    sqlDel,
+    commitFirestoreFast(delPromise, OperationType.DELETE, `caRecords/${cleanId}`)
+  ]);
 }
 
 export async function deleteSubmission(submissionId: string): Promise<void> {
@@ -8667,6 +10044,7 @@ export async function deleteSubmission(submissionId: string): Promise<void> {
   pendingSubmissionSaves.delete(submissionId);
   pendingSubmissionDeletes.add(submissionId);
   addTombstone(DELETED_SUBMISSIONS_KEY, submissionId);
+  stageEntityDeleteForFirestoreSync('submissions', [submissionId]);
 
   writeLocalSubmissionsList(readLocalSubmissionsList().filter(s => s.id !== submissionId));
   invalidateSubmissionsCache();
@@ -8675,18 +10053,24 @@ export async function deleteSubmission(submissionId: string): Promise<void> {
 
   const sqlDel = deletePortalEntityInCloudSql('submissions', submissionId, getFirebaseIdToken).catch(() => false);
   const delPromise = isFirestoreQuotaExhausted()
-    ? sqlDel.finally(() => {
+    ? Promise.resolve().finally(() => {
         pendingSubmissionDeletes.delete(submissionId);
       })
     : Promise.all([
-        sqlDel,
         deleteDoc(doc(db, 'submissions', submissionId)),
         recordCloudDeletion('deletedSubmissionIds', [submissionId])
-      ]).finally(() => {
-        pendingSubmissionDeletes.delete(submissionId);
-      });
+      ])
+        .then(() => {
+          clearEntityDeleteFromFirestoreOutbox('submissions', [submissionId]);
+        })
+        .finally(() => {
+          pendingSubmissionDeletes.delete(submissionId);
+        });
 
-  await commitFirestoreFast(delPromise, OperationType.DELETE, path);
+  await Promise.allSettled([
+    sqlDel,
+    commitFirestoreFast(delPromise, OperationType.DELETE, path)
+  ]);
 }
 
 // Real-time listener for a student's continuous assessment records (pooled, quota-resilient, safe admissionNumber matching)
@@ -8862,19 +10246,23 @@ export async function fetchStudentAllAssessmentRecords(
       sqlFetchTask
     ]);
 
+    const filteredSqlRecords: StudentAssessmentRecord[] = [];
     if (Array.isArray(sqlRecords)) {
       sqlRecords.forEach(rec => {
         if (!rec?.id || deleted.has(rec.id) || pendingCaRecordDeletes.has(rec.id)) return;
         if (isStudentMatch(rec)) {
+          filteredSqlRecords.push(rec);
           mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
         }
       });
     }
 
+    const fsFilteredRecords: StudentAssessmentRecord[] = [];
     docs.forEach(({ id, data }) => {
       if (deleted.has(id) || pendingCaRecordDeletes.has(id)) return;
       if (isStudentMatch(data)) {
         const rec = { ...data, id } as StudentAssessmentRecord;
+        fsFilteredRecords.push(rec);
         mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
       }
     });
@@ -8884,6 +10272,10 @@ export async function fetchStudentAllAssessmentRecords(
         mergedMap[id] = pickNewerRecord(mergedMap[id], pr);
       }
     });
+
+    if (isAuthoritative && !hadError && !isFirestoreQuotaExhausted() && Array.isArray(sqlRecords)) {
+      void mirrorCaRecordsDiffBetweenDatabases(fsFilteredRecords, filteredSqlRecords, false).catch(() => {});
+    }
 
     const result = deduplicateCaRecordsByEntity(Object.values(mergedMap));
     const sqlAuthoritative = Array.isArray(sqlRecords);
@@ -8954,7 +10346,15 @@ export async function updateStudentProfile(
     }
   } catch {}
 
+  const fsPayload = toFirestoreSafeEntityPayload('students', mergedStudent as unknown as Record<string, unknown>, {
+    omitEmptySecrets: true
+  });
+  const fsUpdates = toFirestoreSafeEntityPayload('students', { ...cleanUpdates, id: studentId } as unknown as Record<string, unknown>, {
+    omitEmptySecrets: true
+  });
+
   pendingStudentSaves.set(studentId, mergedStudent);
+  stageEntityForFirestoreSync('students', studentId, fsPayload);
   invalidateCollectionCache('students');
   broadcastEntitySync('studentsUpdated', 'STUDENTS_UPDATED', { student: mergedStudent, studentId });
 
@@ -8964,26 +10364,24 @@ export async function updateStudentProfile(
     getFirebaseIdToken
   ).catch(() => false);
 
-  const writePromise = isFirestoreQuotaExhausted()
-    ? sqlMirror.then(ok => {
-        if (ok) {
-          const curr = pendingStudentSaves.get(studentId);
-          if (curr && curr.updatedAt === mergedStudent.updatedAt) {
-            pendingStudentSaves.delete(studentId);
-          }
+  const fsWrite = isFirestoreQuotaExhausted()
+    ? Promise.reject(new Error('resource-exhausted: Firestore quota exhausted'))
+    : setDoc(doc(db, 'students', studentId), fsUpdates, { merge: true }).then(() => {
+        clearEntityFromFirestoreOutbox('students', studentId, mergedStudent.updatedAt);
+        const curr = pendingStudentSaves.get(studentId);
+        if (curr && curr.updatedAt === mergedStudent.updatedAt) {
+          pendingStudentSaves.delete(studentId);
         }
-      })
-    : Promise.all([
-        sqlMirror,
-        setDoc(doc(db, 'students', studentId), cleanUpdates, { merge: true }).then(() => {
-          const curr = pendingStudentSaves.get(studentId);
-          if (curr && curr.updatedAt === mergedStudent.updatedAt) {
-            pendingStudentSaves.delete(studentId);
-          }
-        })
-      ]);
+      });
 
-  await commitFirestoreFast(writePromise, OperationType.WRITE, path);
+  const [sqlResult, fbResult] = await Promise.allSettled([
+    sqlMirror,
+    commitFirestoreFast(fsWrite, OperationType.WRITE, path)
+  ]);
+  const sqlSaved = sqlResult.status === 'fulfilled' && Boolean(sqlResult.value);
+  if (!sqlSaved && fbResult.status === 'rejected' && !isFirestoreQuotaExhausted()) {
+    throw fbResult.reason;
+  }
   return mergedStudent;
 }
 
@@ -9550,12 +10948,15 @@ export async function fetchStudentTermReport(
       getFirebaseIdToken
     ).catch(() => null);
 
-    const fsPromise = (async () => {
-      if (isFirestoreQuotaExhausted()) return null;
+    const fsPromise = (async (): Promise<{ report: StudentTermReportData | null; isFromServer: boolean }> => {
+      if (isFirestoreQuotaExhausted()) return { report: null, isFromServer: false };
       const docRef = doc(db, 'termReports', reportDocId);
       const snap = await getDocServerWithFallback(docRef, 3000);
       if (snap.exists()) {
-        return { id: snap.id, ...snap.data() } as StudentTermReportData;
+        return {
+          report: { id: snap.id, ...snap.data() } as StudentTermReportData,
+          isFromServer: !snap.metadata.fromCache
+        };
       }
 
       if (normAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm)) {
@@ -9576,17 +10977,37 @@ export async function fetchStudentTermReport(
             }
           }
         });
-        return matchedAdmReport;
+        return { report: matchedAdmReport, isFromServer: !snap.metadata.fromCache && !admSnap.metadata.fromCache };
       }
-      return null;
+      return { report: null, isFromServer: !snap.metadata.fromCache };
     })();
 
-    const [sqlReports, fsReport] = await Promise.all([sqlPromise, fsPromise]);
+    const [sqlReports, fsResult] = await Promise.all([sqlPromise, fsPromise]);
+    const fsReport = fsResult.report;
+    const matchingSqlReports: StudentTermReportData[] = [];
     if (Array.isArray(sqlReports)) {
-      sqlReports.forEach(r => considerReport(r));
+      sqlReports.forEach(r => {
+        if (!r?.id) return;
+        const idOk = r.id === reportDocId || r.studentId === studentId;
+        const admOk = Boolean(normAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm) && (r.admissionNumber || '').trim().toUpperCase() === normAdm);
+        const termMatch = !targetTermNorm || normalizeTermCode(r.term) === targetTermNorm;
+        const sessMatch = !targetSessNorm || normalizeSessionCode(r.academicSession) === targetSessNorm;
+        if ((idOk || admOk) && termMatch && sessMatch) {
+          matchingSqlReports.push(r);
+          considerReport(r);
+        }
+      });
     }
     considerReport(fsReport);
     considerReport(dirtyDraft);
+
+    if (fsResult.isFromServer && Array.isArray(sqlReports)) {
+      void mirrorTermReportsDiffBetweenDatabases(
+        fsReport ? [fsReport] : [],
+        matchingSqlReports,
+        false
+      ).catch(() => {});
+    }
 
     if (latestReport) {
       const winner = latestReport as StudentTermReportData;
@@ -9743,9 +11164,11 @@ export async function fetchClassTermReports(
 
     const [sqlReports, { snap, isAuthoritative }] = await Promise.all([sqlPromise, fsPromise]);
 
+    const sqlMatched: StudentTermReportData[] = [];
     if (Array.isArray(sqlReports)) {
       sqlReports.forEach(r => {
         if (matchesClassTerm(r)) {
+          sqlMatched.push(r);
           const prev = mergedMap[r.id];
           if (!prev || new Date(r.updatedAt || 0).getTime() >= new Date(prev.updatedAt || 0).getTime()) {
             mergedMap[r.id] = r;
@@ -9754,10 +11177,12 @@ export async function fetchClassTermReports(
       });
     }
 
+    const fsMatched: StudentTermReportData[] = [];
     if (snap) {
       snap.forEach(d => {
         const r = { id: d.id, ...d.data() } as StudentTermReportData;
         if (matchesClassTerm(r)) {
+          fsMatched.push(r);
           const prev = mergedMap[r.id];
           if (!prev || new Date(r.updatedAt || 0).getTime() >= new Date(prev.updatedAt || 0).getTime()) {
             mergedMap[r.id] = r;
@@ -9774,6 +11199,10 @@ export async function fetchClassTermReports(
         }
       }
     });
+
+    if (isAuthoritative && !isFirestoreQuotaExhausted() && Array.isArray(sqlReports)) {
+      void mirrorTermReportsDiffBetweenDatabases(fsMatched, sqlMatched, false).catch(() => {});
+    }
 
     if (isAuthoritative || Array.isArray(sqlReports)) {
       const others = allLocal.filter(r => !matchesClassTerm(r));
@@ -10146,7 +11575,11 @@ export async function gradeSubmissionTheoryScores(
     gradedAt: nowIso
   });
 
+  const fsPayload = toFirestoreSafeEntityPayload('submissions', updated as unknown as Record<string, unknown>, {
+    omitEmptySecrets: false
+  });
   pendingSubmissionSaves.set(submissionId, updated);
+  stageEntityForFirestoreSync('submissions', submissionId, fsPayload);
   const localList = readLocalSubmissionsList();
   const idx = localList.findIndex(s => s.id === submissionId);
   if (idx >= 0) {
@@ -10157,14 +11590,28 @@ export async function gradeSubmissionTheoryScores(
   writeLocalSubmissionsList(localList);
   broadcastExamSync('SUBMISSIONS_UPDATED', { submissionId, examId: updated.examId });
 
-  await commitFirestoreFast(
-    setDoc(doc(db, 'submissions', submissionId), updated, { merge: true }),
-    OperationType.UPDATE,
-    `submissions/${submissionId}`,
-    3500
-  ).finally(() => {
+  const sqlPromise = savePortalEntitiesToCloudSql(
+    'submissions',
+    [updated as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
+  const fsWritePromise = isFirestoreQuotaExhausted()
+    ? Promise.reject(new Error('resource-exhausted: Firestore quota exhausted'))
+    : commitFirestoreFast(
+        setDoc(doc(db, 'submissions', submissionId), fsPayload, { merge: true }).then(() => {
+          clearEntityFromFirestoreOutbox('submissions', submissionId);
+          pendingSubmissionSaves.delete(submissionId);
+        }),
+        OperationType.UPDATE,
+        `submissions/${submissionId}`,
+        3500
+      );
+
+  const [sqlRes] = await Promise.allSettled([sqlPromise, fsWritePromise]);
+  if (sqlRes.status === 'fulfilled' && sqlRes.value) {
     pendingSubmissionSaves.delete(submissionId);
-  });
+  }
 
   try {
     await syncCbtSubmissionToReportSheet(updated);
@@ -10231,40 +11678,85 @@ export async function fetchAttendanceRecords(
   forceServer = false
 ): Promise<AttendanceRecord[]> {
   const map = new Map<string, AttendanceRecord>();
-  readLocalAttendanceRecords().forEach(r => map.set(r.id, r));
+  const allLocal = readLocalAttendanceRecords();
+  allLocal.forEach(r => map.set(r.id, r));
 
   const normClass = normalizeClassCode(classGrade) || '*';
   const lastFetched = attendanceFetchCache.get(normClass) || 0;
-  const shouldFetchRemote = (forceServer || Date.now() - lastFetched > 120_000) && !isFirestoreQuotaExhausted();
+  const shouldFetchFs = (forceServer || Date.now() - lastFetched > 120_000) && !isFirestoreQuotaExhausted();
 
-  if (shouldFetchRemote) {
-    try {
-      const variants = classGrade ? expandClassGradeVariants(classGrade) : [];
-      const q =
-        variants.length === 1
-          ? query(collection(db, 'attendance_records'), where('classGrade', '==', variants[0]), limit(250))
-          : variants.length > 1
-          ? query(collection(db, 'attendance_records'), where('classGrade', 'in', variants), limit(250))
-          : query(collection(db, 'attendance_records'), limit(500));
-      const snap = forceServer ? await getDocsServerWithFallback(q, 3500) : await getDocs(q);
+  const matchesAttFilter = (r: AttendanceRecord) => {
+    if (classGrade && normalizeClassCode(r.classGrade) !== normClass) return false;
+    if (academicSession && r.academicSession !== academicSession) return false;
+    if (term && r.term !== term) return false;
+    return true;
+  };
+
+  try {
+    const sqlPromise = fetchPortalEntitiesFromCloudSql<AttendanceRecord>('attendance_records', getFirebaseIdToken).catch(() => null);
+    const fsPromise = shouldFetchFs
+      ? (() => {
+          const variants = classGrade ? expandClassGradeVariants(classGrade) : [];
+          const q =
+            variants.length === 1
+              ? query(collection(db, 'attendance_records'), where('classGrade', '==', variants[0]), limit(250))
+              : variants.length > 1
+              ? query(collection(db, 'attendance_records'), where('classGrade', 'in', variants), limit(250))
+              : query(collection(db, 'attendance_records'), limit(500));
+          return (forceServer ? getDocsServerWithFallback(q, 3500) : getDocs(q)).catch(err => {
+            reportFirestoreQuotaIfNeeded(err);
+            return null;
+          });
+        })()
+      : Promise.resolve(null);
+
+    const [sqlRecords, snap] = await Promise.all([sqlPromise, fsPromise]);
+
+    const pickNewerAtt = (existing: AttendanceRecord | undefined, incoming: AttendanceRecord): AttendanceRecord => {
+      if (!existing) return incoming;
+      return getEntityTimestampMs(incoming as unknown as Record<string, unknown>) >=
+        getEntityTimestampMs(existing as unknown as Record<string, unknown>)
+        ? incoming
+        : existing;
+    };
+
+    const matchingSql: AttendanceRecord[] = [];
+    if (Array.isArray(sqlRecords)) {
+      sqlRecords.forEach(r => {
+        if (!r?.id) return;
+        map.set(r.id, pickNewerAtt(map.get(r.id), r));
+        if (matchesAttFilter(r)) matchingSql.push(r);
+      });
+    }
+
+    const fsMatched: AttendanceRecord[] = [];
+    if (snap) {
       snap.forEach(d => {
         const rec = { id: d.id, ...d.data() } as AttendanceRecord;
-        map.set(d.id, rec);
+        map.set(d.id, pickNewerAtt(map.get(d.id), rec));
+        if (matchesAttFilter(rec)) fsMatched.push(rec);
       });
       attendanceFetchCache.set(normClass, Date.now());
-      writeLocalAttendanceRecords(Array.from(map.values()));
-    } catch (err) {
-      reportFirestoreQuotaIfNeeded(err);
     }
+
+    if (Array.isArray(sqlRecords) || snap) {
+      writeLocalAttendanceRecords(Array.from(map.values()));
+    }
+
+    if (snap && !snap.metadata.fromCache && Array.isArray(sqlRecords)) {
+      void mirrorCollectionDiffBetweenDatabases(
+        'attendance_records',
+        fsMatched as unknown as Array<Record<string, unknown>>,
+        matchingSql as unknown as Array<Record<string, unknown>>,
+        { force: forceServer }
+      ).catch(() => {});
+    }
+  } catch (err) {
+    reportFirestoreQuotaIfNeeded(err);
   }
 
   return Array.from(map.values())
-    .filter(r => {
-      if (classGrade && normalizeClassCode(r.classGrade) !== normClass) return false;
-      if (academicSession && r.academicSession !== academicSession) return false;
-      if (term && r.term !== term) return false;
-      return true;
-    })
+    .filter(matchesAttFilter)
     .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 }
 
@@ -10274,6 +11766,10 @@ export async function saveAttendanceRecord(record: AttendanceRecord): Promise<At
     id: record.id || buildAttendanceRecordId(record.date, record.classGrade, record.academicSession, record.term),
     updatedAt: new Date().toISOString()
   });
+  const fsPayload = toFirestoreSafeEntityPayload('attendance_records', clean as unknown as Record<string, unknown>, {
+    omitEmptySecrets: false
+  });
+  stageEntityForFirestoreSync('attendance_records', clean.id, fsPayload);
 
   const local = readLocalAttendanceRecords();
   const idx = local.findIndex(r => r.id === clean.id);
@@ -10283,12 +11779,24 @@ export async function saveAttendanceRecord(record: AttendanceRecord): Promise<At
   writeLocalAttendanceRecords(local);
   broadcastEntitySync('attendanceUpdated', 'ATTENDANCE_UPDATED', { recordId: clean.id });
 
-  await commitFirestoreFast(
-    setDoc(doc(db, 'attendance_records', clean.id), clean, { merge: true }),
-    OperationType.WRITE,
-    `attendance_records/${clean.id}`,
-    3000
-  );
+  const sqlPromise = savePortalEntitiesToCloudSql(
+    'attendance_records',
+    [clean as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
+  const writePromise = setDoc(doc(db, 'attendance_records', clean.id), fsPayload, { merge: true }).then(() => {
+    clearEntityFromFirestoreOutbox('attendance_records', clean.id, clean.updatedAt);
+  });
+
+  const [sqlResult, fbResult] = await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(writePromise, OperationType.WRITE, `attendance_records/${clean.id}`, 3000)
+  ]);
+  const sqlSaved = sqlResult.status === 'fulfilled' && Boolean(sqlResult.value);
+  if (!sqlSaved && fbResult.status === 'rejected') {
+    throw fbResult.reason;
+  }
   return clean;
 }
 
@@ -10381,32 +11889,79 @@ export async function fetchClassTimetables(
 
   const normClass = normalizeClassCode(classGrade) || '*';
   const lastFetched = timetableFetchCache.get(normClass) || 0;
-  const shouldFetchRemote = (forceServer || Date.now() - lastFetched > 180_000) && !isFirestoreQuotaExhausted();
+  const shouldFetchFs = (forceServer || Date.now() - lastFetched > 180_000) && !isFirestoreQuotaExhausted();
 
-  if (shouldFetchRemote) {
-    try {
-      const variants = classGrade ? expandClassGradeVariants(classGrade) : [];
-      const q =
-        variants.length === 1
-          ? query(collection(db, 'class_timetables'), where('classGrade', '==', variants[0]), limit(50))
-          : variants.length > 1
-          ? query(collection(db, 'class_timetables'), where('classGrade', 'in', variants), limit(50))
-          : query(collection(db, 'class_timetables'), limit(200));
-      const snap = forceServer ? await getDocsServerWithFallback(q, 3500) : await getDocs(q);
-      snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as ClassTimetable));
-      timetableFetchCache.set(normClass, Date.now());
-      writeLocalTimetables(Array.from(map.values()));
-    } catch (err) {
-      reportFirestoreQuotaIfNeeded(err);
-    }
-  }
-
-  return Array.from(map.values()).filter(t => {
+  const matchesTtFilter = (t: ClassTimetable) => {
     if (classGrade && normalizeClassCode(t.classGrade) !== normClass) return false;
     if (academicSession && t.academicSession !== academicSession) return false;
     if (term && t.term !== term) return false;
     return true;
-  });
+  };
+
+  try {
+    const sqlPromise = fetchPortalEntitiesFromCloudSql<ClassTimetable>('class_timetables', getFirebaseIdToken).catch(() => null);
+    const fsPromise = shouldFetchFs
+      ? (() => {
+          const variants = classGrade ? expandClassGradeVariants(classGrade) : [];
+          const q =
+            variants.length === 1
+              ? query(collection(db, 'class_timetables'), where('classGrade', '==', variants[0]), limit(50))
+              : variants.length > 1
+              ? query(collection(db, 'class_timetables'), where('classGrade', 'in', variants), limit(50))
+              : query(collection(db, 'class_timetables'), limit(200));
+          return (forceServer ? getDocsServerWithFallback(q, 3500) : getDocs(q)).catch(err => {
+            reportFirestoreQuotaIfNeeded(err);
+            return null;
+          });
+        })()
+      : Promise.resolve(null);
+
+    const [sqlTimetables, snap] = await Promise.all([sqlPromise, fsPromise]);
+
+    const pickNewerTt = (existing: ClassTimetable | undefined, incoming: ClassTimetable): ClassTimetable => {
+      if (!existing) return incoming;
+      return getEntityTimestampMs(incoming as unknown as Record<string, unknown>) >=
+        getEntityTimestampMs(existing as unknown as Record<string, unknown>)
+        ? incoming
+        : existing;
+    };
+
+    const matchingSql: ClassTimetable[] = [];
+    if (Array.isArray(sqlTimetables)) {
+      sqlTimetables.forEach(t => {
+        if (!t?.id) return;
+        map.set(t.id, pickNewerTt(map.get(t.id), t));
+        if (matchesTtFilter(t)) matchingSql.push(t);
+      });
+    }
+
+    const fsMatched: ClassTimetable[] = [];
+    if (snap) {
+      snap.forEach(d => {
+        const rec = { id: d.id, ...d.data() } as ClassTimetable;
+        map.set(d.id, pickNewerTt(map.get(d.id), rec));
+        if (matchesTtFilter(rec)) fsMatched.push(rec);
+      });
+      timetableFetchCache.set(normClass, Date.now());
+    }
+
+    if (Array.isArray(sqlTimetables) || snap) {
+      writeLocalTimetables(Array.from(map.values()));
+    }
+
+    if (snap && !snap.metadata.fromCache && Array.isArray(sqlTimetables)) {
+      void mirrorCollectionDiffBetweenDatabases(
+        'class_timetables',
+        fsMatched as unknown as Array<Record<string, unknown>>,
+        matchingSql as unknown as Array<Record<string, unknown>>,
+        { force: forceServer }
+      ).catch(() => {});
+    }
+  } catch (err) {
+    reportFirestoreQuotaIfNeeded(err);
+  }
+
+  return Array.from(map.values()).filter(matchesTtFilter);
 }
 
 export async function saveClassTimetable(timetable: ClassTimetable): Promise<ClassTimetable> {
@@ -10415,6 +11970,10 @@ export async function saveClassTimetable(timetable: ClassTimetable): Promise<Cla
     id: timetable.id || buildTimetableId(timetable.classGrade, timetable.academicSession, timetable.term),
     updatedAt: new Date().toISOString()
   });
+  const fsPayload = toFirestoreSafeEntityPayload('class_timetables', clean as unknown as Record<string, unknown>, {
+    omitEmptySecrets: false
+  });
+  stageEntityForFirestoreSync('class_timetables', clean.id, fsPayload);
 
   const local = readLocalTimetables();
   const idx = local.findIndex(t => t.id === clean.id);
@@ -10424,12 +11983,24 @@ export async function saveClassTimetable(timetable: ClassTimetable): Promise<Cla
   writeLocalTimetables(local);
   broadcastEntitySync('timetablesUpdated', 'TIMETABLES_UPDATED', { timetableId: clean.id });
 
-  await commitFirestoreFast(
-    setDoc(doc(db, 'class_timetables', clean.id), clean, { merge: true }),
-    OperationType.WRITE,
-    `class_timetables/${clean.id}`,
-    3000
-  );
+  const sqlPromise = savePortalEntitiesToCloudSql(
+    'class_timetables',
+    [clean as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
+  const writePromise = setDoc(doc(db, 'class_timetables', clean.id), fsPayload, { merge: true }).then(() => {
+    clearEntityFromFirestoreOutbox('class_timetables', clean.id, clean.updatedAt);
+  });
+
+  const [sqlResult, fbResult] = await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(writePromise, OperationType.WRITE, `class_timetables/${clean.id}`, 3000)
+  ]);
+  const sqlSaved = sqlResult.status === 'fulfilled' && Boolean(sqlResult.value);
+  if (!sqlSaved && fbResult.status === 'rejected') {
+    throw fbResult.reason;
+  }
   return clean;
 }
 
@@ -10520,29 +12091,76 @@ export async function fetchFeeRecords(
 
   const cacheKey = studentIdFilter || '*';
   const lastFetched = feeFetchCache.get(cacheKey) || 0;
-  const shouldFetchRemote = (forceServer || Date.now() - lastFetched > 120_000) && !isFirestoreQuotaExhausted();
+  const shouldFetchFs = (forceServer || Date.now() - lastFetched > 120_000) && !isFirestoreQuotaExhausted();
 
-  if (shouldFetchRemote) {
-    try {
-      const q = studentIdFilter
-        ? query(collection(db, 'fee_records'), where('studentId', '==', studentIdFilter), limit(50))
-        : query(collection(db, 'fee_records'), limit(1500));
-      const snap = forceServer ? await getDocsServerWithFallback(q, 3500) : await getDocs(q);
-      snap.forEach(d => map.set(d.id, { id: d.id, ...d.data() } as FeeRecord));
-      feeFetchCache.set(cacheKey, Date.now());
-      writeLocalFeeRecords(Array.from(map.values()));
-    } catch (err) {
-      reportFirestoreQuotaIfNeeded(err);
+  const matchesFeeFilter = (r: FeeRecord) => {
+    if (studentIdFilter && r.studentId !== studentIdFilter) return false;
+    if (academicSession && r.academicSession !== academicSession) return false;
+    if (term && r.term !== term) return false;
+    return true;
+  };
+
+  try {
+    const sqlPromise = fetchPortalEntitiesFromCloudSql<FeeRecord>('fee_records', getFirebaseIdToken).catch(() => null);
+    const fsPromise = shouldFetchFs
+      ? (() => {
+          const q = studentIdFilter
+            ? query(collection(db, 'fee_records'), where('studentId', '==', studentIdFilter), limit(50))
+            : query(collection(db, 'fee_records'), limit(1500));
+          return (forceServer ? getDocsServerWithFallback(q, 3500) : getDocs(q)).catch(err => {
+            reportFirestoreQuotaIfNeeded(err);
+            return null;
+          });
+        })()
+      : Promise.resolve(null);
+
+    const [sqlFees, snap] = await Promise.all([sqlPromise, fsPromise]);
+
+    const pickNewerFee = (existing: FeeRecord | undefined, incoming: FeeRecord): FeeRecord => {
+      if (!existing) return incoming;
+      return getEntityTimestampMs(incoming as unknown as Record<string, unknown>) >=
+        getEntityTimestampMs(existing as unknown as Record<string, unknown>)
+        ? incoming
+        : existing;
+    };
+
+    const matchingSql: FeeRecord[] = [];
+    if (Array.isArray(sqlFees)) {
+      sqlFees.forEach(r => {
+        if (!r?.id) return;
+        map.set(r.id, pickNewerFee(map.get(r.id), r));
+        if (matchesFeeFilter(r)) matchingSql.push(r);
+      });
     }
+
+    const fsMatched: FeeRecord[] = [];
+    if (snap) {
+      snap.forEach(d => {
+        const rec = { id: d.id, ...d.data() } as FeeRecord;
+        map.set(d.id, pickNewerFee(map.get(d.id), rec));
+        if (matchesFeeFilter(rec)) fsMatched.push(rec);
+      });
+      feeFetchCache.set(cacheKey, Date.now());
+    }
+
+    if (Array.isArray(sqlFees) || snap) {
+      writeLocalFeeRecords(Array.from(map.values()));
+    }
+
+    if (snap && !snap.metadata.fromCache && Array.isArray(sqlFees)) {
+      void mirrorCollectionDiffBetweenDatabases(
+        'fee_records',
+        fsMatched as unknown as Array<Record<string, unknown>>,
+        matchingSql as unknown as Array<Record<string, unknown>>,
+        { force: forceServer }
+      ).catch(() => {});
+    }
+  } catch (err) {
+    reportFirestoreQuotaIfNeeded(err);
   }
 
   return Array.from(map.values())
-    .filter(r => {
-      if (studentIdFilter && r.studentId !== studentIdFilter) return false;
-      if (academicSession && r.academicSession !== academicSession) return false;
-      if (term && r.term !== term) return false;
-      return true;
-    })
+    .filter(matchesFeeFilter)
     .sort((a, b) => (a.studentName || '').localeCompare(b.studentName || ''));
 }
 
@@ -10579,6 +12197,10 @@ export async function saveFeeRecord(record: FeeRecord): Promise<FeeRecord> {
     paymentHistory: history,
     updatedAt: new Date().toISOString()
   });
+  const fsPayload = toFirestoreSafeEntityPayload('fee_records', clean as unknown as Record<string, unknown>, {
+    omitEmptySecrets: false
+  });
+  stageEntityForFirestoreSync('fee_records', clean.id, fsPayload);
 
   const local = readLocalFeeRecords();
   const idx = local.findIndex(r => r.id === clean.id);
@@ -10588,12 +12210,24 @@ export async function saveFeeRecord(record: FeeRecord): Promise<FeeRecord> {
   writeLocalFeeRecords(local);
   broadcastEntitySync('feeRecordsUpdated', 'FEE_RECORDS_UPDATED', { feeId: clean.id });
 
-  await commitFirestoreFast(
-    setDoc(doc(db, 'fee_records', clean.id), clean, { merge: true }),
-    OperationType.WRITE,
-    `fee_records/${clean.id}`,
-    3000
-  );
+  const sqlPromise = savePortalEntitiesToCloudSql(
+    'fee_records',
+    [clean as unknown as { id: string } & Record<string, unknown>],
+    getFirebaseIdToken
+  ).catch(() => false);
+
+  const writePromise = setDoc(doc(db, 'fee_records', clean.id), fsPayload, { merge: true }).then(() => {
+    clearEntityFromFirestoreOutbox('fee_records', clean.id, clean.updatedAt);
+  });
+
+  const [sqlResult, fbResult] = await Promise.allSettled([
+    sqlPromise,
+    commitFirestoreFast(writePromise, OperationType.WRITE, `fee_records/${clean.id}`, 3000)
+  ]);
+  const sqlSaved = sqlResult.status === 'fulfilled' && Boolean(sqlResult.value);
+  if (!sqlSaved && fbResult.status === 'rejected') {
+    throw fbResult.reason;
+  }
 
   // Sync optional bursary result-withhold rule automatically onto Student profile
   if (clean.autoWithholdIfOwing !== undefined) {
@@ -10649,13 +12283,19 @@ export async function recordFeePayment(
 }
 
 export async function deleteFeeRecord(feeId: string): Promise<void> {
+  stageEntityDeleteForFirestoreSync('fee_records', [feeId]);
   const next = readLocalFeeRecords().filter(r => r.id !== feeId);
   feeFetchCache.clear();
   writeLocalFeeRecords(next);
   broadcastEntitySync('feeRecordsUpdated', 'FEE_RECORDS_UPDATED', { feeId, deleted: true });
-  try {
-    await commitFirestoreFast(deleteDoc(doc(db, 'fee_records', feeId)), OperationType.DELETE, `fee_records/${feeId}`);
-  } catch {}
+  const sqlDel = deletePortalEntityInCloudSql('fee_records', feeId, getFirebaseIdToken).catch(() => false);
+  const fsDel = deleteDoc(doc(db, 'fee_records', feeId)).then(() => {
+    clearEntityDeleteFromFirestoreOutbox('fee_records', [feeId]);
+  });
+  await Promise.allSettled([
+    sqlDel,
+    commitFirestoreFast(fsDel, OperationType.DELETE, `fee_records/${feeId}`)
+  ]);
 }
 
 export function subscribeFeeRecords(

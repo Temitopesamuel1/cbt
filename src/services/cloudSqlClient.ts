@@ -270,16 +270,22 @@ export async function saveTermReportsToCloudSql(
   return Boolean(data && data.durable === true && typeof data.savedCount === 'number');
 }
 
+export type PortalEntityCollection =
+  | 'admins'
+  | 'staff'
+  | 'students'
+  | 'subjects'
+  | 'classes'
+  | 'examinations'
+  | 'submissions'
+  | 'settings'
+  | 'lesson_notes'
+  | 'attendance_records'
+  | 'class_timetables'
+  | 'fee_records';
+
 export async function fetchPortalEntitiesFromCloudSql<T>(
-  collection:
-    | 'admins'
-    | 'staff'
-    | 'students'
-    | 'subjects'
-    | 'classes'
-    | 'examinations'
-    | 'submissions'
-    | 'settings',
+  collection: PortalEntityCollection,
   getFirebaseToken: FirebaseTokenGetter
 ): Promise<T[] | null> {
   const data = await authedJsonFetch<{ items?: T[]; durable?: boolean }>(
@@ -290,15 +296,7 @@ export async function fetchPortalEntitiesFromCloudSql<T>(
 }
 
 export async function savePortalEntitiesToCloudSql(
-  collection:
-    | 'admins'
-    | 'staff'
-    | 'students'
-    | 'subjects'
-    | 'classes'
-    | 'examinations'
-    | 'submissions'
-    | 'settings',
+  collection: PortalEntityCollection,
   items: Array<{ id: string } & Record<string, unknown>>,
   getFirebaseToken: FirebaseTokenGetter
 ): Promise<boolean> {
@@ -316,15 +314,7 @@ export async function savePortalEntitiesToCloudSql(
 }
 
 export async function deletePortalEntityInCloudSql(
-  collection:
-    | 'admins'
-    | 'staff'
-    | 'students'
-    | 'subjects'
-    | 'classes'
-    | 'examinations'
-    | 'submissions'
-    | 'settings',
+  collection: PortalEntityCollection,
   id: string,
   getFirebaseToken: FirebaseTokenGetter
 ): Promise<boolean> {

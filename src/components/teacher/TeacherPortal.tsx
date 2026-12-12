@@ -107,7 +107,10 @@ import {
   logoutTeacher,
   reconcileExamTargetComponentInBroadsheet,
   renumberExamQuestions,
-  hasDuplicateOrGappedQuestionNumbers
+  hasDuplicateOrGappedQuestionNumbers,
+  syncCloudSqlAndFirestore,
+  syncDeviceSnapshotToCloudSql,
+  hasPendingDualSyncOutbox
 } from '../../services/firebase';
 
 interface TeacherPortalProps {
@@ -468,8 +471,31 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       if (fetchedStudents) setStudents(fetchedStudents);
       if (fetchedSettings) setSettings(fetchedSettings);
       if (includeSubmissions) await loadTeacherSubmissions(forceServer);
+
+      void syncDeviceSnapshotToCloudSql('teacher', forceServer);
+      if (forceServer || hasPendingDualSyncOutbox()) {
+        const syncRes = await syncCloudSqlAndFirestore(forceServer);
+        if (forceServer) {
+          if (syncRes.firestoreQuotaBlocked) {
+            showToast(
+              `Primary database synced. Secondary copy queued (${syncRes.queuedForFirestore} pending daily quota reset).`,
+              'success'
+            );
+          } else if (syncRes.syncedToSql > 0 || syncRes.syncedToFirestore > 0) {
+            showToast(
+              `Both databases synced cleanly (${syncRes.syncedToSql} to Cloud SQL, ${syncRes.syncedToFirestore} to Firebase).`,
+              'success'
+            );
+          } else {
+            showToast('Both databases refreshed and up to date.', 'success');
+          }
+        }
+      }
     } catch (err) {
       console.warn('Teacher data load warning:', err);
+      if (forceServer) {
+        showToast('Refresh completed with partial connectivity.', 'error');
+      }
     } finally {
       setLoading(false);
     }
