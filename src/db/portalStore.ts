@@ -531,14 +531,14 @@ export async function queryTermReports(filters: {
 export async function upsertTermReportsBatch(reports: StudentTermReportData[]): Promise<void> {
   if (!reports || reports.length === 0) return;
   const nowIso = new Date().toISOString();
-  for (const rep of reports) {
-    if (rep && rep.id) {
-      memTermReports.set(rep.id, { ...rep, updatedAt: rep.updatedAt || nowIso });
-    }
-  }
   if (!isSqlConfigured) {
     if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
+    for (const rep of reports) {
+      if (rep?.id) {
+        memTermReports.set(rep.id, { ...rep, updatedAt: rep.updatedAt || nowIso });
+      }
     }
     return;
   }
