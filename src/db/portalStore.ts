@@ -608,33 +608,32 @@ export async function upsertTermReportsBatch(reports: StudentTermReportData[]): 
     return;
   }
   try {
-    for (const rep of reports) {
-      if (!rep || !rep.id) continue;
-      const cleanUpdatedAt = rep.updatedAt || nowIso;
-      await db
-        .insert(termReports)
-        .values({
-          id: rep.id,
-          studentId: rep.studentId,
-          admissionNumber: rep.admissionNumber || '',
-          classGrade: rep.classGrade || '',
-          academicSession: rep.academicSession || '',
-          term: rep.term || '',
-          payload: rep as unknown as Record<string, unknown>,
-          updatedAt: cleanUpdatedAt
-        })
-        .onConflictDoUpdate({
-          target: termReports.id,
-          set: {
-            studentId: rep.studentId,
-            admissionNumber: rep.admissionNumber || '',
-            classGrade: rep.classGrade || '',
-            academicSession: rep.academicSession || '',
-            term: rep.term || '',
-            payload: rep as unknown as Record<string, unknown>,
-            updatedAt: cleanUpdatedAt
-          }
-        });
+    const rows = reports
+      .filter((rep): rep is StudentTermReportData => Boolean(rep?.id))
+      .map(rep => ({
+        id: rep.id,
+        studentId: rep.studentId,
+        admissionNumber: rep.admissionNumber || '',
+        classGrade: rep.classGrade || '',
+        academicSession: rep.academicSession || '',
+        term: rep.term || '',
+        payload: { ...rep, updatedAt: rep.updatedAt || nowIso } as unknown as Record<string, unknown>,
+        updatedAt: rep.updatedAt || nowIso
+      }));
+
+    if (rows.length > 0) {
+      await db.insert(termReports).values(rows).onConflictDoUpdate({
+        target: termReports.id,
+        set: {
+          studentId: sql`excluded.student_id`,
+          admissionNumber: sql`excluded.admission_number`,
+          classGrade: sql`excluded.class_grade`,
+          academicSession: sql`excluded.academic_session`,
+          term: sql`excluded.term`,
+          payload: sql`excluded.payload`,
+          updatedAt: sql`excluded.updated_at`
+        }
+      });
     }
   } catch (error) {
     console.error('Durable term reports batch save failed:', error);
