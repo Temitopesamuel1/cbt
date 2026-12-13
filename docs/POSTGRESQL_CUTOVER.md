@@ -1,8 +1,10 @@
-# Honeysworld School CBT — PostgreSQL cutover checklist
+# Honeysworld School CBT — PostgreSQL readiness and cutover
 
-## Current architecture
+## Current repository status
 
-Firebase/Firestore remains the existing school-data source during the migration. Supabase PostgreSQL is prepared as the durable backend target. Do not change the production source of truth until a verified migration and rollback plan are complete.
+The application now contains PostgreSQL-backed API paths for portal entities, CA records, term reports, exam questions, and exam attempts. The backend also exposes an authenticated Server-Sent Events endpoint for cross-device refresh notifications.
+
+This does **not** prove that the live Firestore dataset has been fully migrated or that every school feature is exclusively PostgreSQL-backed. Firestore remains in the application for compatibility, background mirroring, selected fallback paths, and legacy listeners. Browser storage is still used as a cache/offline staging area. Do not treat a browser cache or a successful build as proof that a school record is durably saved.
 
 ## Supabase Session Pooler settings
 
@@ -10,7 +12,7 @@ Use the Supabase **Session Pooler** values from the project's Connect panel:
 
 - `SQL_HOST`: pooler hostname
 - `SQL_PORT`: `5432`
-- `SQL_USER`: the pooler username shown by Supabase (typically `postgres.<project-ref>`)
+- `SQL_USER`: pooler username shown by Supabase
 - `SQL_PASSWORD`: database password, stored only as a backend secret
 - `SQL_DB_NAME`: `postgres`
 - `SQL_SSL`: `true`
@@ -19,37 +21,35 @@ Use the Supabase **Session Pooler** values from the project's Connect panel:
 
 Never use a `VITE_` prefix for database credentials. Never put the database password or session secret in frontend code, Git, screenshots, or chat.
 
-## Apply the baseline schema
+## Baseline schema
 
-After the database credentials are securely configured and a backup/empty-project check has been completed, run `migrations/0001_honeysworld_baseline.sql` against the Supabase database. The script is idempotent and does not drop tables or delete records. It creates the existing Drizzle tables and supporting indexes.
+The idempotent `migrations/0001_honeysworld_baseline.sql` creates the Drizzle tables currently defined in `src/db/schema.ts`: users, CA records, term reports, portal entities, exam questions, and exam attempts, plus indexes. It does not copy Firestore records and does not delete existing rows.
 
-Do not run a destructive schema reset or `drizzle-kit push` against a database containing school records.
+Before running it against a non-empty database, take an export/backup and inspect existing table names and row counts. Do not run a destructive reset or `drizzle-kit push` against school data.
 
-## Safe activation sequence
+## Required migration and verification
 
-Keep `REQUIRE_DURABLE_STORAGE` unset (or `false`) while the existing Firestore-backed app is still in service. This avoids breaking current logins while PostgreSQL credentials and schema are being prepared. After the PostgreSQL connection and migrated data have been verified, set the backend-only environment variable `REQUIRE_DURABLE_STORAGE=true`, redeploy, and immediately verify `/api/health/storage` and portal logins. This flag makes storage operations fail closed instead of silently using process memory when PostgreSQL is not configured. Do not enable it before PostgreSQL is confirmed reachable.
+1. Export/backup all source Firestore collections and preserve the original Firestore data.
+2. Migrate in bounded, restartable batches using stable document IDs; do not rely on localStorage snapshots as the migration source.
+3. Reconcile source and destination counts for every collection, including students, staff/admins, classes, subjects, exams, questions, submissions, attempts, CA records, term reports, attendance, timetables, fees, verification records, audit logs, lessons, and chat where retained.
+4. Compare representative document IDs and important fields, including credentials and historical marks. Do not log or expose passwords.
+5. Verify `/api/health/storage` reports configured, connected, schemaReady, and durable as true, with no missing required tables.
+6. Test admin, teacher, and student login from separate devices/browsers.
+7. Test exam question loading, attempt autosave/resume, submission, score calculation, CA entry, term report generation, attendance, fees, and individual result retrieval.
+8. Confirm the SSE stream connects and a change on one device causes the other device to refresh from PostgreSQL.
+9. Test a database outage: writes must show a clear failure and must not be reported as saved merely because a browser cache or Firestore mirror accepted them.
+10. Keep Firestore intact as a rollback copy until all checks pass and a controlled cutover is approved.
 
-## Verification before cutover
+## Durable-storage activation
 
-1. Confirm the backend reports `/api/health/storage` as `configured: true`, `connected: true`, and `durable: true`.
-2. Verify row counts and sample IDs for every migrated collection, CA record, term report, and submission.
-3. Verify login for one admin, one teacher, and one student.
-4. Verify a test exam attempt, submission, score calculation, and individual result retrieval.
-5. Compare Firestore source counts with PostgreSQL destination counts. Keep Firestore intact and available for rollback.
-6. Only after all checks pass, schedule a controlled cutover.
+Keep `REQUIRE_DURABLE_STORAGE` unset (or `false`) until credentials, schema, migration, and cross-device tests are verified. Only then enable `REQUIRE_DURABLE_STORAGE=true` in the backend environment and redeploy. Immediately recheck the storage health endpoint and all portal roles.
 
-## Important current limitation
+## Known engineering limitations to close before declaring completion
 
-This repository change prepares the connection and schema; it does not migrate live Firestore records, provision a paid compute tier, or configure secrets in the AI Studio deployment. Do not declare the school database migrated until the verification steps above pass.
+- The presence of PostgreSQL routes and tables does not establish that every frontend read/write path uses them as the authoritative path.
+- Firestore mirroring and compatibility/fallback code remain; audit each write path to ensure SQL commit succeeds before displaying a saved confirmation.
+- Local/session storage is acceptable for short-lived tokens and cache, but never as the only copy of authoritative school records.
+- The in-process SSE broadcaster is suitable for a single backend process. If the deployment runs multiple backend instances, use a shared PostgreSQL notification mechanism or another shared event bus so clients connected to different instances receive updates.
+- Supabase Free has service limits and is not a substitute for independent backups. Schedule regular encrypted exports and test restoration.
 
-## Backend improvements now in main
-
-- CA and term-report reads apply student/admission filters in PostgreSQL before returning records. Legacy class/session/term normalisation remains in the application filter to avoid excluding older valid records.
-- CA, term-report, and portal-entity batches use multi-row PostgreSQL upserts instead of sequential one-row writes.
-- Portal entity counts use PostgreSQL COUNT rather than loading every entity ID.
-- The durable-storage health endpoint now verifies that all four required tables exist; a successful TCP/database connection alone is not considered ready.
-- The SQL portal collection allowlist includes attempts, result verifications, security audit logs, and chat messages.
-
-## Migration is still a separate required operation
-
-These code changes do not copy live Firestore records. Keep Firestore intact. Do not set `REQUIRE_DURABLE_STORAGE=true` until the database is configured, the baseline migration has been applied, the full source-to-destination record inventory has been reconciled, and cross-device login/result tests pass. A green build is also required before publishing.
+A green CI build confirms compilation only. It does not confirm live database connectivity, migrated data completeness, or production readiness.
