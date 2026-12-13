@@ -25,6 +25,10 @@ After the database credentials are securely configured and a backup/empty-projec
 
 Do not run a destructive schema reset or `drizzle-kit push` against a database containing school records.
 
+## Safe activation sequence
+
+Keep `REQUIRE_DURABLE_STORAGE` unset (or `false`) while the existing Firestore-backed app is still in service. This avoids breaking current logins while PostgreSQL credentials and schema are being prepared. After the PostgreSQL connection and migrated data have been verified, set the backend-only environment variable `REQUIRE_DURABLE_STORAGE=true`, redeploy, and immediately verify `/api/health/storage` and portal logins. This flag makes storage operations fail closed instead of silently using process memory when PostgreSQL is not configured. Do not enable it before PostgreSQL is confirmed reachable.
+
 ## Verification before cutover
 
 1. Confirm the backend reports `/api/health/storage` as `configured: true`, `connected: true`, and `durable: true`.
