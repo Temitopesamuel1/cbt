@@ -27,6 +27,12 @@ The idempotent `migrations/0001_honeysworld_baseline.sql` creates the Drizzle ta
 
 Before running it against a non-empty database, take an export/backup and inspect existing table names and row counts. Do not run a destructive reset or `drizzle-kit push` against school data.
 
+## PostgreSQL-first write confirmation
+
+All write paths that use the shared `assertSqlPrimaryWriteSuccess` guard now require a confirmed PostgreSQL save before returning success. A Firestore mirror or browser cache is never accepted as proof that the authoritative school record was saved. When PostgreSQL fails, the operation returns an explicit error for the user to retry. Any compatibility copy that may have been written to Firestore is identified as non-authoritative.
+
+This intentionally favours data integrity over offline write availability: users must reconnect and retry rather than being told that an offline or Firestore-only change was safely saved to the school database.
+
 ## Required migration and verification
 
 1. Export/backup all source Firestore collections and preserve the original Firestore data.
