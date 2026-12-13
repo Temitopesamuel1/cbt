@@ -366,13 +366,74 @@ export async function upsertCaRecordsBatch(
   if (!incomingList || incomingList.length === 0) return [];
   const upsertMemory = (): StudentAssessmentRecord[] => {
     const saved: StudentAssessmentRecord[] = [];
-    for (const incoming of incomingList) {
-      if (!incoming || !incoming.id) continue;
-      const existingEntry = memCaRecords.get(incoming.id);
-      const existing = existingEntry && !existingEntry.deleted ? existingEntry.record : undefined;
-      const merged = mergeAssessmentPayload(existing, incoming);
-      memCaRecords.set(merged.id, { record: merged, deleted: false });
-      saved.push(merged);
+    const rowsToSave = incomingList
+      .filter((incoming): incoming is Partial<StudentAssessmentRecord> & { id: string } => Boolean(incoming?.id))
+      .map(incoming => {
+        const merged = mergeAssessmentPayload(existingMap.get(incoming.id), incoming);
+        existingMap.set(merged.id, merged);
+        saved.push(merged);
+        return {
+          id: merged.id,
+          studentId: merged.studentId,
+          studentName: merged.studentName,
+          admissionNumber: merged.admissionNumber || '',
+          classGrade: merged.classGrade,
+          subjectId: merged.subjectId,
+          subjectName: merged.subjectName,
+          academicSession: merged.academicSession,
+          term: merged.term,
+          assignmentScore: merged.assignmentScore || 0,
+          firstCaScore: getCaFirst(merged),
+          secondCaScore: getCaSecond(merged),
+          examScore: merged.examScore || 0,
+          totalScore: merged.totalScore || 0,
+          grade: merged.grade || '',
+          remark: merged.remark || '',
+          classAverage: typeof merged.classAverage === 'number' ? merged.classAverage : null,
+          teacherSignature: merged.teacherSignature || 'Signed',
+          teacherComment: merged.teacherComment || '',
+          cbtSubmissionId: merged.cbtSubmissionId || null,
+          isAutoSynced: Boolean(merged.isAutoSynced),
+          explicitlySaved: Boolean(merged.explicitlySaved),
+          manualScoreEdit: Boolean(merged.manualScoreEdit),
+          payload: merged as unknown as Record<string, unknown>,
+          deleted: false,
+          updatedAt: merged.updatedAt
+        };
+      });
+
+    // One parameterized multi-row upsert replaces one round trip per student/subject.
+    if (rowsToSave.length > 0) {
+      await db.insert(caRecords).values(rowsToSave).onConflictDoUpdate({
+        target: caRecords.id,
+        set: {
+          studentId: sql`excluded.student_id`,
+          studentName: sql`excluded.student_name`,
+          admissionNumber: sql`excluded.admission_number`,
+          classGrade: sql`excluded.class_grade`,
+          subjectId: sql`excluded.subject_id`,
+          subjectName: sql`excluded.subject_name`,
+          academicSession: sql`excluded.academic_session`,
+          term: sql`excluded.term`,
+          assignmentScore: sql`excluded.assignment_score`,
+          firstCaScore: sql`excluded.first_ca_score`,
+          secondCaScore: sql`excluded.second_ca_score`,
+          examScore: sql`excluded.exam_score`,
+          totalScore: sql`excluded.total_score`,
+          grade: sql`excluded.grade`,
+          remark: sql`excluded.remark`,
+          classAverage: sql`excluded.class_average`,
+          teacherSignature: sql`excluded.teacher_signature`,
+          teacherComment: sql`excluded.teacher_comment`,
+          cbtSubmissionId: sql`excluded.cbt_submission_id`,
+          isAutoSynced: sql`excluded.is_auto_synced`,
+          explicitlySaved: sql`excluded.explicitly_saved`,
+          manualScoreEdit: sql`excluded.manual_score_edit`,
+          payload: sql`excluded.payload`,
+          deleted: false,
+          updatedAt: sql`excluded.updated_at`
+        }
+      });
     }
     return saved;
   };
