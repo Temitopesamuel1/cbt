@@ -287,7 +287,7 @@ function filterTermReportsList(
 
 export async function getOrCreateUser(uid: string, email: string) {
   if (!isSqlConfigured) {
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
     const existing = memUsers.get(uid);
@@ -320,7 +320,7 @@ export async function queryCaRecords(filters: {
   term?: string;
 }): Promise<StudentAssessmentRecord[]> {
   if (!isSqlConfigured) {
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
     const active = Array.from(memCaRecords.values())
@@ -358,7 +358,7 @@ export async function upsertCaRecordsBatch(
   };
 
   if (!isSqlConfigured) {
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
     return upsertMemory();
@@ -457,7 +457,7 @@ export async function markCaRecordDeleted(recordId: string): Promise<void> {
     memCaRecords.set(recordId, { ...existing, deleted: true });
   }
   if (!isSqlConfigured) {
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
     return;
@@ -481,7 +481,7 @@ export async function queryTermReports(filters: {
   term?: string;
 }): Promise<StudentTermReportData[]> {
   if (!isSqlConfigured) {
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
     return filterTermReportsList(Array.from(memTermReports.values()), filters);
@@ -507,7 +507,7 @@ export async function upsertTermReportsBatch(reports: StudentTermReportData[]): 
     }
   }
   if (!isSqlConfigured) {
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
     return;
@@ -585,7 +585,7 @@ function normalizeEntityPayload(
 
 export async function countAllPortalEntities(collectionName: string): Promise<number> {
   if (!isSqlConfigured) {
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
     return memPortalEntities.get(collectionName)?.size ?? 0;
@@ -613,7 +613,7 @@ export async function queryPortalEntities<T extends { id?: string }>(
       .map(entry => normalizeEntityPayload(collectionName, entry.payload) as unknown as T);
   };
   if (!isSqlConfigured) {
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
     return readMemory();
@@ -646,7 +646,7 @@ export async function upsertPortalEntities(
     collectionName === 'admins' || collectionName === 'staff' || collectionName === 'students';
 
   if (!isSqlConfigured) {
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
     for (const item of items) {
@@ -722,7 +722,7 @@ export async function markPortalEntityDeleted(
     bucket.set(entityId, { ...existing, deleted: true });
   }
   if (!isSqlConfigured) {
-    if (process.env.NODE_ENV === 'production') {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
     return;
