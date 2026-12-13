@@ -90,7 +90,7 @@ export async function getStorageHealth(): Promise<{
       schemaReady: false,
       durable: false,
       required,
-      missingTables: ['users', 'ca_records', 'term_reports', 'portal_entities'],
+      missingTables: ['users', 'ca_records', 'term_reports', 'portal_entities', 'exam_questions', 'exam_attempts'],
       provider: 'memory'
     };
   }
@@ -114,10 +114,12 @@ export async function getStorageHealth(): Promise<{
         to_regclass('public.users') IS NOT NULL AS users,
         to_regclass('public.ca_records') IS NOT NULL AS ca_records,
         to_regclass('public.term_reports') IS NOT NULL AS term_reports,
-        to_regclass('public.portal_entities') IS NOT NULL AS portal_entities
+        to_regclass('public.portal_entities') IS NOT NULL AS portal_entities,
+        to_regclass('public.exam_questions') IS NOT NULL AS exam_questions,
+        to_regclass('public.exam_attempts') IS NOT NULL AS exam_attempts
     `);
     const row = result.rows[0] || {};
-    const missingTables = ['users', 'ca_records', 'term_reports', 'portal_entities']
+    const missingTables = ['users', 'ca_records', 'term_reports', 'portal_entities', 'exam_questions', 'exam_attempts']
       .filter(table => row[table] !== true);
     const schemaReady = missingTables.length === 0;
 
