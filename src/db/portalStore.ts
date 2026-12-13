@@ -364,9 +364,37 @@ export async function upsertCaRecordsBatch(
   incomingList: Array<Partial<StudentAssessmentRecord> & { id: string }>
 ): Promise<StudentAssessmentRecord[]> {
   if (!incomingList || incomingList.length === 0) return [];
-  const upsertMemory = (): StudentAssessmentRecord[] => {
+
+  if (!isSqlConfigured) {
+    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
+      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+    }
     const saved: StudentAssessmentRecord[] = [];
-    const rowsToSave = incomingList
+    for (const incoming of incomingList) {
+      if (!incoming?.id) continue;
+      const existingEntry = memCaRecords.get(incoming.id);
+      const existing = existingEntry && !existingEntry.deleted ? existingEntry.record : undefined;
+      const merged = mergeAssessmentPayload(existing, incoming);
+      memCaRecords.set(merged.id, { record: merged, deleted: false });
+      saved.push(merged);
+    }
+    return saved;
+  }
+
+  try {
+    const ids = Array.from(new Set(incomingList.map(record => record?.id).filter(Boolean)));
+    const existingRows = ids.length
+      ? await db.select().from(caRecords).where(inArray(caRecords.id, ids))
+      : [];
+    const existingMap = new Map<string, StudentAssessmentRecord>();
+    existingRows.forEach(row => {
+      if (!row.deleted && row.payload) {
+        existingMap.set(row.id, row.payload as unknown as StudentAssessmentRecord);
+      }
+    });
+
+    const saved: StudentAssessmentRecord[] = [];
+    const rows = incomingList
       .filter((incoming): incoming is Partial<StudentAssessmentRecord> & { id: string } => Boolean(incoming?.id))
       .map(incoming => {
         const merged = mergeAssessmentPayload(existingMap.get(incoming.id), incoming);
@@ -402,9 +430,9 @@ export async function upsertCaRecordsBatch(
         };
       });
 
-    // One parameterized multi-row upsert replaces one round trip per student/subject.
-    if (rowsToSave.length > 0) {
-      await db.insert(caRecords).values(rowsToSave).onConflictDoUpdate({
+    // One atomic multi-row upsert replaces a database round trip for every record.
+    if (rows.length > 0) {
+      await db.insert(caRecords).values(rows).onConflictDoUpdate({
         target: caRecords.id,
         set: {
           studentId: sql`excluded.student_id`,
@@ -434,96 +462,6 @@ export async function upsertCaRecordsBatch(
           updatedAt: sql`excluded.updated_at`
         }
       });
-    }
-    return saved;
-  };
-
-  if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
-    }
-    return upsertMemory();
-  }
-
-  try {
-    const ids = Array.from(new Set(incomingList.map(r => r.id).filter(Boolean)));
-    const existingRows =
-      ids.length > 0
-        ? await db.select().from(caRecords).where(inArray(caRecords.id, ids))
-        : [];
-    const existingMap = new Map<string, StudentAssessmentRecord>();
-    existingRows.forEach(row => {
-      if (!row.deleted && row.payload) {
-        existingMap.set(row.id, row.payload as unknown as StudentAssessmentRecord);
-      }
-    });
-
-    const saved: StudentAssessmentRecord[] = [];
-    for (const incoming of incomingList) {
-      if (!incoming || !incoming.id) continue;
-      const merged = mergeAssessmentPayload(existingMap.get(incoming.id), incoming);
-      existingMap.set(merged.id, merged);
-      await db
-        .insert(caRecords)
-        .values({
-          id: merged.id,
-          studentId: merged.studentId,
-          studentName: merged.studentName,
-          admissionNumber: merged.admissionNumber || '',
-          classGrade: merged.classGrade,
-          subjectId: merged.subjectId,
-          subjectName: merged.subjectName,
-          academicSession: merged.academicSession,
-          term: merged.term,
-          assignmentScore: merged.assignmentScore || 0,
-          firstCaScore: getCaFirst(merged),
-          secondCaScore: getCaSecond(merged),
-          examScore: merged.examScore || 0,
-          totalScore: merged.totalScore || 0,
-          grade: merged.grade || '',
-          remark: merged.remark || '',
-          classAverage: typeof merged.classAverage === 'number' ? merged.classAverage : null,
-          teacherSignature: merged.teacherSignature || 'Signed',
-          teacherComment: merged.teacherComment || '',
-          cbtSubmissionId: merged.cbtSubmissionId || null,
-          isAutoSynced: Boolean(merged.isAutoSynced),
-          explicitlySaved: Boolean(merged.explicitlySaved),
-          manualScoreEdit: Boolean(merged.manualScoreEdit),
-          payload: merged as unknown as Record<string, unknown>,
-          deleted: false,
-          updatedAt: merged.updatedAt
-        })
-        .onConflictDoUpdate({
-          target: caRecords.id,
-          set: {
-            studentId: merged.studentId,
-            studentName: merged.studentName,
-            admissionNumber: merged.admissionNumber || '',
-            classGrade: merged.classGrade,
-            subjectId: merged.subjectId,
-            subjectName: merged.subjectName,
-            academicSession: merged.academicSession,
-            term: merged.term,
-            assignmentScore: merged.assignmentScore || 0,
-            firstCaScore: getCaFirst(merged),
-            secondCaScore: getCaSecond(merged),
-            examScore: merged.examScore || 0,
-            totalScore: merged.totalScore || 0,
-            grade: merged.grade || '',
-            remark: merged.remark || '',
-            classAverage: typeof merged.classAverage === 'number' ? merged.classAverage : null,
-            teacherSignature: merged.teacherSignature || 'Signed',
-            teacherComment: merged.teacherComment || '',
-            cbtSubmissionId: merged.cbtSubmissionId || null,
-            isAutoSynced: Boolean(merged.isAutoSynced),
-            explicitlySaved: Boolean(merged.explicitlySaved),
-            manualScoreEdit: Boolean(merged.manualScoreEdit),
-            payload: merged as unknown as Record<string, unknown>,
-            deleted: false,
-            updatedAt: merged.updatedAt
-          }
-        });
-      saved.push(merged);
     }
     return saved;
   } catch (error) {
