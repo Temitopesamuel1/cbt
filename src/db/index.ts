@@ -49,20 +49,20 @@ try {
   }
   db = drizzle(pool, { schema });
 } catch {
-  console.warn('[AI Studio] SQL database not configured — using in-memory store');
-  const noOp = {
-    findMany: async () => [],
-    findFirst: async () => null,
-    findUnique: async () => null,
-    create: async (d: any) => d?.data ?? {},
-    update: async (d: any) => d?.data ?? {},
-    delete: async () => ({})
-  };
+  console.warn('[AI Studio] PostgreSQL is not configured; database operations will fail explicitly.');
+  const unavailable = new Proxy(
+    () => {
+      throw new Error('PostgreSQL is not configured. This operation cannot be treated as saved or loaded.');
+    },
+    {
+      get: () => unavailable,
+      apply: () => {
+        throw new Error('PostgreSQL is not configured. This operation cannot be treated as saved or loaded.');
+      }
+    }
+  );
   db = new Proxy({} as ReturnType<typeof drizzle<typeof schema>>, {
-    get: (_, prop) =>
-      prop === 'query'
-        ? new Proxy({}, { get: () => noOp })
-        : () => ({ from: async () => [] })
+    get: () => unavailable
   });
 }
 
