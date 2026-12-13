@@ -332,12 +332,11 @@ export async function queryCaRecords(filters: {
     // Apply selective filters in PostgreSQL so a single-student result request
     // never downloads the entire CA table into the Node process.
     const conditions = [eq(caRecords.deleted, false)];
-    if (filters.classGrade) conditions.push(eq(caRecords.classGrade, filters.classGrade) as never);
+    // Keep legacy class/session/term normalisation in the shared filter function;
+    // these labels have historical variants and exact SQL matching can hide valid results.
     if (filters.subjectId && !filters.subjectId.startsWith('sub_general')) {
       conditions.push(eq(caRecords.subjectId, filters.subjectId) as never);
     }
-    if (filters.academicSession) conditions.push(eq(caRecords.academicSession, filters.academicSession) as never);
-    if (filters.term) conditions.push(eq(caRecords.term, filters.term) as never);
     const studentId = (filters.studentId || '').trim();
     const admissionNumber = (filters.admissionNumber || '').trim();
     if (studentId && admissionNumber) {
@@ -508,9 +507,7 @@ export async function queryTermReports(filters: {
   try {
     // Filter in PostgreSQL before transferring report payloads to the API.
     const conditions = [];
-    if (filters.classGrade) conditions.push(eq(termReports.classGrade, filters.classGrade));
-    if (filters.academicSession) conditions.push(eq(termReports.academicSession, filters.academicSession));
-    if (filters.term) conditions.push(eq(termReports.term, filters.term));
+    // Preserve historical class/session/term label matching in filterTermReportsList.
     const studentId = (filters.studentId || '').trim();
     const admissionNumber = (filters.admissionNumber || '').trim();
     if (studentId && admissionNumber) {
