@@ -129,6 +129,9 @@ export interface ExamAttempt {
   deviceLockLabel?: string;
   lastHeartbeatAt: string;
   retakeGrantedAt?: string;
+  retakeGrantedBy?: string;
+  forceSubmittedBy?: string;
+  forceSubmittedReason?: string;
 }
 
 export interface QuestionResultDetail {

@@ -252,10 +252,6 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
     hasSubmittedRef.current = true;
     setIsSubmitting(true);
 
-    if (timerIntervalRef.current) {
-      clearInterval(timerIntervalRef.current);
-    }
-
     const elapsedSeconds = Math.max(1, Math.round((Date.now() - startTimeRef.current) / 1000));
     const latestAnswers = answersRef.current;
     const latestTheoryAnswers = theoryAnswersRef.current;
@@ -351,8 +347,20 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
     };
 
     try {
-      const docId = await saveSubmission(submissionData);
+      let docId: string;
+      try {
+        docId = await saveSubmission(submissionData);
+      } catch (firstErr) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          throw firstErr;
+        }
+        await new Promise(resolve => setTimeout(resolve, 600));
+        docId = await saveSubmission(submissionData);
+      }
       submissionData.id = docId;
+      if (timerIntervalRef.current) {
+        clearInterval(timerIntervalRef.current);
+      }
       await Promise.all([
         markExamAttemptSubmitted(attemptId).catch(() => {}),
         syncCbtSubmissionToReportSheet(submissionData, exam).catch(err => {
@@ -360,8 +368,21 @@ export const StudentExamScreen: React.FC<StudentExamScreenProps> = ({
         })
       ]);
       localStorage.removeItem(`prime_cbt_attempt_${attemptId}`);
-    } catch (err) {
+    } catch (err: any) {
       console.warn('Submission persistence notice:', err);
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (!isAutoSubmit && isOnline) {
+        hasSubmittedRef.current = false;
+        setIsSubmitting(false);
+        setProctorBanner(
+          err?.message ||
+            'Unable to save exam submission to server database. Please check your connection and click Submit again.'
+        );
+        return;
+      }
+      if (timerIntervalRef.current) {
+        clearInterval(timerIntervalRef.current);
+      }
     }
 
     onCompleteExam(submissionData);

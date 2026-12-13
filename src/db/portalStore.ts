@@ -1,18 +1,28 @@
 import crypto from 'crypto';
-import { and, eq, inArray, or, count, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
 import { db, isSqlConfigured } from './index.ts';
-import { caRecords, portalEntities, termReports, users } from './schema.ts';
+import {
+  caRecords,
+  examAttempts,
+  examQuestions,
+  portalEntities,
+  termReports,
+  users
+} from './schema.ts';
 import {
   calculateGrade,
   formatOrdinalExamLabel,
   hasTeacherEnteredSubjectScores,
   type CbtExamEntry,
   type CbtTargetComponent,
+  type ExamAttempt,
+  type Question,
   type StudentAssessmentRecord,
   type StudentTermReportData
 } from '../types/cbt.ts';
 
 const HASH_PREFIX = 'hwhs_v1:';
+const UPSERT_CHUNK_SIZE = 200;
 
 const normalizeClassCode = (val?: string) =>
   (val || '').trim().toLowerCase().replace(/[\s.\-_]/g, '');
@@ -214,11 +224,13 @@ function mergeAssessmentPayload(
   };
 }
 
-// In-memory fallback store used when Cloud SQL is not configured in the environment
+// In-memory fallback store used ONLY when Cloud SQL is not configured in the environment
 const memUsers = new Map<string, { id: number; uid: string; email: string; createdAt: Date }>();
 const memCaRecords = new Map<string, { record: StudentAssessmentRecord; deleted: boolean }>();
 const memTermReports = new Map<string, StudentTermReportData>();
 const memPortalEntities = new Map<string, Map<string, { payload: Record<string, unknown>; deleted: boolean }>>();
+const memQuestions = new Map<string, Map<string, { payload: Question; deleted: boolean }>>();
+const memAttempts = new Map<string, ExamAttempt>();
 
 function filterCaRecordsList(
   records: StudentAssessmentRecord[],
@@ -287,9 +299,6 @@ function filterTermReportsList(
 
 export async function getOrCreateUser(uid: string, email: string) {
   if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
-    }
     const existing = memUsers.get(uid);
     const entry = { id: existing?.id ?? memUsers.size + 1, uid, email, createdAt: existing?.createdAt ?? new Date() };
     memUsers.set(uid, entry);
@@ -320,35 +329,31 @@ export async function queryCaRecords(filters: {
   term?: string;
 }): Promise<StudentAssessmentRecord[]> {
   if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
-    }
     const active = Array.from(memCaRecords.values())
       .filter(entry => !entry.deleted)
       .map(entry => entry.record);
     return filterCaRecordsList(active, filters);
   }
   try {
-    // Apply selective filters in PostgreSQL so a single-student result request
-    // never downloads the entire CA table into the Node process.
-    const conditions = [eq(caRecords.deleted, false)];
-    // Keep legacy class/session/term normalisation in the shared filter function;
-    // these labels have historical variants and exact SQL matching can hide valid results.
-    if (filters.subjectId && !filters.subjectId.startsWith('sub_general')) {
-      conditions.push(eq(caRecords.subjectId, filters.subjectId) as never);
+    const cleanStuId = (filters.studentId || '').trim();
+    const cleanAdm = (filters.admissionNumber || '').trim();
+
+    let whereClause = eq(caRecords.deleted, false);
+    if (cleanStuId && cleanAdm) {
+      whereClause = and(
+        eq(caRecords.deleted, false),
+        or(eq(caRecords.studentId, cleanStuId), ilike(caRecords.admissionNumber, cleanAdm))
+      )!;
+    } else if (cleanStuId) {
+      whereClause = and(eq(caRecords.deleted, false), eq(caRecords.studentId, cleanStuId))!;
+    } else if (cleanAdm) {
+      whereClause = and(eq(caRecords.deleted, false), ilike(caRecords.admissionNumber, cleanAdm))!;
     }
-    const studentId = (filters.studentId || '').trim();
-    const admissionNumber = (filters.admissionNumber || '').trim();
-    if (studentId && admissionNumber) {
-      conditions.push(or(eq(caRecords.studentId, studentId), eq(caRecords.admissionNumber, admissionNumber)) as never);
-    } else if (studentId) {
-      conditions.push(eq(caRecords.studentId, studentId) as never);
-    } else if (admissionNumber) {
-      conditions.push(eq(caRecords.admissionNumber, admissionNumber) as never);
-    }
-    const rows = await db.select().from(caRecords).where(and(...conditions));
-    // Keep the existing normalisation checks as a compatibility guard for
-    // legacy class/session/term labels while the database narrows the result set.
+
+    const rows = await db
+      .select({ payload: caRecords.payload })
+      .from(caRecords)
+      .where(whereClause);
     return filterCaRecordsList(
       rows.map(row => row.payload as unknown as StudentAssessmentRecord),
       filters
@@ -364,13 +369,19 @@ export async function upsertCaRecordsBatch(
 ): Promise<StudentAssessmentRecord[]> {
   if (!incomingList || incomingList.length === 0) return [];
 
+  // Deduplicate incoming records in order by ID before building a multi-row VALUES statement
+  const dedupedIncomingMap = new Map<string, Partial<StudentAssessmentRecord> & { id: string }>();
+  for (const item of incomingList) {
+    if (!item || !item.id) continue;
+    const prev = dedupedIncomingMap.get(item.id);
+    dedupedIncomingMap.set(item.id, prev ? { ...prev, ...item } : item);
+  }
+  const uniqueIncoming = Array.from(dedupedIncomingMap.values());
+  if (uniqueIncoming.length === 0) return [];
+
   if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
-    }
     const saved: StudentAssessmentRecord[] = [];
-    for (const incoming of incomingList) {
-      if (!incoming?.id) continue;
+    for (const incoming of uniqueIncoming) {
       const existingEntry = memCaRecords.get(incoming.id);
       const existing = existingEntry && !existingEntry.deleted ? existingEntry.record : undefined;
       const merged = mergeAssessmentPayload(existing, incoming);
@@ -381,88 +392,95 @@ export async function upsertCaRecordsBatch(
   }
 
   try {
-    const ids = Array.from(new Set(incomingList.map(record => record?.id).filter(Boolean)));
-    const existingRows = ids.length
-      ? await db.select().from(caRecords).where(inArray(caRecords.id, ids))
-      : [];
+    const ids = uniqueIncoming.map(r => r.id);
     const existingMap = new Map<string, StudentAssessmentRecord>();
-    existingRows.forEach(row => {
-      if (!row.deleted && row.payload) {
-        existingMap.set(row.id, row.payload as unknown as StudentAssessmentRecord);
-      }
-    });
-
-    const saved: StudentAssessmentRecord[] = [];
-    const rows = incomingList
-      .filter((incoming): incoming is Partial<StudentAssessmentRecord> & { id: string } => Boolean(incoming?.id))
-      .map(incoming => {
-        const merged = mergeAssessmentPayload(existingMap.get(incoming.id), incoming);
-        existingMap.set(merged.id, merged);
-        saved.push(merged);
-        return {
-          id: merged.id,
-          studentId: merged.studentId,
-          studentName: merged.studentName,
-          admissionNumber: merged.admissionNumber || '',
-          classGrade: merged.classGrade,
-          subjectId: merged.subjectId,
-          subjectName: merged.subjectName,
-          academicSession: merged.academicSession,
-          term: merged.term,
-          assignmentScore: merged.assignmentScore || 0,
-          firstCaScore: getCaFirst(merged),
-          secondCaScore: getCaSecond(merged),
-          examScore: merged.examScore || 0,
-          totalScore: merged.totalScore || 0,
-          grade: merged.grade || '',
-          remark: merged.remark || '',
-          classAverage: typeof merged.classAverage === 'number' ? merged.classAverage : null,
-          teacherSignature: merged.teacherSignature || 'Signed',
-          teacherComment: merged.teacherComment || '',
-          cbtSubmissionId: merged.cbtSubmissionId || null,
-          isAutoSynced: Boolean(merged.isAutoSynced),
-          explicitlySaved: Boolean(merged.explicitlySaved),
-          manualScoreEdit: Boolean(merged.manualScoreEdit),
-          payload: merged as unknown as Record<string, unknown>,
-          deleted: false,
-          updatedAt: merged.updatedAt
-        };
-      });
-
-    // One atomic multi-row upsert replaces a database round trip for every record.
-    if (rows.length > 0) {
-      await db.insert(caRecords).values(rows).onConflictDoUpdate({
-        target: caRecords.id,
-        set: {
-          studentId: sql`excluded.student_id`,
-          studentName: sql`excluded.student_name`,
-          admissionNumber: sql`excluded.admission_number`,
-          classGrade: sql`excluded.class_grade`,
-          subjectId: sql`excluded.subject_id`,
-          subjectName: sql`excluded.subject_name`,
-          academicSession: sql`excluded.academic_session`,
-          term: sql`excluded.term`,
-          assignmentScore: sql`excluded.assignment_score`,
-          firstCaScore: sql`excluded.first_ca_score`,
-          secondCaScore: sql`excluded.second_ca_score`,
-          examScore: sql`excluded.exam_score`,
-          totalScore: sql`excluded.total_score`,
-          grade: sql`excluded.grade`,
-          remark: sql`excluded.remark`,
-          classAverage: sql`excluded.class_average`,
-          teacherSignature: sql`excluded.teacher_signature`,
-          teacherComment: sql`excluded.teacher_comment`,
-          cbtSubmissionId: sql`excluded.cbt_submission_id`,
-          isAutoSynced: sql`excluded.is_auto_synced`,
-          explicitlySaved: sql`excluded.explicitly_saved`,
-          manualScoreEdit: sql`excluded.manual_score_edit`,
-          payload: sql`excluded.payload`,
-          deleted: false,
-          updatedAt: sql`excluded.updated_at`
+    for (let i = 0; i < ids.length; i += 500) {
+      const idChunk = ids.slice(i, i + 500);
+      const existingRows = await db
+        .select({ id: caRecords.id, deleted: caRecords.deleted, payload: caRecords.payload })
+        .from(caRecords)
+        .where(inArray(caRecords.id, idChunk));
+      existingRows.forEach(row => {
+        if (!row.deleted && row.payload) {
+          existingMap.set(row.id, row.payload as unknown as StudentAssessmentRecord);
         }
       });
     }
-    return saved;
+
+    const mergedRows: StudentAssessmentRecord[] = [];
+    for (const incoming of uniqueIncoming) {
+      const merged = mergeAssessmentPayload(existingMap.get(incoming.id), incoming);
+      existingMap.set(merged.id, merged);
+      mergedRows.push(merged);
+    }
+
+    for (let i = 0; i < mergedRows.length; i += UPSERT_CHUNK_SIZE) {
+      const chunk = mergedRows.slice(i, i + UPSERT_CHUNK_SIZE);
+      const values = chunk.map(merged => ({
+        id: merged.id,
+        studentId: merged.studentId,
+        studentName: merged.studentName,
+        admissionNumber: merged.admissionNumber || '',
+        classGrade: merged.classGrade,
+        subjectId: merged.subjectId,
+        subjectName: merged.subjectName,
+        academicSession: merged.academicSession,
+        term: merged.term,
+        assignmentScore: merged.assignmentScore || 0,
+        firstCaScore: getCaFirst(merged),
+        secondCaScore: getCaSecond(merged),
+        examScore: merged.examScore || 0,
+        totalScore: merged.totalScore || 0,
+        grade: merged.grade || '',
+        remark: merged.remark || '',
+        classAverage: typeof merged.classAverage === 'number' ? merged.classAverage : null,
+        teacherSignature: merged.teacherSignature || 'Signed',
+        teacherComment: merged.teacherComment || '',
+        cbtSubmissionId: merged.cbtSubmissionId || null,
+        isAutoSynced: Boolean(merged.isAutoSynced),
+        explicitlySaved: Boolean(merged.explicitlySaved),
+        manualScoreEdit: Boolean(merged.manualScoreEdit),
+        payload: merged as unknown as Record<string, unknown>,
+        deleted: false,
+        updatedAt: merged.updatedAt
+      }));
+
+      await db
+        .insert(caRecords)
+        .values(values)
+        .onConflictDoUpdate({
+          target: caRecords.id,
+          set: {
+            studentId: sql`excluded.student_id`,
+            studentName: sql`excluded.student_name`,
+            admissionNumber: sql`excluded.admission_number`,
+            classGrade: sql`excluded.class_grade`,
+            subjectId: sql`excluded.subject_id`,
+            subjectName: sql`excluded.subject_name`,
+            academicSession: sql`excluded.academic_session`,
+            term: sql`excluded.term`,
+            assignmentScore: sql`excluded.assignment_score`,
+            firstCaScore: sql`excluded.first_ca_score`,
+            secondCaScore: sql`excluded.second_ca_score`,
+            examScore: sql`excluded.exam_score`,
+            totalScore: sql`excluded.total_score`,
+            grade: sql`excluded.grade`,
+            remark: sql`excluded.remark`,
+            classAverage: sql`excluded.class_average`,
+            teacherSignature: sql`excluded.teacher_signature`,
+            teacherComment: sql`excluded.teacher_comment`,
+            cbtSubmissionId: sql`excluded.cbt_submission_id`,
+            isAutoSynced: sql`excluded.is_auto_synced`,
+            explicitlySaved: sql`excluded.explicitly_saved`,
+            manualScoreEdit: sql`excluded.manual_score_edit`,
+            payload: sql`excluded.payload`,
+            deleted: sql`excluded.deleted`,
+            updatedAt: sql`excluded.updated_at`
+          }
+        });
+    }
+
+    return mergedRows;
   } catch (error) {
     console.error('Durable CA records batch save failed:', error);
     throw new Error('Durable database is unavailable; assessment records were not confirmed saved.');
@@ -474,12 +492,7 @@ export async function markCaRecordDeleted(recordId: string): Promise<void> {
   if (existing) {
     memCaRecords.set(recordId, { ...existing, deleted: true });
   }
-  if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
-    }
-    return;
-  }
+  if (!isSqlConfigured) return;
   try {
     await db
       .update(caRecords)
@@ -499,25 +512,29 @@ export async function queryTermReports(filters: {
   term?: string;
 }): Promise<StudentTermReportData[]> {
   if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
-    }
     return filterTermReportsList(Array.from(memTermReports.values()), filters);
   }
   try {
-    // Filter in PostgreSQL before transferring report payloads to the API.
-    const conditions = [];
-    // Preserve historical class/session/term label matching in filterTermReportsList.
-    const studentId = (filters.studentId || '').trim();
-    const admissionNumber = (filters.admissionNumber || '').trim();
-    if (studentId && admissionNumber) {
-      conditions.push(or(eq(termReports.studentId, studentId), eq(termReports.admissionNumber, admissionNumber)));
-    } else if (studentId) {
-      conditions.push(eq(termReports.studentId, studentId));
-    } else if (admissionNumber) {
-      conditions.push(eq(termReports.admissionNumber, admissionNumber));
-    }
-    const rows = await db.select().from(termReports).where(conditions.length ? and(...conditions) : undefined);
+    const cleanStuId = (filters.studentId || '').trim();
+    const cleanAdm = (filters.admissionNumber || '').trim();
+
+    const rows = cleanStuId && cleanAdm
+      ? await db
+          .select({ payload: termReports.payload })
+          .from(termReports)
+          .where(or(eq(termReports.studentId, cleanStuId), ilike(termReports.admissionNumber, cleanAdm)))
+      : cleanStuId
+      ? await db
+          .select({ payload: termReports.payload })
+          .from(termReports)
+          .where(eq(termReports.studentId, cleanStuId))
+      : cleanAdm
+      ? await db
+          .select({ payload: termReports.payload })
+          .from(termReports)
+          .where(ilike(termReports.admissionNumber, cleanAdm))
+      : await db.select({ payload: termReports.payload }).from(termReports);
+
     return filterTermReportsList(
       rows.map(r => r.payload as unknown as StudentTermReportData),
       filters
@@ -531,44 +548,48 @@ export async function queryTermReports(filters: {
 export async function upsertTermReportsBatch(reports: StudentTermReportData[]): Promise<void> {
   if (!reports || reports.length === 0) return;
   const nowIso = new Date().toISOString();
-  if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
+  const dedupedMap = new Map<string, StudentTermReportData>();
+  for (const rep of reports) {
+    if (rep && rep.id) {
+      dedupedMap.set(rep.id, { ...rep, updatedAt: rep.updatedAt || nowIso });
     }
-    for (const rep of reports) {
-      if (rep?.id) {
-        memTermReports.set(rep.id, { ...rep, updatedAt: rep.updatedAt || nowIso });
-      }
-    }
-    return;
   }
+  const uniqueReports = Array.from(dedupedMap.values());
+  if (uniqueReports.length === 0) return;
+
+  for (const rep of uniqueReports) {
+    memTermReports.set(rep.id, rep);
+  }
+  if (!isSqlConfigured) return;
+
   try {
-    const rows = reports
-      .filter((rep): rep is StudentTermReportData => Boolean(rep?.id))
-      .map(rep => ({
+    for (let i = 0; i < uniqueReports.length; i += UPSERT_CHUNK_SIZE) {
+      const chunk = uniqueReports.slice(i, i + UPSERT_CHUNK_SIZE);
+      const values = chunk.map(rep => ({
         id: rep.id,
         studentId: rep.studentId,
         admissionNumber: rep.admissionNumber || '',
         classGrade: rep.classGrade || '',
         academicSession: rep.academicSession || '',
         term: rep.term || '',
-        payload: { ...rep, updatedAt: rep.updatedAt || nowIso } as unknown as Record<string, unknown>,
+        payload: rep as unknown as Record<string, unknown>,
         updatedAt: rep.updatedAt || nowIso
       }));
-
-    if (rows.length > 0) {
-      await db.insert(termReports).values(rows).onConflictDoUpdate({
-        target: termReports.id,
-        set: {
-          studentId: sql`excluded.student_id`,
-          admissionNumber: sql`excluded.admission_number`,
-          classGrade: sql`excluded.class_grade`,
-          academicSession: sql`excluded.academic_session`,
-          term: sql`excluded.term`,
-          payload: sql`excluded.payload`,
-          updatedAt: sql`excluded.updated_at`
-        }
-      });
+      await db
+        .insert(termReports)
+        .values(values)
+        .onConflictDoUpdate({
+          target: termReports.id,
+          set: {
+            studentId: sql`excluded.student_id`,
+            admissionNumber: sql`excluded.admission_number`,
+            classGrade: sql`excluded.class_grade`,
+            academicSession: sql`excluded.academic_session`,
+            term: sql`excluded.term`,
+            payload: sql`excluded.payload`,
+            updatedAt: sql`excluded.updated_at`
+          }
+        });
     }
   } catch (error) {
     console.error('Durable term reports batch save failed:', error);
@@ -614,17 +635,14 @@ function normalizeEntityPayload(
 
 export async function countAllPortalEntities(collectionName: string): Promise<number> {
   if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
-    }
     return memPortalEntities.get(collectionName)?.size ?? 0;
   }
   try {
-    const result = await db
-      .select({ total: count() })
+    const rows = await db
+      .select({ cnt: sql<number>`count(*)::int` })
       .from(portalEntities)
       .where(eq(portalEntities.collection, collectionName));
-    return Number(result[0]?.total || 0);
+    return rows[0]?.cnt ?? 0;
   } catch (error) {
     console.error(`Durable portal entity count failed (${collectionName}):`, error);
     throw new Error('Durable database is unavailable; school records could not be verified.');
@@ -641,15 +659,10 @@ export async function queryPortalEntities<T extends { id?: string }>(
       .filter(entry => !entry.deleted)
       .map(entry => normalizeEntityPayload(collectionName, entry.payload) as unknown as T);
   };
-  if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
-    }
-    return readMemory();
-  }
+  if (!isSqlConfigured) return readMemory();
   try {
     const rows = await db
-      .select()
+      .select({ payload: portalEntities.payload })
       .from(portalEntities)
       .where(and(eq(portalEntities.collection, collectionName), eq(portalEntities.deleted, false)));
     return rows.map(r => normalizeEntityPayload(collectionName, r.payload as Record<string, unknown>) as unknown as T);
@@ -659,12 +672,51 @@ export async function queryPortalEntities<T extends { id?: string }>(
   }
 }
 
+export async function queryPortalEntityById<T extends { id?: string }>(
+  collectionName: string,
+  entityId: string
+): Promise<T | null> {
+  if (!isSqlConfigured) {
+    const entry = memPortalEntities.get(collectionName)?.get(entityId);
+    if (!entry || entry.deleted) return null;
+    return normalizeEntityPayload(collectionName, entry.payload) as unknown as T;
+  }
+  try {
+    const rows = await db
+      .select({ payload: portalEntities.payload })
+      .from(portalEntities)
+      .where(
+        and(
+          eq(portalEntities.collection, collectionName),
+          eq(portalEntities.entityId, entityId),
+          eq(portalEntities.deleted, false)
+        )
+      )
+      .limit(1);
+    if (!rows[0]) return null;
+    return normalizeEntityPayload(collectionName, rows[0].payload as Record<string, unknown>) as unknown as T;
+  } catch (error) {
+    console.error(`Durable portal entity lookup failed (${collectionName}/${entityId}):`, error);
+    throw new Error('Durable database is unavailable; school record could not be loaded.');
+  }
+}
+
 export async function upsertPortalEntities(
   collectionName: string,
   items: Array<{ id: string; updatedAt?: string } & Record<string, unknown>>
 ): Promise<void> {
   if (!items || items.length === 0) return;
   const nowIso = new Date().toISOString();
+
+  const dedupedMap = new Map<string, { id: string; updatedAt?: string } & Record<string, unknown>>();
+  for (const item of items) {
+    if (!item || !item.id) continue;
+    const prev = dedupedMap.get(item.id);
+    dedupedMap.set(item.id, prev ? { ...prev, ...item } : item);
+  }
+  const uniqueItems = Array.from(dedupedMap.values());
+  if (uniqueItems.length === 0) return;
+
   let bucket = memPortalEntities.get(collectionName);
   if (!bucket) {
     bucket = new Map();
@@ -675,11 +727,7 @@ export async function upsertPortalEntities(
     collectionName === 'admins' || collectionName === 'staff' || collectionName === 'students';
 
   if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
-    }
-    for (const item of items) {
-      if (!item || !item.id) continue;
+    for (const item of uniqueItems) {
       const existing = needsSecretPreservation ? bucket.get(item.id)?.payload : undefined;
       const merged = normalizeEntityPayload(collectionName, item, existing);
       bucket.set(item.id, { payload: merged, deleted: false });
@@ -690,12 +738,13 @@ export async function upsertPortalEntities(
   try {
     const existingMap = new Map<string, Record<string, unknown>>();
     if (needsSecretPreservation) {
-      const ids = Array.from(new Set(items.map(i => i?.id).filter(Boolean)));
-      if (ids.length > 0) {
+      const ids = uniqueItems.map(i => i.id);
+      for (let i = 0; i < ids.length; i += 500) {
+        const idChunk = ids.slice(i, i + 500);
         const existingRows = await db
           .select({ entityId: portalEntities.entityId, payload: portalEntities.payload })
           .from(portalEntities)
-          .where(and(eq(portalEntities.collection, collectionName), inArray(portalEntities.entityId, ids)));
+          .where(and(eq(portalEntities.collection, collectionName), inArray(portalEntities.entityId, idChunk)));
         existingRows.forEach(row => {
           if (row.entityId && row.payload) {
             existingMap.set(row.entityId, row.payload as Record<string, unknown>);
@@ -704,36 +753,41 @@ export async function upsertPortalEntities(
       }
     }
 
-    const rows = items
-      .filter(item => Boolean(item?.id))
-      .map(item => {
-        const existing = existingMap.get(item.id);
-        const finalPayload = needsSecretPreservation
-          ? normalizeEntityPayload(collectionName, item, existing)
-          : normalizeEntityPayload(collectionName, item);
-        const updatedAt =
-          typeof finalPayload.updatedAt === 'string' && finalPayload.updatedAt
-            ? finalPayload.updatedAt
-            : nowIso;
-        return {
-          collection: collectionName,
-          entityId: item.id,
-          payload: finalPayload,
-          deleted: false,
-          updatedAt
-        };
-      });
+    const prepared = uniqueItems.map(item => {
+      const existing = existingMap.get(item.id) || (needsSecretPreservation ? bucket!.get(item.id)?.payload : undefined);
+      const finalPayload = needsSecretPreservation
+        ? normalizeEntityPayload(collectionName, item, existing)
+        : normalizeEntityPayload(collectionName, item);
+      if (existing) existingMap.set(item.id, finalPayload);
+      bucket!.set(item.id, { payload: finalPayload, deleted: false });
 
-    // One atomic PostgreSQL upsert for the complete batch.
-    if (rows.length > 0) {
-      await db.insert(portalEntities).values(rows).onConflictDoUpdate({
-        target: [portalEntities.collection, portalEntities.entityId],
-        set: {
-          payload: sql`excluded.payload`,
-          deleted: false,
-          updatedAt: sql`excluded.updated_at`
-        }
-      });
+      const updatedAt =
+        typeof finalPayload.updatedAt === 'string' && finalPayload.updatedAt
+          ? finalPayload.updatedAt
+          : nowIso;
+
+      return {
+        collection: collectionName,
+        entityId: item.id,
+        payload: finalPayload,
+        deleted: false,
+        updatedAt
+      };
+    });
+
+    for (let i = 0; i < prepared.length; i += UPSERT_CHUNK_SIZE) {
+      const chunk = prepared.slice(i, i + UPSERT_CHUNK_SIZE);
+      await db
+        .insert(portalEntities)
+        .values(chunk)
+        .onConflictDoUpdate({
+          target: [portalEntities.collection, portalEntities.entityId],
+          set: {
+            payload: sql`excluded.payload`,
+            deleted: sql`excluded.deleted`,
+            updatedAt: sql`excluded.updated_at`
+          }
+        });
     }
   } catch (error) {
     console.error(`Durable portal entity batch save failed (${collectionName}):`, error);
@@ -750,12 +804,7 @@ export async function markPortalEntityDeleted(
   if (bucket && existing) {
     bucket.set(entityId, { ...existing, deleted: true });
   }
-  if (!isSqlConfigured) {
-    if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
-      throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
-    }
-    return;
-  }
+  if (!isSqlConfigured) return;
   try {
     await db
       .update(portalEntities)
@@ -764,5 +813,304 @@ export async function markPortalEntityDeleted(
   } catch (error) {
     console.error(`Durable portal entity deletion failed (${collectionName}, ${entityId}):`, error);
     throw new Error('Durable database is unavailable; school record deletion was not confirmed.');
+  }
+}
+
+// =========================================================================
+// Exam Questions Store (Cloud SQL)
+// =========================================================================
+export async function queryExamQuestions(examId: string): Promise<Question[]> {
+  if (!isSqlConfigured) {
+    const bucket = memQuestions.get(examId);
+    if (!bucket) return [];
+    return Array.from(bucket.values())
+      .filter(e => !e.deleted)
+      .map(e => e.payload)
+      .sort((a, b) => (Number(a.questionNumber) || 0) - (Number(b.questionNumber) || 0));
+  }
+  try {
+    const rows = await db
+      .select({ payload: examQuestions.payload })
+      .from(examQuestions)
+      .where(and(eq(examQuestions.examId, examId), eq(examQuestions.deleted, false)))
+      .orderBy(asc(examQuestions.questionNumber), asc(examQuestions.id));
+    return rows.map(r => r.payload as unknown as Question);
+  } catch (error) {
+    console.error(`Durable exam questions query failed (${examId}):`, error);
+    throw new Error('Durable database is unavailable; examination questions could not be loaded.');
+  }
+}
+
+export async function upsertExamQuestionsBatch(
+  examId: string,
+  questionsList: Question[],
+  replaceExisting = false
+): Promise<Question[]> {
+  const nowIso = new Date().toISOString();
+  const dedupedMap = new Map<string, Question>();
+  for (const q of questionsList) {
+    if (q && q.id) {
+      dedupedMap.set(q.id, { ...q, examId });
+    }
+  }
+  const uniqueQuestions = Array.from(dedupedMap.values()).sort(
+    (a, b) => (Number(a.questionNumber) || 0) - (Number(b.questionNumber) || 0)
+  );
+
+  let bucket = memQuestions.get(examId);
+  if (!bucket) {
+    bucket = new Map();
+    memQuestions.set(examId, bucket);
+  }
+  if (replaceExisting) {
+    const keep = new Set(uniqueQuestions.map(q => q.id));
+    bucket.forEach((entry, id) => {
+      if (!keep.has(id)) bucket!.set(id, { ...entry, deleted: true });
+    });
+  }
+  uniqueQuestions.forEach(q => {
+    bucket!.set(q.id, { payload: q, deleted: false });
+  });
+
+  if (!isSqlConfigured) return uniqueQuestions;
+
+  try {
+    if (replaceExisting) {
+      await db
+        .update(examQuestions)
+        .set({ deleted: true, updatedAt: nowIso })
+        .where(eq(examQuestions.examId, examId));
+    }
+
+    for (let i = 0; i < uniqueQuestions.length; i += UPSERT_CHUNK_SIZE) {
+      const chunk = uniqueQuestions.slice(i, i + UPSERT_CHUNK_SIZE);
+      const values = chunk.map((q, idx) => ({
+        id: q.id,
+        examId,
+        questionNumber: Number(q.questionNumber) || i + idx + 1,
+        payload: q as unknown as Record<string, unknown>,
+        deleted: false,
+        updatedAt: nowIso
+      }));
+      await db
+        .insert(examQuestions)
+        .values(values)
+        .onConflictDoUpdate({
+          target: examQuestions.id,
+          set: {
+            examId: sql`excluded.exam_id`,
+            questionNumber: sql`excluded.question_number`,
+            payload: sql`excluded.payload`,
+            deleted: sql`excluded.deleted`,
+            updatedAt: sql`excluded.updated_at`
+          }
+        });
+    }
+
+    return await queryExamQuestions(examId);
+  } catch (error) {
+    console.error(`Durable exam questions save failed (${examId}):`, error);
+    throw new Error('Durable database is unavailable; examination questions were not confirmed saved.');
+  }
+}
+
+export async function markExamQuestionDeleted(examId: string, questionId: string): Promise<void> {
+  const bucket = memQuestions.get(examId);
+  const existing = bucket?.get(questionId);
+  if (bucket && existing) {
+    bucket.set(questionId, { ...existing, deleted: true });
+  }
+  if (!isSqlConfigured) return;
+  try {
+    await db
+      .update(examQuestions)
+      .set({ deleted: true, updatedAt: new Date().toISOString() })
+      .where(and(eq(examQuestions.examId, examId), eq(examQuestions.id, questionId)));
+  } catch (error) {
+    console.error(`Durable question deletion failed (${examId}/${questionId}):`, error);
+    throw new Error('Durable database is unavailable; question deletion was not confirmed.');
+  }
+}
+
+export async function markAllExamQuestionsDeleted(examId: string): Promise<void> {
+  const bucket = memQuestions.get(examId);
+  if (bucket) {
+    bucket.forEach((entry, id) => bucket.set(id, { ...entry, deleted: true }));
+  }
+  if (!isSqlConfigured) return;
+  try {
+    await db
+      .update(examQuestions)
+      .set({ deleted: true, updatedAt: new Date().toISOString() })
+      .where(eq(examQuestions.examId, examId));
+  } catch (error) {
+    console.error(`Durable exam questions cleanup failed (${examId}):`, error);
+  }
+}
+
+// =========================================================================
+// Live Exam Attempts Store (Cloud SQL)
+// =========================================================================
+export async function queryExamAttempts(filters: {
+  studentId?: string;
+  examId?: string;
+  attemptId?: string;
+}): Promise<ExamAttempt[]> {
+  if (!isSqlConfigured) {
+    return Array.from(memAttempts.values())
+      .filter(a => {
+        if (filters.attemptId && a.id !== filters.attemptId) return false;
+        if (filters.studentId && a.studentId !== filters.studentId) return false;
+        if (filters.examId && a.examId !== filters.examId) return false;
+        return true;
+      })
+      .sort((a, b) => new Date(b.lastHeartbeatAt || 0).getTime() - new Date(a.lastHeartbeatAt || 0).getTime());
+  }
+  try {
+    const conditions = [];
+    if (filters.attemptId) conditions.push(eq(examAttempts.id, filters.attemptId));
+    if (filters.studentId) conditions.push(eq(examAttempts.studentId, filters.studentId));
+    if (filters.examId) conditions.push(eq(examAttempts.examId, filters.examId));
+
+    const rows = conditions.length > 0
+      ? await db
+          .select({ payload: examAttempts.payload })
+          .from(examAttempts)
+          .where(and(...conditions))
+          .orderBy(desc(examAttempts.lastHeartbeatAt))
+      : await db
+          .select({ payload: examAttempts.payload })
+          .from(examAttempts)
+          .orderBy(desc(examAttempts.lastHeartbeatAt))
+          .limit(500);
+
+    return rows.map(r => r.payload as unknown as ExamAttempt);
+  } catch (error) {
+    console.error('Durable exam attempts query failed:', error);
+    throw new Error('Durable database is unavailable; exam attempts could not be loaded.');
+  }
+}
+
+export async function upsertExamAttempt(
+  incoming: Partial<ExamAttempt> & { id: string }
+): Promise<ExamAttempt> {
+  const nowIso = new Date().toISOString();
+  if (!isSqlConfigured) {
+    const existing = memAttempts.get(incoming.id);
+    const merged: ExamAttempt = {
+      ...(existing || {}),
+      ...incoming,
+      id: incoming.id,
+      examId: incoming.examId || existing?.examId || '',
+      studentId: incoming.studentId || existing?.studentId || '',
+      studentAdmissionNumber: incoming.studentAdmissionNumber ?? existing?.studentAdmissionNumber ?? '',
+      studentName: incoming.studentName ?? existing?.studentName ?? '',
+      startTime: incoming.startTime || existing?.startTime || nowIso,
+      endTime: incoming.endTime || existing?.endTime || nowIso,
+      status: incoming.status || existing?.status || 'in_progress',
+      savedAnswers: incoming.savedAnswers ?? existing?.savedAnswers ?? {},
+      flaggedQuestions: incoming.flaggedQuestions ?? existing?.flaggedQuestions ?? {},
+      lastHeartbeatAt: incoming.lastHeartbeatAt || nowIso
+    };
+    memAttempts.set(merged.id, merged);
+    return merged;
+  }
+
+  try {
+    const existingRows = await db
+      .select({ payload: examAttempts.payload })
+      .from(examAttempts)
+      .where(eq(examAttempts.id, incoming.id))
+      .limit(1);
+    const existing = existingRows[0]?.payload as unknown as ExamAttempt | undefined;
+
+    const merged: ExamAttempt = {
+      ...(existing || {}),
+      ...incoming,
+      id: incoming.id,
+      examId: incoming.examId || existing?.examId || '',
+      studentId: incoming.studentId || existing?.studentId || '',
+      studentAdmissionNumber: incoming.studentAdmissionNumber ?? existing?.studentAdmissionNumber ?? '',
+      studentName: incoming.studentName ?? existing?.studentName ?? '',
+      startTime: incoming.startTime || existing?.startTime || nowIso,
+      endTime: incoming.endTime || existing?.endTime || nowIso,
+      status: incoming.status || existing?.status || 'in_progress',
+      savedAnswers: incoming.savedAnswers ?? existing?.savedAnswers ?? {},
+      flaggedQuestions: incoming.flaggedQuestions ?? existing?.flaggedQuestions ?? {},
+      lastHeartbeatAt: incoming.lastHeartbeatAt || nowIso
+    };
+
+    await db
+      .insert(examAttempts)
+      .values({
+        id: merged.id,
+        examId: merged.examId,
+        studentId: merged.studentId,
+        status: merged.status,
+        payload: merged as unknown as Record<string, unknown>,
+        lastHeartbeatAt: merged.lastHeartbeatAt || nowIso,
+        updatedAt: nowIso
+      })
+      .onConflictDoUpdate({
+        target: examAttempts.id,
+        set: {
+          examId: sql`excluded.exam_id`,
+          studentId: sql`excluded.student_id`,
+          status: sql`excluded.status`,
+          payload: sql`excluded.payload`,
+          lastHeartbeatAt: sql`excluded.last_heartbeat_at`,
+          updatedAt: sql`excluded.updated_at`
+        }
+      });
+
+    return merged;
+  } catch (error) {
+    console.error(`Durable exam attempt save failed (${incoming.id}):`, error);
+    throw new Error('Durable database is unavailable; exam attempt state was not confirmed saved.');
+  }
+}
+
+export async function upsertExamAttemptsBatch(attempts: ExamAttempt[]): Promise<number> {
+  if (!attempts || attempts.length === 0) return 0;
+  const nowIso = new Date().toISOString();
+  const deduped = new Map<string, ExamAttempt>();
+  for (const att of attempts) {
+    if (att?.id) deduped.set(att.id, att);
+  }
+  const unique = Array.from(deduped.values());
+  unique.forEach(a => memAttempts.set(a.id, a));
+  if (!isSqlConfigured) return unique.length;
+
+  try {
+    for (let i = 0; i < unique.length; i += UPSERT_CHUNK_SIZE) {
+      const chunk = unique.slice(i, i + UPSERT_CHUNK_SIZE);
+      const values = chunk.map(a => ({
+        id: a.id,
+        examId: a.examId || '',
+        studentId: a.studentId || '',
+        status: a.status || 'in_progress',
+        payload: a as unknown as Record<string, unknown>,
+        lastHeartbeatAt: a.lastHeartbeatAt || nowIso,
+        updatedAt: nowIso
+      }));
+      await db
+        .insert(examAttempts)
+        .values(values)
+        .onConflictDoUpdate({
+          target: examAttempts.id,
+          set: {
+            examId: sql`excluded.exam_id`,
+            studentId: sql`excluded.student_id`,
+            status: sql`excluded.status`,
+            payload: sql`excluded.payload`,
+            lastHeartbeatAt: sql`excluded.last_heartbeat_at`,
+            updatedAt: sql`excluded.updated_at`
+          }
+        });
+    }
+    return unique.length;
+  } catch (error) {
+    console.error('Durable exam attempts batch save failed:', error);
+    throw new Error('Durable database is unavailable; exam attempts were not confirmed saved.');
   }
 }

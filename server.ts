@@ -16,12 +16,19 @@ import {
   countAllPortalEntities,
   getOrCreateUser,
   hashSecretServer,
+  markAllExamQuestionsDeleted,
   markCaRecordDeleted,
+  markExamQuestionDeleted,
   markPortalEntityDeleted,
   queryCaRecords,
+  queryExamAttempts,
+  queryExamQuestions,
   queryPortalEntities,
+  queryPortalEntityById,
   queryTermReports,
   upsertCaRecordsBatch,
+  upsertExamAttempt,
+  upsertExamQuestionsBatch,
   upsertPortalEntities,
   upsertTermReportsBatch,
   verifySecretServer
@@ -31,10 +38,15 @@ import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
   requirePortalAuth,
   signPortalSessionToken,
-  type AuthRequest
+  verifyPortalSessionToken,
+  type AuthRequest,
+  type PortalActor
 } from './src/middleware/auth.ts';
 import type {
   AdminUser,
+  ExamAttempt,
+  Examination,
+  Question,
   StaffMember,
   Student,
   StudentAssessmentRecord,
@@ -62,11 +74,44 @@ const ALLOWED_COLLECTIONS = new Set([
   'attendance_records',
   'class_timetables',
   'fee_records',
-  'attempts',
   'result_verifications',
   'security_audit_logs',
-  'chat_messages'
+  'chat_messages',
+  'chat_presence'
 ]);
+
+// =========================================================================
+// Lightweight Real-Time SSE Event Broadcaster (zero external cost)
+// =========================================================================
+interface SseClient {
+  res: express.Response;
+  actor: PortalActor;
+}
+const sseClients = new Set<SseClient>();
+
+function emitPortalEvent(type: string, scopeId = ''): void {
+  if (sseClients.size === 0) return;
+  const payload = JSON.stringify({ type, scopeId, ts: Date.now() });
+  const frame = `event: portal_update\ndata: ${payload}\n\n`;
+  sseClients.forEach(client => {
+    try {
+      client.res.write(frame);
+    } catch {
+      sseClients.delete(client);
+    }
+  });
+}
+
+setInterval(() => {
+  if (sseClients.size === 0) return;
+  sseClients.forEach(client => {
+    try {
+      client.res.write(`: ping ${Date.now()}\n\n`);
+    } catch {
+      sseClients.delete(client);
+    }
+  });
+}, 25_000).unref();
 
 // Health check endpoint
 app.get('/healthz', (_req, res) => {
@@ -77,6 +122,91 @@ app.get('/api/health/storage', async (_req, res) => {
   const storage = await getStorageHealth();
   res.setHeader('Cache-Control', 'no-store');
   res.status(storage.durable ? 200 : 503).json({ ok: storage.durable, ...storage });
+});
+
+app.get('/api/portal/events', async (req, res) => {
+  const authHeader = req.headers.authorization;
+  const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+  const token = queryToken || bearer;
+
+  if (!token) {
+    res.status(401).json({ error: 'Unauthorized: Missing SSE session token' });
+    return;
+  }
+
+  let actor: PortalActor | null = verifyPortalSessionToken(token);
+  if (!actor) {
+    try {
+      const decoded = await adminAuth.verifyIdToken(token);
+      actor = {
+        uid: decoded.uid,
+        role: 'firebase',
+        actorId: decoded.uid,
+        email: decoded.email
+      };
+    } catch {
+      actor = null;
+    }
+  }
+
+  if (!actor) {
+    res.status(401).json({ error: 'Unauthorized: Invalid SSE session token' });
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const client: SseClient = { res, actor };
+  sseClients.add(client);
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, ts: Date.now() })}\n\n`);
+
+  req.on('close', () => {
+    sseClients.delete(client);
+  });
+});
+
+// =========================================================================
+// Public Read-Only Endpoints (School Settings & QR Result Verification)
+// =========================================================================
+app.get('/api/public/school-settings', async (_req, res) => {
+  try {
+    await ensureDefaultCollectionSeeded('settings');
+    const stored = await queryPortalEntityById<Record<string, unknown>>('settings', 'school');
+    const settings = stored
+      ? { ...DEFAULT_SCHOOL_SETTINGS, ...stored }
+      : { ...DEFAULT_SCHOOL_SETTINGS };
+    delete (settings as Record<string, unknown>).id;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ settings, durable: isSqlConfigured });
+  } catch (error) {
+    console.error('Public school settings read failed:', error);
+    res.status(503).json({ error: 'School settings database unavailable.' });
+  }
+});
+
+app.get('/api/public/result-verifications/:id', async (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Verification ID is required.' });
+      return;
+    }
+    const record = await queryPortalEntityById<Record<string, unknown>>('result_verifications', id);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!record) {
+      res.status(404).json({ record: null, durable: isSqlConfigured });
+      return;
+    }
+    res.json({ record, durable: isSqlConfigured });
+  } catch (error) {
+    console.error('Public result verification lookup failed:', error);
+    res.status(503).json({ error: 'Result verification database unavailable.' });
+  }
 });
 
 const mergeEntityPool = <T extends { id?: string }>(defaults: T[], stored: T[]): T[] => {
@@ -176,7 +306,6 @@ app.post('/api/portal/login', async (req, res) => {
     const cleanId = String(identifier || '').trim();
     const cleanPw = String(password || '').trim();
 
-    // Only issue generic Firebase token when caller did not request a specific portal role
     if (!role && verifiedFbUser) {
       const token = signPortalSessionToken({
         uid: verifiedFbUser.uid,
@@ -303,8 +432,9 @@ app.post('/api/portal/login', async (req, res) => {
     }
 
     if (role === 'student') {
+      const totalStudentsEver = await countAllPortalEntities('students');
       const storedStudents = await queryPortalEntities<Student>('students');
-      const pool = mergeEntityPool(DEFAULT_STUDENTS, storedStudents);
+      const pool = totalStudentsEver === 0 ? mergeEntityPool(DEFAULT_STUDENTS, storedStudents) : storedStudents;
       const upper = cleanId.toUpperCase();
       const lower = cleanId.toLowerCase();
       const matched = pool.find(
@@ -352,7 +482,7 @@ app.post('/api/portal/login', async (req, res) => {
     res.status(400).json({ error: 'Unsupported authentication request.' });
   } catch (error) {
     console.error('Portal login error:', error);
-    res.status(500).json({ error: 'Authentication service unavailable.' });
+    res.status(503).json({ error: 'Authentication database temporarily unavailable.' });
   }
 });
 
@@ -371,9 +501,7 @@ app.get('/api/ca-records', requirePortalAuth, async (req: AuthRequest, res) => {
 
     let effectiveAdmissionNumber = actor.role === 'student' ? undefined : qAdm;
     if (actor.role === 'student') {
-      const storedStudents = await queryPortalEntities<Student>('students');
-      const stuPool = mergeEntityPool(DEFAULT_STUDENTS, storedStudents);
-      const me = stuPool.find(s => s.id === actor.actorId);
+      const me = await queryPortalEntityById<Student>('students', actor.actorId);
       const adm = (me?.admissionNumber || '').trim();
       const normAdm = adm.toUpperCase();
       if (adm && !['', 'ADM/000', 'N/A', 'NA', 'NONE', '000', 'NULL', '-', 'UNKNOWN'].includes(normAdm)) {
@@ -394,7 +522,7 @@ app.get('/api/ca-records', requirePortalAuth, async (req: AuthRequest, res) => {
     res.json({ records, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed fetching CA records from Cloud SQL:', error);
-    res.status(500).json({ error: 'Failed to retrieve assessment records.' });
+    res.status(503).json({ error: 'Failed to retrieve assessment records.' });
   }
 });
 
@@ -430,10 +558,11 @@ app.post('/api/ca-records/batch', requirePortalAuth, async (req: AuthRequest, re
         : records;
 
     const saved = await upsertCaRecordsBatch(normalizedRecords);
+    emitPortalEvent('ca_records');
     res.json({ records: saved, savedCount: saved.length, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed saving CA records batch to Cloud SQL:', error);
-    res.status(500).json({ error: 'Failed to save assessment records.' });
+    res.status(503).json({ error: 'Failed to save assessment records.' });
   }
 });
 
@@ -450,10 +579,11 @@ app.delete('/api/ca-records/:id', requirePortalAuth, async (req: AuthRequest, re
       return;
     }
     await markCaRecordDeleted(id);
+    emitPortalEvent('ca_records', id);
     res.json({ ok: true, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed deleting CA record in Cloud SQL:', error);
-    res.status(500).json({ error: 'Failed to delete assessment record.' });
+    res.status(503).json({ error: 'Failed to delete assessment record.' });
   }
 });
 
@@ -471,9 +601,7 @@ app.get('/api/term-reports', requirePortalAuth, async (req: AuthRequest, res) =>
 
     let effectiveAdmissionNumber = actor.role === 'student' ? undefined : qAdm;
     if (actor.role === 'student') {
-      const storedStudents = await queryPortalEntities<Student>('students');
-      const stuPool = mergeEntityPool(DEFAULT_STUDENTS, storedStudents);
-      const me = stuPool.find(s => s.id === actor.actorId);
+      const me = await queryPortalEntityById<Student>('students', actor.actorId);
       const adm = (me?.admissionNumber || '').trim();
       const normAdm = adm.toUpperCase();
       if (adm && !['', 'ADM/000', 'N/A', 'NA', 'NONE', '000', 'NULL', '-', 'UNKNOWN'].includes(normAdm)) {
@@ -492,7 +620,7 @@ app.get('/api/term-reports', requirePortalAuth, async (req: AuthRequest, res) =>
     res.json({ reports, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed fetching term reports from Cloud SQL:', error);
-    res.status(500).json({ error: 'Failed to retrieve terminal reports.' });
+    res.status(503).json({ error: 'Failed to retrieve terminal reports.' });
   }
 });
 
@@ -506,11 +634,188 @@ app.post('/api/term-reports/batch', requirePortalAuth, async (req: AuthRequest, 
     const reports = Array.isArray(req.body?.reports) ? (req.body.reports as StudentTermReportData[]) : [];
     if (reports.length > 0) {
       await upsertTermReportsBatch(reports);
+      emitPortalEvent('term_reports');
     }
     res.json({ savedCount: reports.length, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed saving term reports to Cloud SQL:', error);
-    res.status(500).json({ error: 'Failed to save terminal reports.' });
+    res.status(503).json({ error: 'Failed to save terminal reports.' });
+  }
+});
+
+// =========================================================================
+// Exam Questions & Live CBT Attempts Cloud SQL Routes
+// =========================================================================
+app.get('/api/portal/questions/:examId', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    const examId = String(req.params.examId || '').trim();
+    if (!examId) {
+      res.status(400).json({ error: 'Examination ID is required.' });
+      return;
+    }
+    if (actor.role === 'student') {
+      const exam = await queryPortalEntityById<Examination>('examinations', examId);
+      if (exam && exam.status === 'draft') {
+        res.status(403).json({ error: 'Forbidden: Examination is still in draft mode.' });
+        return;
+      }
+    }
+    const questions = await queryExamQuestions(examId);
+    res.json({ questions, durable: isSqlConfigured });
+  } catch (error) {
+    console.error('Failed fetching questions from Cloud SQL:', error);
+    res.status(503).json({ error: 'Failed to retrieve examination questions.' });
+  }
+});
+
+app.post('/api/portal/questions/:examId/batch', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    if (actor.role === 'student') {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const examId = String(req.params.examId || '').trim();
+    if (!examId) {
+      res.status(400).json({ error: 'Examination ID is required.' });
+      return;
+    }
+    const questions = Array.isArray(req.body?.questions) ? (req.body.questions as Question[]) : [];
+    const replaceExisting = Boolean(req.body?.replaceExisting);
+    const saved = await upsertExamQuestionsBatch(examId, questions, replaceExisting);
+
+    const exam = await queryPortalEntityById<Examination>('examinations', examId);
+    if (exam) {
+      await upsertPortalEntities('examinations', [
+        {
+          ...(exam as unknown as Record<string, unknown>),
+          id: examId,
+          totalQuestions: saved.length,
+          updatedAt: new Date().toISOString()
+        }
+      ]);
+      emitPortalEvent('examinations', examId);
+    }
+    emitPortalEvent('questions', examId);
+
+    res.json({ questions: saved, savedCount: saved.length, durable: isSqlConfigured });
+  } catch (error) {
+    console.error('Failed saving exam questions to Cloud SQL:', error);
+    res.status(503).json({ error: 'Failed to save examination questions.' });
+  }
+});
+
+app.delete('/api/portal/questions/:examId/:questionId', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    if (actor.role === 'student') {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    const examId = String(req.params.examId || '').trim();
+    const questionId = String(req.params.questionId || '').trim();
+    if (!examId || !questionId) {
+      res.status(400).json({ error: 'Examination ID and Question ID are required.' });
+      return;
+    }
+    await markExamQuestionDeleted(examId, questionId);
+    const remaining = await queryExamQuestions(examId);
+    const renumbered = remaining.map((q, idx) => ({ ...q, questionNumber: idx + 1 }));
+    if (renumbered.length > 0) {
+      await upsertExamQuestionsBatch(examId, renumbered, true);
+    }
+    const exam = await queryPortalEntityById<Examination>('examinations', examId);
+    if (exam) {
+      await upsertPortalEntities('examinations', [
+        {
+          ...(exam as unknown as Record<string, unknown>),
+          id: examId,
+          totalQuestions: renumbered.length,
+          updatedAt: new Date().toISOString()
+        }
+      ]);
+      emitPortalEvent('examinations', examId);
+    }
+    emitPortalEvent('questions', examId);
+    res.json({ ok: true, remainingCount: renumbered.length, durable: isSqlConfigured });
+  } catch (error) {
+    console.error('Failed deleting exam question in Cloud SQL:', error);
+    res.status(503).json({ error: 'Failed to delete examination question.' });
+  }
+});
+
+app.get('/api/portal/attempts', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    const qExamId = typeof req.query.examId === 'string' ? req.query.examId.trim() : undefined;
+    const qStudentId = typeof req.query.studentId === 'string' ? req.query.studentId.trim() : undefined;
+    const qAttemptId = typeof req.query.attemptId === 'string' ? req.query.attemptId.trim() : undefined;
+
+    const attempts = await queryExamAttempts({
+      examId: qExamId,
+      studentId: actor.role === 'student' ? actor.actorId : qStudentId,
+      attemptId: qAttemptId
+    });
+    res.json({ attempts, durable: isSqlConfigured });
+  } catch (error) {
+    console.error('Failed fetching exam attempts from Cloud SQL:', error);
+    res.status(503).json({ error: 'Failed to retrieve exam attempts.' });
+  }
+});
+
+app.get('/api/portal/attempts/:attemptId', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    const attemptId = String(req.params.attemptId || '').trim();
+    if (!attemptId) {
+      res.status(400).json({ error: 'Attempt ID is required.' });
+      return;
+    }
+    const found = await queryExamAttempts({ attemptId });
+    const attempt = found[0] || null;
+    if (attempt && actor.role === 'student' && attempt.studentId !== actor.actorId) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    res.json({ attempt, durable: isSqlConfigured });
+  } catch (error) {
+    console.error('Failed fetching exam attempt from Cloud SQL:', error);
+    res.status(503).json({ error: 'Failed to retrieve exam attempt.' });
+  }
+});
+
+app.post('/api/portal/attempts/:attemptId', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    const attemptId = String(req.params.attemptId || '').trim();
+    const incoming = (req.body?.attempt || {}) as Partial<ExamAttempt>;
+    if (!attemptId) {
+      res.status(400).json({ error: 'Attempt ID is required.' });
+      return;
+    }
+
+    if (actor.role === 'student') {
+      const targetStudentId = incoming.studentId || '';
+      const idMatchesStudent = attemptId.startsWith(`attempt_${actor.actorId}_`);
+      if ((targetStudentId && targetStudentId !== actor.actorId) || (!targetStudentId && !idMatchesStudent)) {
+        res.status(403).json({ error: 'Forbidden: Students can only update their own exam sitting.' });
+        return;
+      }
+      // Prevent students from forging invigilator overrides
+      delete incoming.retakeGrantedBy;
+      delete incoming.retakeGrantedAt;
+      delete incoming.forceSubmittedBy;
+      delete incoming.forceSubmittedReason;
+      incoming.studentId = actor.actorId;
+    }
+
+    const saved = await upsertExamAttempt({ ...incoming, id: attemptId });
+    emitPortalEvent('attempts', saved.examId || attemptId);
+    res.json({ attempt: saved, durable: isSqlConfigured });
+  } catch (error) {
+    console.error('Failed saving exam attempt to Cloud SQL:', error);
+    res.status(503).json({ error: 'Failed to save exam attempt.' });
   }
 });
 
@@ -525,12 +830,22 @@ app.get('/api/portal/entities/:collection', requirePortalAuth, async (req: AuthR
       res.status(400).json({ error: 'Invalid collection.' });
       return;
     }
+    if (actor.role === 'student' && (collection === 'admins' || collection === 'security_audit_logs')) {
+      res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
     await ensureDefaultCollectionSeeded(collection);
-    let items = await queryPortalEntities<Record<string, unknown>>(collection);
+    const idFilter = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    let items: Array<Record<string, unknown>>;
+    if (idFilter) {
+      const single = await queryPortalEntityById<Record<string, unknown>>(collection, idFilter);
+      items = single ? [single] : [];
+    } else {
+      items = await queryPortalEntities<Record<string, unknown>>(collection);
+    }
+
     if (actor.role === 'student') {
-      if (collection === 'fee_records') {
-        items = items.filter(item => item.studentId === actor.actorId);
-      } else if (collection === 'submissions') {
+      if (collection === 'fee_records' || collection === 'submissions') {
         items = items.filter(item => item.studentId === actor.actorId);
       }
     }
@@ -548,7 +863,7 @@ app.get('/api/portal/entities/:collection', requirePortalAuth, async (req: AuthR
     res.json({ items: sanitized, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed querying portal entities:', error);
-    res.status(500).json({ error: 'Failed to retrieve school data.' });
+    res.status(503).json({ error: 'Failed to retrieve school data.' });
   }
 });
 
@@ -561,21 +876,27 @@ app.post('/api/portal/entities/:collection/batch', requirePortalAuth, async (req
       return;
     }
     const items = Array.isArray(req.body?.items)
-      ? (req.body.items as Array<{ id: string; studentId?: string } & Record<string, unknown>>)
+      ? (req.body.items as Array<{ id: string; studentId?: string; senderId?: string } & Record<string, unknown>>)
       : [];
 
     if (actor.role === 'student') {
-      if (collection !== 'submissions' || !items.every(i => i.studentId === actor.actorId)) {
+      const studentWritable =
+        (collection === 'submissions' && items.every(i => i.studentId === actor.actorId)) ||
+        (collection === 'chat_messages' && items.every(i => !i.senderId || i.senderId === actor.actorId)) ||
+        collection === 'chat_presence' ||
+        collection === 'security_audit_logs';
+      if (!studentWritable) {
         res.status(403).json({ error: 'Forbidden' });
         return;
       }
     }
 
     await upsertPortalEntities(collection, items);
+    emitPortalEvent(collection);
     res.json({ savedCount: items.length, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed saving portal entities batch:', error);
-    res.status(500).json({ error: 'Failed to save school data.' });
+    res.status(503).json({ error: 'Failed to save school data.' });
   }
 });
 
@@ -593,10 +914,15 @@ app.delete('/api/portal/entities/:collection/:id', requirePortalAuth, async (req
       return;
     }
     await markPortalEntityDeleted(collection, id);
+    if (collection === 'examinations') {
+      await markAllExamQuestionsDeleted(id);
+      emitPortalEvent('questions', id);
+    }
+    emitPortalEvent(collection, id);
     res.json({ ok: true, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed deleting portal entity:', error);
-    res.status(500).json({ error: 'Failed to delete school record.' });
+    res.status(503).json({ error: 'Failed to delete school record.' });
   }
 });
 
