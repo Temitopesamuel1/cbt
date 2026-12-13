@@ -76,21 +76,69 @@ export { db };
 export async function getStorageHealth(): Promise<{
   configured: boolean;
   connected: boolean;
+  schemaReady: boolean;
   durable: boolean;
+  required: boolean;
+  missingTables: string[];
   provider: 'postgresql' | 'memory';
 }> {
+  const required = process.env.REQUIRE_DURABLE_STORAGE === 'true';
   if (!isSqlConfigured) {
-    return { configured: false, connected: false, durable: false, provider: 'memory' };
+    return {
+      configured: false,
+      connected: false,
+      schemaReady: false,
+      durable: false,
+      required,
+      missingTables: ['users', 'ca_records', 'term_reports', 'portal_entities'],
+      provider: 'memory'
+    };
   }
 
   try {
     const pool = createPool();
     if (!pool) {
-      return { configured: false, connected: false, durable: false, provider: 'memory' };
+      return {
+        configured: false,
+        connected: false,
+        schemaReady: false,
+        durable: false,
+        required,
+        missingTables: ['database connection'],
+        provider: 'memory'
+      };
     }
-    await pool.query('SELECT 1');
-    return { configured: true, connected: true, durable: true, provider: 'postgresql' };
+
+    const result = await pool.query(`
+      SELECT
+        to_regclass('public.users') IS NOT NULL AS users,
+        to_regclass('public.ca_records') IS NOT NULL AS ca_records,
+        to_regclass('public.term_reports') IS NOT NULL AS term_reports,
+        to_regclass('public.portal_entities') IS NOT NULL AS portal_entities
+    `);
+    const row = result.rows[0] || {};
+    const missingTables = ['users', 'ca_records', 'term_reports', 'portal_entities']
+      .filter(table => row[table] !== true);
+    const schemaReady = missingTables.length === 0;
+
+    return {
+      configured: true,
+      connected: true,
+      schemaReady,
+      durable: schemaReady,
+      required,
+      missingTables,
+      provider: 'postgresql'
+    };
   } catch {
-    return { configured: true, connected: false, durable: false, provider: 'postgresql' };
+    return {
+      configured: true,
+      connected: false,
+      schemaReady: false,
+      durable: false,
+      required,
+      missingTables: [],
+      provider: 'postgresql'
+    };
   }
 }
