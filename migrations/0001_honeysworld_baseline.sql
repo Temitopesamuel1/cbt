@@ -58,6 +58,25 @@ CREATE TABLE IF NOT EXISTS portal_entities (
   PRIMARY KEY (collection, entity_id)
 );
 
+CREATE TABLE IF NOT EXISTS exam_questions (
+  id TEXT PRIMARY KEY,
+  exam_id TEXT NOT NULL,
+  question_number INTEGER NOT NULL DEFAULT 1,
+  payload JSONB NOT NULL,
+  deleted BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS exam_attempts (
+  id TEXT PRIMARY KEY,
+  exam_id TEXT NOT NULL,
+  student_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'in_progress',
+  payload JSONB NOT NULL,
+  last_heartbeat_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_ca_records_student ON ca_records (student_id);
 CREATE INDEX IF NOT EXISTS idx_ca_records_admission ON ca_records (admission_number);
 CREATE INDEX IF NOT EXISTS idx_ca_records_class_session_term ON ca_records (class_grade, academic_session, term);
@@ -65,6 +84,12 @@ CREATE INDEX IF NOT EXISTS idx_ca_records_active ON ca_records (deleted) WHERE d
 CREATE INDEX IF NOT EXISTS idx_term_reports_student ON term_reports (student_id);
 CREATE INDEX IF NOT EXISTS idx_term_reports_class_session_term ON term_reports (class_grade, academic_session, term);
 CREATE INDEX IF NOT EXISTS idx_portal_entities_collection_active ON portal_entities (collection, deleted) WHERE deleted = FALSE;
+CREATE INDEX IF NOT EXISTS idx_ca_records_deleted_student ON ca_records (deleted, student_id);
+CREATE INDEX IF NOT EXISTS idx_ca_records_deleted_class ON ca_records (deleted, class_grade);
+CREATE INDEX IF NOT EXISTS idx_ca_records_deleted_adm ON ca_records (deleted, admission_number);
+CREATE INDEX IF NOT EXISTS idx_exam_questions_exam_del ON exam_questions (exam_id, deleted, question_number);
+CREATE INDEX IF NOT EXISTS idx_exam_attempts_student ON exam_attempts (student_id);
+CREATE INDEX IF NOT EXISTS idx_exam_attempts_exam ON exam_attempts (exam_id);
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version TEXT PRIMARY KEY,
