@@ -743,62 +743,38 @@ export async function upsertPortalEntities(
     if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
       throw new Error('Durable PostgreSQL is not configured; refusing non-persistent storage operation.');
     }
-    for (const item of items) {
-      if (!item || !item.id) continue;
-      const existing = needsSecretPreservation ? bucket.get(item.id)?.payload : undefined;
-      const merged = normalizeEntityPayload(collectionName, item, existing);
-      bucket.set(item.id, { payload: merged, deleted: false });
-    }
-    return;
-  }
-
-  try {
-    const existingMap = new Map<string, Record<string, unknown>>();
-    if (needsSecretPreservation) {
-      const ids = Array.from(new Set(items.map(i => i?.id).filter(Boolean)));
-      if (ids.length > 0) {
-        const existingRows = await db
-          .select({ entityId: portalEntities.entityId, payload: portalEntities.payload })
-          .from(portalEntities)
-          .where(and(eq(portalEntities.collection, collectionName), inArray(portalEntities.entityId, ids)));
-        existingRows.forEach(row => {
-          if (row.entityId && row.payload) {
-            existingMap.set(row.entityId, row.payload as Record<string, unknown>);
-          }
-        });
-      }
-    }
-
-    for (const item of items) {
-      if (!item || !item.id) continue;
-      const existing = existingMap.get(item.id) || (needsSecretPreservation ? bucket.get(item.id)?.payload : undefined);
-      const finalPayload = needsSecretPreservation
-        ? normalizeEntityPayload(collectionName, item, existing)
-        : normalizeEntityPayload(collectionName, item);
-      if (existing) existingMap.set(item.id, finalPayload);
-      bucket.set(item.id, { payload: finalPayload, deleted: false });
-
-      const updatedAt =
-        typeof finalPayload.updatedAt === 'string' && finalPayload.updatedAt
-          ? finalPayload.updatedAt
-          : nowIso;
-      await db
-        .insert(portalEntities)
-        .values({
+    const rows = items
+      .filter(item => Boolean(item?.id))
+      .map(item => {
+        const existing = existingMap.get(item.id) || (needsSecretPreservation ? bucket!.get(item.id)?.payload : undefined);
+        const finalPayload = needsSecretPreservation
+          ? normalizeEntityPayload(collectionName, item, existing)
+          : normalizeEntityPayload(collectionName, item);
+        if (existing) existingMap.set(item.id, finalPayload);
+        const updatedAt =
+          typeof finalPayload.updatedAt === 'string' && finalPayload.updatedAt
+            ? finalPayload.updatedAt
+            : nowIso;
+        return {
           collection: collectionName,
           entityId: item.id,
           payload: finalPayload,
           deleted: false,
           updatedAt
-        })
-        .onConflictDoUpdate({
-          target: [portalEntities.collection, portalEntities.entityId],
-          set: {
-            payload: finalPayload,
-            deleted: false,
-            updatedAt
-          }
-        });
+        };
+      });
+
+    // Persist the complete batch atomically. Do not treat a partial in-memory
+    // mirror as a successful write if PostgreSQL rejects the operation.
+    if (rows.length > 0) {
+      await db.insert(portalEntities).values(rows).onConflictDoUpdate({
+        target: [portalEntities.collection, portalEntities.entityId],
+        set: {
+          payload: sql`excluded.payload`,
+          deleted: false,
+          updatedAt: sql`excluded.updated_at`
+        }
+      });
     }
   } catch (error) {
     console.error(`Durable portal entity batch save failed (${collectionName}):`, error);
