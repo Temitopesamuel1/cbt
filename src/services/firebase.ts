@@ -471,16 +471,19 @@ function assertSqlPrimaryWriteSuccess(
     clearLastCloudSqlError();
     return;
   }
-  if (!isClientOnline()) {
-    return;
-  }
-  const hasToken = Boolean(getStoredPortalApiToken());
+
+  // Firestore and browser caches are compatibility/replica layers only.
+  // They must never turn a failed PostgreSQL primary write into a success.
   const sqlErr = getLastCloudSqlError();
-  if (hasToken || !fsFallbackSaved) {
-    throw new Error(
-      `${context} failed to save to the school server database${sqlErr?.message ? `: ${sqlErr.message}` : '. Please check your connection and retry.'}`
-    );
-  }
+  const replicaNote = fsFallbackSaved
+    ? ' A compatibility copy may exist, but it is not the authoritative school record.'
+    : '';
+  const networkNote = !isClientOnline()
+    ? ' The device is offline; reconnect and retry.'
+    : '';
+  throw new Error(
+    `${context} was NOT saved to the school database${sqlErr?.message ? `: ${sqlErr.message}` : '.'}${replicaNote}${networkNote}`
+  );
 }
 
 function runFirestoreMirrorBackground(
