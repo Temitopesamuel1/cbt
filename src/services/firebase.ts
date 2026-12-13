@@ -302,7 +302,11 @@ const FIRESTORE_COLLECTION_BY_SQL: Record<PortalEntityCollection, string> = {
   lesson_notes: 'lesson_notes',
   attendance_records: 'attendance_records',
   class_timetables: 'class_timetables',
-  fee_records: 'fee_records'
+  fee_records: 'fee_records',
+  attempts: 'attempts',
+  result_verifications: 'result_verifications',
+  security_audit_logs: 'security_audit_logs',
+  chat_messages: 'chat_messages'
 };
 
 const FIRESTORE_ALLOWED_KEYS: Record<string, Set<string>> = {
@@ -372,6 +376,27 @@ const FIRESTORE_ALLOWED_KEYS: Record<string, Set<string>> = {
   ]),
   class_timetables: new Set([
     'id', 'classGrade', 'academicSession', 'term', 'slots', 'updatedBy', 'updatedAt'
+  ]),
+  attempts: new Set([
+    'id', 'examId', 'studentId', 'studentName', 'studentAdmissionNumber',
+    'startTime', 'endTime', 'status', 'savedAnswers', 'flaggedQuestions',
+    'lastHeartbeatAt', 'tabSwitchCount', 'answeredCount', 'savedTheoryAnswers',
+    'currentQuestionIndex', 'totalQuestions', 'lastWarning', 'examTitle',
+    'subjectName', 'classGrade', 'activeDeviceSessionId', 'deviceLockLabel',
+    'retakeGrantedAt', 'retakeReason', 'submittedAt', 'updatedAt'
+  ]),
+  result_verifications: new Set([
+    'id', 'studentId', 'studentName', 'admissionNumber', 'classGrade',
+    'academicSession', 'term', 'verificationCode', 'updatedAt', 'createdAt',
+    'status', 'payload'
+  ]),
+  security_audit_logs: new Set([
+    'id', 'actorId', 'actorName', 'actorRole', 'action', 'category',
+    'severity', 'targetLabel', 'details', 'deviceSummary', 'timestamp'
+  ]),
+  chat_messages: new Set([
+    'id', 'channelId', 'senderId', 'senderName', 'senderRole', 'message',
+    'timestamp', 'attachments', 'replyTo', 'editedAt', 'deletedAt'
   ]),
   fee_records: new Set([
     'id', 'studentId', 'studentName', 'admissionNumber', 'classGrade',
