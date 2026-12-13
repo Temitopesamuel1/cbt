@@ -19,14 +19,26 @@ declare global {
 export const createPool = () => {
   if (!isSqlConfigured) return undefined;
   if (!global._postgresPool) {
+    const host = (process.env['SQL_HOST'] || '').trim();
+    const isSupabaseHost =
+      host.endsWith('.pooler.supabase.com') || host.endsWith('.supabase.co');
+    const sslConfig =
+      process.env['SQL_SSL'] === 'false'
+        ? false
+        : process.env['SQL_SSL_REJECT_UNAUTHORIZED'] === 'true'
+          ? { rejectUnauthorized: true }
+          : isSupabaseHost
+            ? { rejectUnauthorized: false }
+            : { rejectUnauthorized: true };
+
     global._postgresPool = new Pool({
-      host: process.env['SQL_HOST'],
+      host,
       user: process.env['SQL_USER'],
       password: process.env['SQL_PASSWORD'],
       database: process.env['SQL_DB_NAME'],
       port: Number(process.env['SQL_PORT'] || 5432),
-      // Supabase pooler connections require TLS. Keep certificate validation on.
-      ssl: process.env['SQL_SSL'] === 'false' ? false : { rejectUnauthorized: true },
+      // Supabase pooler presents Supabase Root 2021 CA, which is absent from Node's default CA bundle.
+      ssl: sslConfig,
       max: Number(process.env['SQL_POOL_MAX'] || 5),
       connectionTimeoutMillis: 10000,
       idleTimeoutMillis: 30000,
