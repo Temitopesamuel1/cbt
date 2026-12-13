@@ -41,3 +41,15 @@ Keep `REQUIRE_DURABLE_STORAGE` unset (or `false`) while the existing Firestore-b
 ## Important current limitation
 
 This repository change prepares the connection and schema; it does not migrate live Firestore records, provision a paid compute tier, or configure secrets in the AI Studio deployment. Do not declare the school database migrated until the verification steps above pass.
+
+## Backend improvements now in main
+
+- CA and term-report reads apply student/admission filters in PostgreSQL before returning records. Legacy class/session/term normalisation remains in the application filter to avoid excluding older valid records.
+- CA, term-report, and portal-entity batches use multi-row PostgreSQL upserts instead of sequential one-row writes.
+- Portal entity counts use PostgreSQL COUNT rather than loading every entity ID.
+- The durable-storage health endpoint now verifies that all four required tables exist; a successful TCP/database connection alone is not considered ready.
+- The SQL portal collection allowlist includes attempts, result verifications, security audit logs, and chat messages.
+
+## Migration is still a separate required operation
+
+These code changes do not copy live Firestore records. Keep Firestore intact. Do not set `REQUIRE_DURABLE_STORAGE=true` until the database is configured, the baseline migration has been applied, the full source-to-destination record inventory has been reconciled, and cross-device login/result tests pass. A green build is also required before publishing.
