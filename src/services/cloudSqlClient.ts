@@ -282,7 +282,11 @@ export type PortalEntityCollection =
   | 'lesson_notes'
   | 'attendance_records'
   | 'class_timetables'
-  | 'fee_records';
+  | 'fee_records'
+  | 'attempts'
+  | 'result_verifications'
+  | 'security_audit_logs'
+  | 'chat_messages';
 
 export async function fetchPortalEntitiesFromCloudSql<T>(
   collection: PortalEntityCollection,
