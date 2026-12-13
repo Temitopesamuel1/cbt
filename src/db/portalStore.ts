@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, or, count, sql } from 'drizzle-orm';
 import { db, isSqlConfigured } from './index.ts';
 import { caRecords, portalEntities, termReports, users } from './schema.ts';
 import {
@@ -329,7 +329,27 @@ export async function queryCaRecords(filters: {
     return filterCaRecordsList(active, filters);
   }
   try {
-    const rows = await db.select().from(caRecords).where(eq(caRecords.deleted, false));
+    // Apply selective filters in PostgreSQL so a single-student result request
+    // never downloads the entire CA table into the Node process.
+    const conditions = [eq(caRecords.deleted, false)];
+    if (filters.classGrade) conditions.push(eq(caRecords.classGrade, filters.classGrade) as never);
+    if (filters.subjectId && !filters.subjectId.startsWith('sub_general')) {
+      conditions.push(eq(caRecords.subjectId, filters.subjectId) as never);
+    }
+    if (filters.academicSession) conditions.push(eq(caRecords.academicSession, filters.academicSession) as never);
+    if (filters.term) conditions.push(eq(caRecords.term, filters.term) as never);
+    const studentId = (filters.studentId || '').trim();
+    const admissionNumber = (filters.admissionNumber || '').trim();
+    if (studentId && admissionNumber) {
+      conditions.push(or(eq(caRecords.studentId, studentId), eq(caRecords.admissionNumber, admissionNumber)) as never);
+    } else if (studentId) {
+      conditions.push(eq(caRecords.studentId, studentId) as never);
+    } else if (admissionNumber) {
+      conditions.push(eq(caRecords.admissionNumber, admissionNumber) as never);
+    }
+    const rows = await db.select().from(caRecords).where(and(...conditions));
+    // Keep the existing normalisation checks as a compatibility guard for
+    // legacy class/session/term labels while the database narrows the result set.
     return filterCaRecordsList(
       rows.map(row => row.payload as unknown as StudentAssessmentRecord),
       filters
@@ -487,7 +507,21 @@ export async function queryTermReports(filters: {
     return filterTermReportsList(Array.from(memTermReports.values()), filters);
   }
   try {
-    const rows = await db.select().from(termReports);
+    // Filter in PostgreSQL before transferring report payloads to the API.
+    const conditions = [];
+    if (filters.classGrade) conditions.push(eq(termReports.classGrade, filters.classGrade));
+    if (filters.academicSession) conditions.push(eq(termReports.academicSession, filters.academicSession));
+    if (filters.term) conditions.push(eq(termReports.term, filters.term));
+    const studentId = (filters.studentId || '').trim();
+    const admissionNumber = (filters.admissionNumber || '').trim();
+    if (studentId && admissionNumber) {
+      conditions.push(or(eq(termReports.studentId, studentId), eq(termReports.admissionNumber, admissionNumber)));
+    } else if (studentId) {
+      conditions.push(eq(termReports.studentId, studentId));
+    } else if (admissionNumber) {
+      conditions.push(eq(termReports.admissionNumber, admissionNumber));
+    }
+    const rows = await db.select().from(termReports).where(conditions.length ? and(...conditions) : undefined);
     return filterTermReportsList(
       rows.map(r => r.payload as unknown as StudentTermReportData),
       filters
@@ -591,11 +625,11 @@ export async function countAllPortalEntities(collectionName: string): Promise<nu
     return memPortalEntities.get(collectionName)?.size ?? 0;
   }
   try {
-    const rows = await db
-      .select({ entityId: portalEntities.entityId })
+    const result = await db
+      .select({ total: count() })
       .from(portalEntities)
       .where(eq(portalEntities.collection, collectionName));
-    return rows.length;
+    return Number(result[0]?.total || 0);
   } catch (error) {
     console.error(`Durable portal entity count failed (${collectionName}):`, error);
     throw new Error('Durable database is unavailable; school records could not be verified.');
