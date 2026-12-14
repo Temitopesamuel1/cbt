@@ -1,6 +1,7 @@
 param(
   [switch]$Configure,
-  [switch]$Backup
+  [switch]$Backup,
+  [switch]$Schedule
 )
 $ErrorActionPreference = 'Stop'
 $AppDir = Join-Path $env:APPDATA 'Honeysworld'
@@ -24,6 +25,16 @@ if ($Configure) {
   $credential | Export-Clixml -Path $CredentialPath
   [ordered]@{ Host=$hostName.Trim(); Port=[int]$portText; Database=$database.Trim(); BackupDirectory=(Resolve-Path $backupDir).Path } | ConvertTo-Json | Set-Content -Encoding UTF8 $ConfigPath
   Write-Host "Configuration saved under $AppDir. The password is DPAPI-protected for this Windows user."
+  exit 0
+}
+if ($Schedule) {
+  $null = Get-BackupConfig
+  $scriptPath = $MyInvocation.MyCommand.Path
+  $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`" -Backup"
+  $trigger = New-ScheduledTaskTrigger -Daily -At '7:00PM'
+  $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+  Register-ScheduledTask -TaskName 'Honeysworld PostgreSQL Daily Backup' -Action $action -Trigger $trigger -Principal $principal -Description 'Creates and verifies a private daily Honeysworld PostgreSQL backup.' -Force | Out-Null
+  Write-Host 'Scheduled daily backup for 7:00 PM while this Windows user is logged in.'
   exit 0
 }
 if ($Backup) {
@@ -51,4 +62,4 @@ if ($Backup) {
   } finally { Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue }
   exit 0
 }
-Write-Host 'Run with -Configure once, then schedule -Backup daily in Windows Task Scheduler.'
+Write-Host 'Run -Configure once, then run -Schedule to register the daily 7:00 PM task.'
