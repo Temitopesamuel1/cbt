@@ -12,11 +12,15 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # The repository uses bun.lock, not package-lock.json. Do not ask
+      # setup-node to enable npm caching because no npm lockfile exists.
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -24,9 +28,6 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      # Install explicit SDK packages. The legacy "tools" package is no longer
-      # published in current Android SDK repositories and breaks the action's
-      # default package installation.
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
@@ -36,8 +37,8 @@ jobs:
 
       - name: Install dependencies & build web bundle
         run: |
-          npm ci
-          npm run build
+          bun install --frozen-lockfile
+          bun run build
 
       - name: Build Android TWA APK & App Bundle (AAB)
         run: |
