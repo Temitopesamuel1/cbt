@@ -30,7 +30,7 @@ $env:PGPASSWORD = $targetCredential.GetNetworkCredential().Password
 try {
   & pg_restore --list $BackupFile | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Backup archive is invalid.' }
-  Write-Host "Restore target: $TargetDatabase on $TargetHost:$TargetPort. The target must already exist and be empty."
+  Write-Host "Restore target: $TargetDatabase on ${TargetHost}:$TargetPort. The target must already exist and be empty."
   Write-Host 'This script will not drop the target database. It will fail if existing objects conflict.'
   $confirm = Read-Host 'Type RESTORE to continue'
   if ($confirm -cne 'RESTORE') { throw 'Restore cancelled.' }
