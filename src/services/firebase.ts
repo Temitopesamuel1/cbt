@@ -10765,7 +10765,8 @@ export async function fetchAssessmentRecords(
       }
       if (Array.isArray(sqlRecords)) {
         sqlRecords.forEach(rec => {
-          if (!rec?.id || deleted.has(rec.id) || pendingCaRecordDeletes.has(rec.id)) return;
+          if (!rec?.id) return;
+          if (!getStoredPortalApiToken() && (deleted.has(rec.id) || pendingCaRecordDeletes.has(rec.id))) return;
           if (matchesFilters(rec)) {
             mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
           }
@@ -10867,7 +10868,7 @@ export function subscribeClassSubjectAssessmentRecords(
 
     if (streamEntry && streamEntry.remoteDocs.length > 0) {
       streamEntry.remoteDocs.forEach(rec => {
-        if (!deleted.has(rec.id) && !pendingCaRecordDeletes.has(rec.id) && matchesFilters(rec)) {
+        if ((getStoredPortalApiToken() || (!deleted.has(rec.id) && !pendingCaRecordDeletes.has(rec.id))) && matchesFilters(rec)) {
           mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
         }
       });
@@ -11092,7 +11093,7 @@ export function subscribeStudentAssessmentRecords(
 
     if (streamEntry && streamEntry.remoteDocs.length > 0) {
       streamEntry.remoteDocs.forEach(r => {
-        if (!deleted.has(r.id) && !pendingCaRecordDeletes.has(r.id) && isStudentMatch(r, knownIds)) {
+        if ((getStoredPortalApiToken() || (!deleted.has(r.id) && !pendingCaRecordDeletes.has(r.id))) && isStudentMatch(r, knownIds)) {
           mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
         }
       });
@@ -11203,7 +11204,7 @@ export async function fetchStudentAllAssessmentRecords(
     }
     if (getStoredPortalApiToken() && Array.isArray(sqlRecords)) {
       const authoritative = sqlRecords.filter(rec =>
-        rec?.id && !deleted.has(rec.id) && !pendingCaRecordDeletes.has(rec.id) && isStudentMatch(rec)
+        rec?.id && isStudentMatch(rec)
       );
       const result = deduplicateCaRecordsByEntity(authoritative);
       if (result.length > 0) {
