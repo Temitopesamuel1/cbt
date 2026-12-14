@@ -11979,10 +11979,12 @@ export async function fetchStudentTermReport(
       }
     }
   } catch (err) {
+    if (getStoredPortalApiToken()) throw err;
     reportFirestoreQuotaIfNeeded(err);
     console.warn('Firestore fetch warning for termReport, checking local cache:', err);
   }
 
+  if (getStoredPortalApiToken()) return null;
   if (dirtyDraft) return dirtyDraft;
 
   try {
