@@ -85,10 +85,10 @@ jobs:
           ' twa-manifest.json > twa-manifest.ci.json
           npx --yes @bubblewrap/cli update --manifest twa-manifest.ci.json --skipVersionUpgrade
           if [ "$ANDROID_SIGNING_READY" = "true" ] && [ -n "$BUBBLEWRAP_KEYSTORE_PASSWORD" ] && [ -n "$BUBBLEWRAP_KEY_PASSWORD" ]; then
-            npx --yes @bubblewrap/cli build --skipPwaValidation
+            npx --yes @bubblewrap/cli build --skipPwaValidation --manifest twa-manifest.ci.json
             echo "ANDROID_ARTIFACT_NAME=honeysworld-android-release" >> "$GITHUB_ENV"
           else
-            npx --yes @bubblewrap/cli build --skipPwaValidation --skipSigning
+            npx --yes @bubblewrap/cli build --skipPwaValidation --manifest twa-manifest.ci.json --skipSigning
             echo "ANDROID_ARTIFACT_NAME=honeysworld-android-unsigned-test" >> "$GITHUB_ENV"
           fi
 
