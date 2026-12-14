@@ -11925,6 +11925,10 @@ export async function fetchStudentTermReport(
       getFirebaseIdToken
     ).catch(() => null);
 
+    if (getStoredPortalApiToken() && !Array.isArray(sqlReports)) {
+      throw new Error('PostgreSQL term reports are unavailable; refusing stale Firestore or browser-cache fallback.');
+    }
+
     if (Array.isArray(sqlReports)) {
       sqlReports.forEach(r => {
         if (!r?.id) return;
