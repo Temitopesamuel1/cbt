@@ -117,10 +117,10 @@ setInterval(() => {
   });
 }, 25_000).unref();
 
-// Health check endpoint
+// Liveness/startup health check endpoint for Cloud Run; DB durability is enforced on /api/health/storage
+// (and on /healthz only when REQUIRE_DURABLE_STORAGE=true is explicitly enabled).
 app.get('/healthz', async (_req, res) => {
-  // Deployment health checks must reflect database readiness in production.
-  if (process.env.REQUIRE_DURABLE_STORAGE !== 'false') {
+  if (process.env.REQUIRE_DURABLE_STORAGE === 'true') {
     const storage = await getStorageHealth();
     if (!storage.durable) {
       res.status(503).json({ ok: false, reason: 'durable_database_unavailable' });
@@ -647,12 +647,16 @@ app.get('/api/ca-records/class-summary', requirePortalAuth, async (req: AuthRequ
 app.post('/api/ca-records/batch', requirePortalAuth, async (req: AuthRequest, res) => {
   try {
     const actor = req.portalActor!;
+    if (!isSqlConfigured) {
+      res.status(503).json({ error: 'Durable PostgreSQL database is not configured; assessment records were not saved.', durable: false });
+      return;
+    }
     const records = Array.isArray(req.body?.records)
       ? (req.body.records as Array<Partial<StudentAssessmentRecord> & { id: string }>)
       : [];
 
     if (records.length === 0) {
-      res.json({ records: [], savedCount: 0, durable: isSqlConfigured });
+      res.json({ records: [], savedCount: 0, durable: true });
       return;
     }
 
@@ -689,6 +693,10 @@ app.delete('/api/ca-records/:id', requirePortalAuth, async (req: AuthRequest, re
     const actor = req.portalActor!;
     if (actor.role === 'student') {
       res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    if (!isSqlConfigured) {
+      res.status(503).json({ error: 'Durable PostgreSQL database is not configured.', durable: false });
       return;
     }
     const id = String(req.params.id || '').trim();
@@ -749,12 +757,16 @@ app.post('/api/term-reports/batch', requirePortalAuth, async (req: AuthRequest, 
       res.status(403).json({ error: 'Forbidden' });
       return;
     }
+    if (!isSqlConfigured) {
+      res.status(503).json({ error: 'Durable PostgreSQL database is not configured; terminal reports were not saved.', durable: false });
+      return;
+    }
     const reports = Array.isArray(req.body?.reports) ? (req.body.reports as StudentTermReportData[]) : [];
     if (reports.length > 0) {
       await upsertTermReportsBatch(reports);
       emitPortalEvent('term_reports');
     }
-    res.json({ savedCount: reports.length, durable: isSqlConfigured });
+    res.json({ savedCount: reports.length, durable: true });
   } catch (error) {
     console.error('Failed saving term reports to Cloud SQL:', error);
     res.status(503).json({ error: 'Failed to save terminal reports.' });
@@ -794,6 +806,10 @@ app.post('/api/portal/questions/:examId/batch', requirePortalAuth, async (req: A
       res.status(403).json({ error: 'Forbidden' });
       return;
     }
+    if (!isSqlConfigured) {
+      res.status(503).json({ error: 'Durable PostgreSQL database is not configured; examination questions were not saved.', durable: false });
+      return;
+    }
     const examId = String(req.params.examId || '').trim();
     if (!examId) {
       res.status(400).json({ error: 'Examination ID is required.' });
@@ -829,6 +845,10 @@ app.delete('/api/portal/questions/:examId/:questionId', requirePortalAuth, async
     const actor = req.portalActor!;
     if (actor.role === 'student') {
       res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    if (!isSqlConfigured) {
+      res.status(503).json({ error: 'Durable PostgreSQL database is not configured; examination question was not deleted.', durable: false });
       return;
     }
     const examId = String(req.params.examId || '').trim();
@@ -906,6 +926,10 @@ app.get('/api/portal/attempts/:attemptId', requirePortalAuth, async (req: AuthRe
 app.post('/api/portal/attempts/:attemptId', requirePortalAuth, async (req: AuthRequest, res) => {
   try {
     const actor = req.portalActor!;
+    if (!isSqlConfigured) {
+      res.status(503).json({ error: 'Durable PostgreSQL database is not configured; examination attempt was not saved.', durable: false });
+      return;
+    }
     const attemptId = String(req.params.attemptId || '').trim();
     const incoming = (req.body?.attempt || {}) as Partial<ExamAttempt>;
     if (!attemptId) {
@@ -1079,6 +1103,10 @@ app.delete('/api/portal/entities/:collection/:id', requirePortalAuth, async (req
     const actor = req.portalActor!;
     if (actor.role === 'student') {
       res.status(403).json({ error: 'Forbidden' });
+      return;
+    }
+    if (!isSqlConfigured) {
+      res.status(503).json({ error: 'Durable PostgreSQL database is not configured; school record was not deleted.', durable: false });
       return;
     }
     const collection = String(req.params.collection || '').trim();
@@ -1366,16 +1394,6 @@ Respond strictly in valid JSON with this exact schema (no markdown formatting, n
 });
 
 async function startServer() {
-  // Fail closed in production: never start with ephemeral in-memory storage.
-  if (process.env.REQUIRE_DURABLE_STORAGE !== 'false') {
-    const storage = await getStorageHealth();
-    if (!storage.durable) {
-      throw new Error(
-        `Startup blocked: durable PostgreSQL is unavailable or incomplete. Missing tables: ${storage.missingTables.join(', ') || 'database connection'}.`
-      );
-    }
-  }
-
   // Ensure unmatched /api/* routes always return JSON 404 (never Vite or SPA index.html)
   app.use('/api', (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -1384,29 +1402,12 @@ async function startServer() {
     });
   });
 
-  // Ensure middleware/JSON parse errors on API routes return JSON instead of HTML
-  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (res.headersSent) {
-      next(err);
-      return;
-    }
-    const statusCandidate =
-      typeof (err as { status?: number })?.status === 'number'
-        ? (err as { status: number }).status
-        : typeof (err as { statusCode?: number })?.statusCode === 'number'
-          ? (err as { statusCode: number }).statusCode
-          : 500;
-    const status = statusCandidate >= 400 && statusCandidate < 600 ? statusCandidate : 500;
-    const message = err instanceof Error && err.message ? err.message : 'Internal server error.';
-    if (req.originalUrl === '/api' || req.originalUrl.startsWith('/api/') || req.originalUrl === '/healthz') {
-      res.setHeader('Cache-Control', 'no-store');
-      res.status(status).json({ error: message });
-      return;
-    }
-    res.status(status).send(message);
-  });
-
-  const distDir = path.join(__dirname, 'dist');
+  const appRoot = fs.existsSync(path.join(__dirname, 'package.json'))
+    ? __dirname
+    : fs.existsSync(path.join(__dirname, '..', 'package.json'))
+      ? path.resolve(__dirname, '..')
+      : process.cwd();
+  const distDir = path.join(appRoot, 'dist');
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
 
   if (!isProd) {
@@ -1447,8 +1448,45 @@ async function startServer() {
     });
   }
 
+  // Ensure middleware/JSON parse errors on API routes return JSON instead of HTML
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const statusCandidate =
+      typeof (err as { status?: number })?.status === 'number'
+        ? (err as { status: number }).status
+        : typeof (err as { statusCode?: number })?.statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+    const status = statusCandidate >= 400 && statusCandidate < 600 ? statusCandidate : 500;
+    const message = err instanceof Error && err.message ? err.message : 'Internal server error.';
+    if (req.originalUrl === '/api' || req.originalUrl.startsWith('/api/') || req.originalUrl === '/healthz') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(status).json({ error: message });
+      return;
+    }
+    res.status(status).send(message);
+  });
+
+  // Bind HTTP server immediately so Cloud Run / container PORT health checks succeed without
+  // blocking on external database timeouts; storage diagnostics run asynchronously after listen.
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Application running on http://0.0.0.0:${PORT}`);
+    void getStorageHealth()
+      .then(storage => {
+        if (!storage.durable) {
+          console.warn(
+            `[startup] Durable PostgreSQL is not ready yet (configured=${storage.configured}, connected=${storage.connected}, schemaReady=${storage.schemaReady}, missing=${storage.missingTables.join(',') || 'none'}).`
+          );
+        } else {
+          console.log('[startup] Durable PostgreSQL connected and schema verified.');
+        }
+      })
+      .catch(err => {
+        console.warn('[startup] Storage health probe error:', err);
+      });
   });
 }
 
