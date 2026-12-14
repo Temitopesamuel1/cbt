@@ -16,11 +16,16 @@ jobs:
     steps:
       - name: Check live PostgreSQL durability
         env:
-          HEALTH_URL: ${{ vars.HONEYSWORLD_HEALTH_URL }}
+          HONEYSWORLD_APP_URL: ${{ vars.HONEYSWORLD_APP_URL }}
+          HONEYSWORLD_HEALTH_URL: ${{ vars.HONEYSWORLD_HEALTH_URL }}
         run: |
           set -euo pipefail
+          HEALTH_URL="$HONEYSWORLD_HEALTH_URL"
+          if [ -z "$HEALTH_URL" ] && [ -n "$HONEYSWORLD_APP_URL" ]; then
+            HEALTH_URL="${HONEYSWORLD_APP_URL%/}/api/health/storage"
+          fi
           if [ -z "$HEALTH_URL" ]; then
-            echo "::warning::Set the HONEYSWORLD_HEALTH_URL repository variable to the active Cloud Run /api/health/storage URL. Live database monitoring is currently skipped."
+            echo "::warning::Set HONEYSWORLD_APP_URL to the active public Cloud Run base URL. Live database monitoring is currently skipped."
             exit 0
           fi
           status="$(curl --silent --show-error --max-time 25 --output /tmp/honeysworld-health.json --write-out '%{http_code}' "$HEALTH_URL")"
