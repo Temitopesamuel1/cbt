@@ -144,12 +144,19 @@ function verifyLatestBackup(): {
 
 function loadCheckpoint(manifestName: string, resume: boolean): MigrationCheckpoint {
   if (resume && fs.existsSync(CHECKPOINT_PATH)) {
-    try {
-      const existing = JSON.parse(fs.readFileSync(CHECKPOINT_PATH, 'utf8')) as MigrationCheckpoint;
-      if (existing && existing.version === 1 && existing.stages) {
-        return existing;
-      }
-    } catch {}
+    const existing = JSON.parse(fs.readFileSync(CHECKPOINT_PATH, 'utf8')) as MigrationCheckpoint;
+    if (
+      !existing ||
+      existing.version !== 1 ||
+      !existing.stages ||
+      typeof existing.stages !== 'object' ||
+      existing.backupManifest !== manifestName
+    ) {
+      throw new Error(
+        'Migration checkpoint does not match the verified backup manifest. Preserve the checkpoint, then rerun with resume disabled or restore the matching backup.'
+      );
+    }
+    return existing;
   }
   return {
     version: 1,
