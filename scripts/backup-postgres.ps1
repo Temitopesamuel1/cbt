@@ -13,10 +13,12 @@ function Get-BackupConfig {
 }
 if ($Configure) {
   New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
-  $hostName = Read-Host 'Supabase PostgreSQL host (pooler host)'
+  $hostName = Read-Host 'Supabase PostgreSQL host [aws-1-eu-west-1.pooler.supabase.com]'
+  if ([string]::IsNullOrWhiteSpace($hostName)) { $hostName = 'aws-1-eu-west-1.pooler.supabase.com' }
   $portText = Read-Host 'PostgreSQL port [5432]'; if ([string]::IsNullOrWhiteSpace($portText)) { $portText = '5432' }
   $database = Read-Host 'Database name [postgres]'; if ([string]::IsNullOrWhiteSpace($database)) { $database = 'postgres' }
-  $username = Read-Host 'PostgreSQL username'
+  $username = Read-Host 'PostgreSQL username [postgres.kizcsaclzrwnavgbdryt]'
+  if ([string]::IsNullOrWhiteSpace($username)) { $username = 'postgres.kizcsaclzrwnavgbdryt' }
   $backupDir = Read-Host 'Private backup folder (prefer a private cloud-synced folder or external drive)'
   if ([string]::IsNullOrWhiteSpace($hostName) -or [string]::IsNullOrWhiteSpace($username) -or [string]::IsNullOrWhiteSpace($backupDir)) { throw 'Host, username and backup folder are required.' }
   New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
