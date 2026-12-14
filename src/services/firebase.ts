@@ -10365,6 +10365,13 @@ function retainSharedClassCaStream(classGrade: string, onNotify: () => void): { 
 
     const pullFromCloudSql = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (getStoredPortalApiToken()) {
+        sqlDocs = [];
+        activeEntry.remoteDocs = [];
+        activeEntry.hasServerSnapshot = false;
+        activeEntry.hasRemoteData = false;
+        activeEntry.subscribers.forEach(fn => { try { fn(); } catch {} });
+      }
       fetchCaRecordsFromCloudSql({ classGrade: classGrade || undefined }, getFirebaseIdToken)
         .then(records => {
           if (!records) return;
@@ -10514,6 +10521,13 @@ function retainSharedStudentCaStream(
 
     const pullFromCloudSql = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (getStoredPortalApiToken()) {
+        sqlDocs = [];
+        activeEntry.remoteDocs = [];
+        activeEntry.hasServerSnapshot = false;
+        activeEntry.hasRemoteData = false;
+        activeEntry.subscribers.forEach(fn => { try { fn(); } catch {} });
+      }
       fetchCaRecordsFromCloudSql(
         {
           studentId: cleanId || undefined,
@@ -11065,14 +11079,16 @@ export function subscribeStudentAssessmentRecords(
       });
     }
 
-    // Also inherit any already-loaded records from warm shared class streams in memory
-    sharedClassCaStreams.forEach(clsEntry => {
-      clsEntry.remoteDocs.forEach(r => {
-        if (!deleted.has(r.id) && !pendingCaRecordDeletes.has(r.id) && isStudentMatch(r, knownIds)) {
-          mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
-        }
+    // Shared class streams are not an additional source in authenticated SQL mode.
+    if (!getStoredPortalApiToken()) {
+      sharedClassCaStreams.forEach(clsEntry => {
+        clsEntry.remoteDocs.forEach(r => {
+          if (!deleted.has(r.id) && !pendingCaRecordDeletes.has(r.id) && isStudentMatch(r, knownIds)) {
+            mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
+          }
+        });
       });
-    });
+    }
 
     if (streamEntry && streamEntry.remoteDocs.length > 0) {
       streamEntry.remoteDocs.forEach(r => {
@@ -11452,6 +11468,13 @@ export async function authenticateStudentWithCredentials(
         error: attempt.locked
           ? `Too many invalid attempts. Wait ${attempt.remainingSeconds} seconds.`
           : sqlLogin.error
+      };
+    }
+
+    if (!sqlLogin.ok) {
+      return {
+        success: false,
+        error: sqlLogin.error || 'The school database is temporarily unavailable. Please try again shortly.'
       };
     }
   }
