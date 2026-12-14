@@ -117,7 +117,7 @@ setInterval(() => {
 // Health check endpoint
 app.get('/healthz', async (_req, res) => {
   // Deployment health checks must reflect database readiness in production.
-  if (process.env.NODE_ENV === 'production' || process.env.REQUIRE_DURABLE_STORAGE === 'true') {
+  if (process.env.REQUIRE_DURABLE_STORAGE !== 'false') {
     const storage = await getStorageHealth();
     if (!storage.durable) {
       res.status(503).json({ ok: false, reason: 'durable_database_unavailable' });
@@ -1290,7 +1290,7 @@ Respond strictly in valid JSON with this exact schema (no markdown formatting, n
 
 async function startServer() {
   // Fail closed in production: never start with ephemeral in-memory storage.
-  if (process.env.NODE_ENV === 'production' || process.env.REQUIRE_DURABLE_STORAGE === 'true') {
+  if (process.env.REQUIRE_DURABLE_STORAGE !== 'false') {
     const storage = await getStorageHealth();
     if (!storage.durable) {
       throw new Error(
