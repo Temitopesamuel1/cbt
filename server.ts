@@ -1471,22 +1471,9 @@ async function startServer() {
   });
 
   // Bind HTTP server immediately so Cloud Run / container PORT health checks succeed without
-  // blocking on external database timeouts; storage diagnostics run asynchronously after listen.
+  // eager database probes on startup; pg.Pool connects lazily on incoming API requests.
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Application running on http://0.0.0.0:${PORT}`);
-    void getStorageHealth()
-      .then(storage => {
-        if (!storage.durable) {
-          console.warn(
-            `[startup] Durable PostgreSQL is not ready yet (configured=${storage.configured}, connected=${storage.connected}, schemaReady=${storage.schemaReady}, missing=${storage.missingTables.join(',') || 'none'}).`
-          );
-        } else {
-          console.log('[startup] Durable PostgreSQL connected and schema verified.');
-        }
-      })
-      .catch(err => {
-        console.warn('[startup] Storage health probe error:', err);
-      });
   });
 }
 
