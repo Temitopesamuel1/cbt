@@ -1024,6 +1024,9 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
 
   try {
     const sqlAdmins = await fetchPortalEntitiesFromCloudSql<AdminUser>('admins', getFirebaseIdToken).catch(() => null);
+    if (getStoredPortalApiToken() && !Array.isArray(sqlAdmins)) {
+      throw new Error('PostgreSQL admin records are unavailable; refusing stale Firestore or browser-cache fallback.');
+    }
     const snapshot =
       !Array.isArray(sqlAdmins) && !isFirestoreQuotaExhausted()
         ? await fetchCollectionAuthoritative(path, forceServer).catch(() => null)
@@ -2742,6 +2745,9 @@ export async function fetchStaffMembers(forceServer = false): Promise<StaffMembe
 
   try {
     const sqlStaff = await fetchPortalEntitiesFromCloudSql<StaffMember>('staff', getFirebaseIdToken).catch(() => null);
+    if (getStoredPortalApiToken() && !Array.isArray(sqlStaff)) {
+      throw new Error('PostgreSQL staff records are unavailable; refusing stale Firestore or browser-cache fallback.');
+    }
     const snapshot =
       !Array.isArray(sqlStaff) && !isFirestoreQuotaExhausted()
         ? await fetchCollectionAuthoritative(path, forceServer).catch(() => null)
@@ -6899,6 +6905,9 @@ export async function fetchStudents(classGrade?: string, forceServer = false): P
 
   try {
     const sqlStudents = await fetchPortalEntitiesFromCloudSql<Student>('students', getFirebaseIdToken).catch(() => null);
+    if (getStoredPortalApiToken() && !Array.isArray(sqlStudents)) {
+      throw new Error('PostgreSQL student records are unavailable; refusing stale Firestore or browser-cache fallback.');
+    }
 
     if (Array.isArray(sqlStudents)) {
       sqlStudents.forEach(ss => {
