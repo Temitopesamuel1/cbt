@@ -10348,9 +10348,11 @@ function retainSharedClassCaStream(classGrade: string, onNotify: () => void): { 
       sqlDocs.forEach(r => {
         if (r?.id) byId.set(r.id, pickNewerRecord(byId.get(r.id), r));
       });
-      fsDocs.forEach(r => {
-        if (r?.id) byId.set(r.id, pickNewerRecord(byId.get(r.id), r));
-      });
+      if (!getStoredPortalApiToken()) {
+        fsDocs.forEach(r => {
+          if (r?.id) byId.set(r.id, pickNewerRecord(byId.get(r.id), r));
+        });
+      }
       activeEntry.remoteDocs = Array.from(byId.values());
       activeEntry.hasRemoteData = true;
       activeEntry.lastSyncedAt = Date.now();
@@ -10432,7 +10434,7 @@ function retainSharedClassCaStream(classGrade: string, onNotify: () => void): { 
         console.warn('Unable to attach shared class broadsheet listener:', err);
       }
     }
-  } else if (Date.now() - entry.lastSyncedAt > 120_000) {
+  } else if (getStoredPortalApiToken() || Date.now() - entry.lastSyncedAt > 120_000) {
     entry.refreshSql?.();
   }
 
@@ -10495,9 +10497,11 @@ function retainSharedStudentCaStream(
       sqlDocs.forEach(r => {
         if (r?.id) byId.set(r.id, pickNewerRecord(byId.get(r.id), r));
       });
-      slotDocs.forEach(list => {
-        list.forEach(r => byId.set(r.id, pickNewerRecord(byId.get(r.id), r)));
-      });
+      if (!getStoredPortalApiToken()) {
+        slotDocs.forEach(list => {
+          list.forEach(r => byId.set(r.id, pickNewerRecord(byId.get(r.id), r)));
+        });
+      }
       activeEntry.remoteDocs = Array.from(byId.values());
       activeEntry.hasRemoteData = true;
       activeEntry.lastSyncedAt = Date.now();
@@ -10605,7 +10609,7 @@ function retainSharedStudentCaStream(
         console.warn('Unable to attach shared student CA listener:', err);
       }
     }
-  } else if (Date.now() - entry.lastSyncedAt > 120_000) {
+  } else if (getStoredPortalApiToken() || Date.now() - entry.lastSyncedAt > 120_000) {
     entry.refreshSql?.();
   }
 
@@ -10681,6 +10685,7 @@ export async function fetchAssessmentRecords(
   const normClassKey = classGrade ? normalizeClassCode(classGrade) : '';
   const warmClassStream = normClassKey ? sharedClassCaStreams.get(normClassKey) : undefined;
   if (
+    !getStoredPortalApiToken() &&
     !forceServer &&
     warmClassStream &&
     warmClassStream.hasRemoteData &&
@@ -10693,16 +10698,18 @@ export async function fetchAssessmentRecords(
         mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
       }
     });
-    pendingCaRecordSaves.forEach((pRec, id) => {
-      if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
-        mergedMap[id] = pickNewerRecord(mergedMap[id], pRec);
-      }
-    });
+    if (!getStoredPortalApiToken()) {
+      pendingCaRecordSaves.forEach((pRec, id) => {
+        if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
+          mergedMap[id] = pickNewerRecord(mergedMap[id], pRec);
+        }
+      });
+    }
     return deduplicateCaRecordsByEntity(Object.values(mergedMap));
   }
 
   const queryCacheKey = `${subjectId || ''}|${normClassKey}|${academicSession || ''}|${term || ''}|${subjectName || ''}|${studentId || ''}`;
-  if (!forceServer) {
+  if (!forceServer && !getStoredPortalApiToken()) {
     const cached = caRecordsQueryCache.get(queryCacheKey);
     if (cached && Date.now() - cached.fetchedAt < CA_QUERY_CACHE_TTL_MS) {
       cached.list.forEach(rec => {
