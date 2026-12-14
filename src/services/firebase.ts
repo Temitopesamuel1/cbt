@@ -8647,14 +8647,21 @@ export async function syncCbtSubmissionToReportSheet(
       partialPatch.examScore = examScore;
     }
 
-    const sqlSyncTask = saveCaRecordsToCloudSql(
+    const savedSql = await saveCaRecordsToCloudSql(
       [partialPatch as Partial<StudentAssessmentRecord> & { id: string }],
       getFirebaseIdToken
-    ).catch(() => null);
+    ).catch(error => {
+      if (getStoredPortalApiToken()) throw error;
+      return null;
+    });
 
-    const firestoreTask = isFirestoreQuotaExhausted()
-      ? Promise.resolve(false)
-      : setDoc(doc(db, 'caRecords', cleanLocal.id), sanitizeFirestoreData(partialPatch), { merge: true })
+    if (getStoredPortalApiToken() && (!savedSql || savedSql.length !== 1)) {
+      throw new Error('PostgreSQL did not confirm the CBT score update. The result was not marked as saved.');
+    }
+
+    const savedFs = isFirestoreQuotaExhausted()
+      ? false
+      : await setDoc(doc(db, 'caRecords', cleanLocal.id), sanitizeFirestoreData(partialPatch), { merge: true })
           .then(() => {
             clearLastFirestoreWriteFailure();
             return true;
@@ -8662,14 +8669,9 @@ export async function syncCbtSubmissionToReportSheet(
           .catch(err => {
             reportFirestoreQuotaIfNeeded(err);
             recordFirestoreWriteFailure(err, `caRecords/${cleanLocal.id}`);
-            // Partial patch stays queued in dirty outbox; leave full cleanLocal only if offline
-            if (!isRetryableNetworkError(err)) {
-              console.warn('Partial CBT sync notice:', err);
-            }
+            if (!isRetryableNetworkError(err)) console.warn('Partial CBT mirror notice:', err);
             return false;
           });
-
-    const [savedSql, savedFs] = await Promise.all([sqlSyncTask, firestoreTask]);
     if (savedSql && savedSql.length > 0) {
       const localMap = ensureLocalCaRecordsMap();
       savedSql.forEach(sRec => {
@@ -10666,14 +10668,14 @@ export async function fetchAssessmentRecords(
     studentId
   );
   const mergedMap: Record<string, StudentAssessmentRecord> = {};
-  const allLocal = readLocalCaRecords();
+  const allLocal = getStoredPortalApiToken() ? [] : readLocalCaRecords();
 
-  // Seed with local records first; newer remote records or deleted tombstones reconcile cleanly below
-  allLocal.forEach(r => {
-    if (matchesFilters(r)) {
-      mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
-    }
-  });
+  // Browser snapshots are compatibility caches only, never authoritative in SQL mode.
+  if (!getStoredPortalApiToken()) {
+    allLocal.forEach(r => {
+      if (matchesFilters(r)) mergedMap[r.id] = pickNewerRecord(mergedMap[r.id], r);
+    });
+  }
 
   // Reuse warm shared class CA stream in memory if recently synced & not forceServer
   const normClassKey = classGrade ? normalizeClassCode(classGrade) : '';
@@ -10737,6 +10739,9 @@ export async function fetchAssessmentRecords(
         ).catch(() => null)
       ]);
 
+      if (getStoredPortalApiToken() && !Array.isArray(sqlRecords)) {
+        throw new Error('PostgreSQL CA records are unavailable; refusing stale Firestore or browser-cache fallback.');
+      }
       if (Array.isArray(sqlRecords)) {
         sqlRecords.forEach(rec => {
           if (!rec?.id || deleted.has(rec.id) || pendingCaRecordDeletes.has(rec.id)) return;
@@ -10744,11 +10749,13 @@ export async function fetchAssessmentRecords(
             mergedMap[rec.id] = pickNewerRecord(mergedMap[rec.id], rec);
           }
         });
-        pendingCaRecordSaves.forEach((pRec, id) => {
-          if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
-            mergedMap[id] = pickNewerRecord(mergedMap[id], pRec);
-          }
-        });
+        if (!getStoredPortalApiToken()) {
+          pendingCaRecordSaves.forEach((pRec, id) => {
+            if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
+              mergedMap[id] = pickNewerRecord(mergedMap[id], pRec);
+            }
+          });
+        }
         const preserved = allLocal.filter(r => !matchesFilters(r));
         writeLocalCaRecordsMerged([...preserved, ...Object.values(mergedMap)]);
       } else {
@@ -10780,6 +10787,7 @@ export async function fetchAssessmentRecords(
         }
       }
     } catch (error) {
+      if (getStoredPortalApiToken()) throw error;
       reportFirestoreQuotaIfNeeded(error);
       console.warn('Fallback fetching CA records from local cache:', error);
       pendingCaRecordSaves.forEach((pRec, id) => {
@@ -10830,11 +10838,11 @@ export function subscribeClassSubjectAssessmentRecords(
     const mergedMap: Record<string, StudentAssessmentRecord> = {};
     const allLocal = readLocalCaRecords();
 
-    allLocal.forEach(lr => {
-      if (matchesFilters(lr)) {
-        mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
-      }
-    });
+    if (!getStoredPortalApiToken()) {
+      allLocal.forEach(lr => {
+        if (matchesFilters(lr)) mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
+      });
+    }
 
     if (streamEntry && streamEntry.remoteDocs.length > 0) {
       streamEntry.remoteDocs.forEach(rec => {
@@ -10844,11 +10852,13 @@ export function subscribeClassSubjectAssessmentRecords(
       });
     }
 
-    pendingCaRecordSaves.forEach((pRec, id) => {
-      if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
-        mergedMap[id] = pickNewerRecord(mergedMap[id], pRec);
-      }
-    });
+    if (!getStoredPortalApiToken()) {
+      pendingCaRecordSaves.forEach((pRec, id) => {
+        if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && matchesFilters(pRec)) {
+          mergedMap[id] = pickNewerRecord(mergedMap[id], pRec);
+        }
+      });
+    }
 
     const deduped = deduplicateCaRecordsByEntity(Object.values(mergedMap));
     const preserved = allLocal.filter(r => !matchesFilters(r));
@@ -11039,12 +11049,14 @@ export function subscribeStudentAssessmentRecords(
 
     const allLocal = readLocalCaRecords();
 
-    // Always seed with non-deleted local records using pickNewerRecord so local/quota-blocked entries never vanish
-    allLocal.forEach(lr => {
-      if (!deleted.has(lr.id) && !pendingCaRecordDeletes.has(lr.id) && isStudentMatch(lr, knownIds)) {
-        mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
-      }
-    });
+    // Authenticated SQL sessions never mix browser snapshots into visible results.
+    if (!getStoredPortalApiToken()) {
+      allLocal.forEach(lr => {
+        if (!deleted.has(lr.id) && !pendingCaRecordDeletes.has(lr.id) && isStudentMatch(lr, knownIds)) {
+          mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
+        }
+      });
+    }
 
     // Also inherit any already-loaded records from warm shared class streams in memory
     sharedClassCaStreams.forEach(clsEntry => {
@@ -11064,11 +11076,13 @@ export function subscribeStudentAssessmentRecords(
     }
 
     // Always merge durable dirty-outbox records on top
-    pendingCaRecordSaves.forEach((pr, id) => {
-      if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && isStudentMatch(pr, knownIds)) {
-        mergedMap[id] = pickNewerRecord(mergedMap[id], pr);
-      }
-    });
+    if (!getStoredPortalApiToken()) {
+      pendingCaRecordSaves.forEach((pr, id) => {
+        if (!deleted.has(id) && !pendingCaRecordDeletes.has(id) && isStudentMatch(pr, knownIds)) {
+          mergedMap[id] = pickNewerRecord(mergedMap[id], pr);
+        }
+      });
+    }
 
     const result = deduplicateCaRecordsByEntity(Object.values(mergedMap));
     if (result.length > 0 || (streamEntry?.hasServerSnapshot && !streamEntry.hasListenerError)) {
@@ -11141,11 +11155,13 @@ export async function fetchStudentAllAssessmentRecords(
   const allLocal = readLocalCaRecords();
   const mergedMap: Record<string, StudentAssessmentRecord> = {};
 
-  allLocal.forEach(lr => {
-    if (!deleted.has(lr.id) && !pendingCaRecordDeletes.has(lr.id) && isStudentMatch(lr)) {
-      mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
-    }
-  });
+  if (!getStoredPortalApiToken()) {
+    allLocal.forEach(lr => {
+      if (!deleted.has(lr.id) && !pendingCaRecordDeletes.has(lr.id) && isStudentMatch(lr)) {
+        mergedMap[lr.id] = pickNewerRecord(mergedMap[lr.id], lr);
+      }
+    });
+  }
 
   try {
     const [, sqlRecords] = await Promise.all([
@@ -11159,6 +11175,20 @@ export async function fetchStudentAllAssessmentRecords(
       ).catch(() => null)
     ]);
 
+    if (getStoredPortalApiToken() && !Array.isArray(sqlRecords)) {
+      throw new Error('PostgreSQL student CA records are unavailable; refusing stale browser or Firestore fallback.');
+    }
+    if (getStoredPortalApiToken() && Array.isArray(sqlRecords)) {
+      const authoritative = sqlRecords.filter(rec =>
+        rec?.id && !deleted.has(rec.id) && !pendingCaRecordDeletes.has(rec.id) && isStudentMatch(rec)
+      );
+      const result = deduplicateCaRecordsByEntity(authoritative);
+      if (result.length > 0) {
+        const others = allLocal.filter(r => !isStudentMatch(r));
+        writeLocalCaRecordsMerged([...others, ...result]);
+      }
+      return result;
+    }
     if (Array.isArray(sqlRecords)) {
       sqlRecords.forEach(rec => {
         if (!rec?.id || deleted.has(rec.id) || pendingCaRecordDeletes.has(rec.id)) return;
@@ -11226,6 +11256,7 @@ export async function fetchStudentAllAssessmentRecords(
     }
     return result;
   } catch (err) {
+    if (getStoredPortalApiToken()) throw err;
     reportFirestoreQuotaIfNeeded(err);
     console.warn('Fallback fetching cumulative student records:', err);
     pendingCaRecordSaves.forEach((pr, id) => {
@@ -11418,7 +11449,15 @@ export async function authenticateStudentWithCredentials(
     }
   }
 
-  // 2. Offline / Unreachable-SQL Fallback: Local cache + targeted Firestore queries
+  // An authenticated portal session must not fall back to a stale roster for login.
+  if (getStoredPortalApiToken()) {
+    return {
+      success: false,
+      error: sqlLoginError || 'The school database is temporarily unavailable. Please try again shortly.'
+    };
+  }
+
+  // Legacy offline fallback: Local cache + targeted Firestore queries
   const deleted = getTombstoneSet(DELETED_STUDENTS_KEY);
   const candidateMap = new Map<string, Student>();
 
@@ -11941,7 +11980,7 @@ export async function fetchStudentTermReport(
   const cleanTerm = (term || '1stTerm').replace(/[^a-zA-Z0-9_-]/g, '_');
   const reportDocId = `report_${cleanStudentId}_${cleanSession}_${cleanTerm}`;
 
-  const dirtyDraft = pendingTermReportSaves.get(reportDocId);
+  const dirtyDraft = getStoredPortalApiToken() ? undefined : pendingTermReportSaves.get(reportDocId);
   const normAdm = (fallbackStudent?.admissionNumber || '').trim().toUpperCase();
   const targetTermNorm = normalizeTermCode(term);
   const targetSessNorm = normalizeSessionCode(academicSession);
@@ -12131,6 +12170,7 @@ export async function fetchClassTermReports(
 
   let allLocal: StudentTermReportData[] = [];
   try {
+    if (!getStoredPortalApiToken()) {
     const existing = localStorage.getItem(allKey);
     if (existing) {
       const parsed = JSON.parse(existing);
@@ -12139,6 +12179,7 @@ export async function fetchClassTermReports(
     if (allLocal.length === 0) {
       const idbReports = await idbGet<StudentTermReportData[]>(allKey);
       if (Array.isArray(idbReports)) allLocal = idbReports;
+    }
     }
   } catch {}
 
@@ -12153,6 +12194,13 @@ export async function fetchClassTermReports(
       { classGrade, academicSession, term },
       getFirebaseIdToken
     ).catch(() => null);
+
+    if (getStoredPortalApiToken() && !Array.isArray(sqlReports)) {
+      throw new Error('PostgreSQL class term reports are unavailable; refusing stale Firestore or browser-cache fallback.');
+    }
+    if (getStoredPortalApiToken() && Array.isArray(sqlReports)) {
+      return sqlReports.filter(matchesClassTerm);
+    }
 
     if (Array.isArray(sqlReports)) {
       sqlReports.forEach(r => {
@@ -12218,6 +12266,7 @@ export async function fetchClassTermReports(
       }
     }
   } catch (err) {
+    if (getStoredPortalApiToken()) throw err;
     reportFirestoreQuotaIfNeeded(err);
     console.warn('Firestore fetchClassTermReports fallback to local:', err);
     pendingTermReportSaves.forEach(pr => {
