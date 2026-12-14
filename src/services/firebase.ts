@@ -494,8 +494,13 @@ function runFirestoreMirrorBackground(
   operationType: OperationType,
   path: string
 ): void {
-  if (!isClientOnline() || isFirestoreQuotaExhausted()) return;
-  void commitFirestoreFast(writeFn(), operationType, path, 2500).catch(() => {});
+  // Firestore is retained for Firebase Authentication and legacy recovery reads,
+  // but it is not an active school-record replica until a server-side durable
+  // outbox with retry and reconciliation status is deployed.
+  // Do not start client-side mirror writes: they can race with PostgreSQL commits.
+  void writeFn;
+  void operationType;
+  void path;
 }
 
 async function fetchPaginatedFirestoreDocs(
@@ -672,6 +677,9 @@ async function mirrorCollectionDiffBetweenDatabases(
   }
 ): Promise<{ pushedToSql: number; pushedToFirestore: number }> {
   const result = { pushedToSql: 0, pushedToFirestore: 0 };
+  // Disable legacy bidirectional reconciliation. PostgreSQL is authoritative;
+  // importing client/Firestore snapshots can overwrite newer committed records.
+  return result;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return result;
 
   const lockKey = `col:${col}`;
@@ -795,6 +803,9 @@ async function mirrorCaRecordsDiffBetweenDatabases(
   force = false
 ): Promise<{ pushedToSql: number; pushedToFirestore: number }> {
   const result = { pushedToSql: 0, pushedToFirestore: 0 };
+  // Disable legacy bidirectional reconciliation. PostgreSQL is authoritative;
+  // importing client/Firestore snapshots can overwrite newer committed records.
+  return result;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return result;
 
   const lockKey = 'caRecords';
@@ -899,6 +910,9 @@ async function mirrorTermReportsDiffBetweenDatabases(
   force = false
 ): Promise<{ pushedToSql: number; pushedToFirestore: number }> {
   const result = { pushedToSql: 0, pushedToFirestore: 0 };
+  // Disable legacy bidirectional reconciliation. PostgreSQL is authoritative;
+  // importing client/Firestore snapshots can overwrite newer committed records.
+  return result;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return result;
 
   const lockKey = 'termReports';
