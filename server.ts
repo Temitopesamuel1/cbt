@@ -115,7 +115,15 @@ setInterval(() => {
 }, 25_000).unref();
 
 // Health check endpoint
-app.get('/healthz', (_req, res) => {
+app.get('/healthz', async (_req, res) => {
+  // Deployment health checks must reflect database readiness in production.
+  if (process.env.NODE_ENV === 'production' || process.env.REQUIRE_DURABLE_STORAGE === 'true') {
+    const storage = await getStorageHealth();
+    if (!storage.durable) {
+      res.status(503).json({ ok: false, reason: 'durable_database_unavailable' });
+      return;
+    }
+  }
   res.status(200).send('OK');
 });
 
@@ -1281,6 +1289,16 @@ Respond strictly in valid JSON with this exact schema (no markdown formatting, n
 });
 
 async function startServer() {
+  // Fail closed in production: never start with ephemeral in-memory storage.
+  if (process.env.NODE_ENV === 'production' || process.env.REQUIRE_DURABLE_STORAGE === 'true') {
+    const storage = await getStorageHealth();
+    if (!storage.durable) {
+      throw new Error(
+        `Startup blocked: durable PostgreSQL is unavailable or incomplete. Missing tables: ${storage.missingTables.join(', ') || 'database connection'}.`
+      );
+    }
+  }
+
   const distDir = path.join(__dirname, 'dist');
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
 
@@ -1322,4 +1340,7 @@ async function startServer() {
   });
 }
 
-void startServer();
+void startServer().catch((error) => {
+  console.error('[startup] Application did not start safely:', error);
+  process.exitCode = 1;
+});
