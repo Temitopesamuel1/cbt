@@ -32,7 +32,7 @@ if ($Schedule) {
   $scriptPath = $MyInvocation.MyCommand.Path
   $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`" -Backup"
   $trigger = New-ScheduledTaskTrigger -Daily -At '7:00PM'
-  $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+  $principal = New-ScheduledTaskPrincipal -UserId "$($env:USERDOMAIN)\$($env:USERNAME)" -LogonType Interactive -RunLevel Limited
   Register-ScheduledTask -TaskName 'Honeysworld PostgreSQL Daily Backup' -Action $action -Trigger $trigger -Principal $principal -Description 'Creates and verifies a private daily Honeysworld PostgreSQL backup.' -Force | Out-Null
   Write-Host 'Scheduled daily backup for 7:00 PM while this Windows user is logged in.'
   exit 0
