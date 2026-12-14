@@ -177,133 +177,15 @@ const getFirebaseIdToken = async (): Promise<string | null> => {
 
 const noFirebaseToken = async (): Promise<string | null> => null;
 
-let lastCloudSqlSnapshotSyncAt = 0;
-let inFlightCloudSqlSnapshotSync: Promise<void> | null = null;
-
+// Legacy browser snapshots are not authoritative. Uploading whole localStorage/IndexedDB
+// collections after login can overwrite newer PostgreSQL records with stale data from
+// another device. Keep this exported compatibility function as a deliberate no-op;
+// individual, explicit user actions must write through the PostgreSQL API instead.
 export async function syncDeviceSnapshotToCloudSql(
-  roleHint?: 'admin' | 'teacher' | 'student',
-  force = false
+  _roleHint?: 'admin' | 'teacher' | 'student',
+  _force = false
 ): Promise<void> {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-  const hasSession = await hasCloudSqlPortalSession(getFirebaseIdToken).catch(() => false);
-  if (!hasSession) return;
-
-  const now = Date.now();
-  if (!force && now - lastCloudSqlSnapshotSyncAt < 60_000) return;
-  if (inFlightCloudSqlSnapshotSync) return inFlightCloudSqlSnapshotSync;
-
-  inFlightCloudSqlSnapshotSync = (async () => {
-    try {
-      await ensureDurableCaHydrated().catch(() => {});
-
-      if (roleHint === 'student') {
-        const dirtyCa = Array.from(pendingCaRecordSaves.values()).filter(
-          r => Boolean(r.isAutoSynced) && !r.manualScoreEdit
-        );
-        if (dirtyCa.length > 0) {
-          const saved = await saveCaRecordsToCloudSql(dirtyCa, getFirebaseIdToken).catch(() => null);
-          if (saved && saved.length > 0) {
-            clearConfirmedDirtyCaRecords(dirtyCa);
-          }
-        }
-        return;
-      }
-
-      // Push admin, staff, and student directories immediately first so cross-device login works within milliseconds
-      const pushEntities = async (
-        col: PortalEntityCollection,
-        items: Array<{ id: string } & Record<string, unknown>>
-      ) => {
-        if (!items || items.length === 0) return;
-        for (let i = 0; i < items.length; i += 200) {
-          await savePortalEntitiesToCloudSql(col, items.slice(i, i + 200), getFirebaseIdToken).catch(() => false);
-        }
-      };
-
-      const settingsRaw = (() => {
-        try {
-          const s = localStorage.getItem('prime_edutech_school_settings');
-          return s ? (JSON.parse(s) as SchoolSettings) : null;
-        } catch {
-          return null;
-        }
-      })();
-
-      const lessonNotesRaw = (() => {
-        try {
-          const raw = localStorage.getItem('prime_cbt_saved_lesson_notes');
-          return raw ? (JSON.parse(raw) as LessonNote[]) : [];
-        } catch {
-          return [];
-        }
-      })();
-
-      await Promise.all([
-        pushEntities('admins', readLocalAdminsList() as unknown as Array<{ id: string } & Record<string, unknown>>),
-        pushEntities('staff', readLocalStaffList() as unknown as Array<{ id: string } & Record<string, unknown>>),
-        pushEntities('classes', readLocalClassesList() as unknown as Array<{ id: string } & Record<string, unknown>>),
-        pushEntities('subjects', readLocalSubjectsList() as unknown as Array<{ id: string } & Record<string, unknown>>),
-        pushEntities('students', readLocalStudentsList() as unknown as Array<{ id: string } & Record<string, unknown>>),
-        pushEntities('examinations', readLocalExaminations() as unknown as Array<{ id: string } & Record<string, unknown>>),
-        pushEntities('submissions', readLocalSubmissionsList().filter(s => Boolean(s.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
-        pushEntities('lesson_notes', (Array.isArray(lessonNotesRaw) ? lessonNotesRaw : []).filter(n => Boolean(n?.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
-        pushEntities('attendance_records', readLocalAttendanceRecords().filter(r => Boolean(r?.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
-        pushEntities('class_timetables', readLocalTimetables().filter(t => Boolean(t?.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
-        pushEntities('fee_records', readLocalFeeRecords().filter(f => Boolean(f?.id)) as unknown as Array<{ id: string } & Record<string, unknown>>),
-        settingsRaw
-          ? pushEntities('settings', [{ id: 'school', ...(settingsRaw as unknown as Record<string, unknown>) }])
-          : Promise.resolve()
-      ]);
-
-      // Then push locally cached/dirty CA scores and term reports to Cloud SQL
-      await ensureDurableCaHydrated().catch(() => {});
-
-      const localCaMap = new Map<string, StudentAssessmentRecord>();
-      readLocalCaRecords().forEach(r => {
-        if (r?.id) localCaMap.set(r.id, r);
-      });
-      pendingCaRecordSaves.forEach((r, id) => {
-        if (r && id) localCaMap.set(id, pickNewerRecord(localCaMap.get(id), r));
-      });
-      const caList = Array.from(localCaMap.values());
-      for (let i = 0; i < caList.length; i += 150) {
-        const chunk = caList.slice(i, i + 150);
-        const saved = await saveCaRecordsToCloudSql(chunk, getFirebaseIdToken).catch(() => null);
-        if (saved && saved.length > 0) {
-          clearConfirmedDirtyCaRecords(chunk);
-        }
-      }
-
-      const termReportMap = new Map<string, StudentTermReportData>();
-      try {
-        const allRaw = localStorage.getItem('prime_term_reports_all');
-        const parsed = allRaw
-          ? JSON.parse(allRaw)
-          : await idbGet<StudentTermReportData[]>('prime_term_reports_all');
-        if (Array.isArray(parsed)) {
-          parsed.forEach(rep => {
-            if (rep?.id) termReportMap.set(rep.id, rep);
-          });
-        }
-      } catch {}
-      pendingTermReportSaves.forEach((rep, id) => {
-        if (rep && id) termReportMap.set(id, rep);
-      });
-      const reportList = Array.from(termReportMap.values());
-      if (reportList.length > 0) {
-        const ok = await saveTermReportsToCloudSql(reportList, getFirebaseIdToken).catch(() => false);
-        if (ok) clearConfirmedDirtyTermReports(reportList);
-      }
-
-      lastCloudSqlSnapshotSyncAt = Date.now();
-    } catch {
-      // Best-effort silent background mirror
-    } finally {
-      inFlightCloudSqlSnapshotSync = null;
-    }
-  })();
-
-  return inFlightCloudSqlSnapshotSync;
+  return;
 }
 
 // =========================================================================
