@@ -48,11 +48,14 @@ import {
   type ExamAttempt,
   type Examination,
   type Question,
+  type SchoolSettings,
   type StaffMember,
   type Student,
   type StudentAssessmentRecord,
-  type StudentTermReportData
+  type StudentTermReportData,
+  type Subject
 } from './src/types/cbt.ts';
+import { computeClassAssessmentStats } from './src/utils/resultCalculations.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -583,6 +586,64 @@ app.get('/api/ca-records', requirePortalAuth, async (req: AuthRequest, res) => {
   }
 });
 
+app.get('/api/ca-records/class-summary', requirePortalAuth, async (req: AuthRequest, res) => {
+  try {
+    const actor = req.portalActor!;
+    const qClass = typeof req.query.classGrade === 'string' ? req.query.classGrade.trim() : '';
+    const qSess = typeof req.query.academicSession === 'string' ? req.query.academicSession.trim() : undefined;
+    const qTerm = typeof req.query.term === 'string' ? req.query.term.trim() : undefined;
+
+    let effectiveClass = qClass;
+    if (actor.role === 'student') {
+      const me = await queryPortalEntityById<Student>('students', actor.actorId);
+      if (!me) {
+        res.status(403).json({ error: 'Student profile not found.' });
+        return;
+      }
+      effectiveClass = (me.classGrade || qClass || '').trim();
+    }
+
+    if (!effectiveClass) {
+      res.status(400).json({ error: 'classGrade is required.' });
+      return;
+    }
+
+    const [records, students, subjects, schoolSettings] = await Promise.all([
+      queryCaRecords({
+        classGrade: effectiveClass,
+        academicSession: qSess,
+        term: qTerm
+      }),
+      queryPortalEntities<Student>('students'),
+      queryPortalEntities<Subject>('subjects'),
+      queryPortalEntityById<SchoolSettings & { id?: string }>('settings', 'school')
+    ]);
+
+    const summary = computeClassAssessmentStats({
+      records,
+      students,
+      subjects,
+      classGrade: effectiveClass,
+      academicSession: qSess,
+      term: qTerm,
+      caWeights: schoolSettings?.caWeights
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      classGrade: effectiveClass,
+      classAverage: summary.classAverage,
+      classAverageLabel: summary.classAverageLabel,
+      scoredStudentCount: summary.scoredStudentCount,
+      totalStudentsInClass: summary.totalStudentsInClass,
+      durable: isSqlConfigured
+    });
+  } catch (error) {
+    console.error('Failed computing class assessment summary:', error);
+    res.status(503).json({ error: 'Failed to compute class assessment summary.' });
+  }
+});
+
 app.post('/api/ca-records/batch', requirePortalAuth, async (req: AuthRequest, res) => {
   try {
     const actor = req.portalActor!;
@@ -932,18 +993,34 @@ app.post('/api/portal/entities/:collection/batch', requirePortalAuth, async (req
       res.status(400).json({ error: 'Invalid collection.' });
       return;
     }
-    const items = Array.isArray(req.body?.items)
-      ? (req.body.items as Array<{ id: string; studentId?: string; senderId?: string } & Record<string, unknown>>)
-      : [];
+    if (!isSqlConfigured) {
+      res.status(503).json({
+        error: 'Durable PostgreSQL database is not configured; school records were not saved.',
+        durable: false
+      });
+      return;
+    }
+    if (!Array.isArray(req.body?.items)) {
+      res.status(400).json({ error: 'Invalid request body: items array is required.' });
+      return;
+    }
+    const items = (req.body.items as Array<{ id?: string; studentId?: string; senderId?: string } & Record<string, unknown>>).map(
+      item =>
+        collection === 'settings' && item && !item.id
+          ? { ...item, id: 'school' }
+          : (item as { id: string; studentId?: string; senderId?: string } & Record<string, unknown>)
+    );
 
-    let itemsToSave = items;
+    let itemsToSave = items.filter((item): item is { id: string; studentId?: string; senderId?: string } & Record<string, unknown> =>
+      Boolean(item && typeof item.id === 'string' && item.id.trim().length > 0)
+    );
     if (actor.role === 'student') {
       const isSelfProfileUpdate =
-        collection === 'students' && items.length === 1 && items[0]?.id === actor.actorId;
+        collection === 'students' && itemsToSave.length === 1 && itemsToSave[0]?.id === actor.actorId;
       const studentWritable =
         isSelfProfileUpdate ||
-        (collection === 'submissions' && items.every(i => i.studentId === actor.actorId)) ||
-        (collection === 'chat_messages' && items.every(i => !i.senderId || i.senderId === actor.actorId)) ||
+        (collection === 'submissions' && itemsToSave.every(i => i.studentId === actor.actorId)) ||
+        (collection === 'chat_messages' && itemsToSave.every(i => !i.senderId || i.senderId === actor.actorId)) ||
         collection === 'chat_presence' ||
         collection === 'security_audit_logs';
       if (!studentWritable) {
@@ -956,7 +1033,7 @@ app.post('/api/portal/entities/:collection/batch', requirePortalAuth, async (req
           res.status(404).json({ error: 'Student profile not found.' });
           return;
         }
-        const incoming = items[0];
+        const incoming = itemsToSave[0];
         const allowedSelfFields = [
           'firstName',
           'surname',
@@ -990,7 +1067,7 @@ app.post('/api/portal/entities/:collection/batch', requirePortalAuth, async (req
 
     await upsertPortalEntities(collection, itemsToSave);
     emitPortalEvent(collection);
-    res.json({ savedCount: itemsToSave.length, durable: isSqlConfigured });
+    res.json({ savedCount: itemsToSave.length, durable: true });
   } catch (error) {
     console.error('Failed saving portal entities batch:', error);
     res.status(503).json({ error: 'Failed to save school data.' });
@@ -1299,6 +1376,36 @@ async function startServer() {
     }
   }
 
+  // Ensure unmatched /api/* routes always return JSON 404 (never Vite or SPA index.html)
+  app.use('/api', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).json({
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`
+    });
+  });
+
+  // Ensure middleware/JSON parse errors on API routes return JSON instead of HTML
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const statusCandidate =
+      typeof (err as { status?: number })?.status === 'number'
+        ? (err as { status: number }).status
+        : typeof (err as { statusCode?: number })?.statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+    const status = statusCandidate >= 400 && statusCandidate < 600 ? statusCandidate : 500;
+    const message = err instanceof Error && err.message ? err.message : 'Internal server error.';
+    if (req.originalUrl === '/api' || req.originalUrl.startsWith('/api/') || req.originalUrl === '/healthz') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(status).json({ error: message });
+      return;
+    }
+    res.status(status).send(message);
+  });
+
   const distDir = path.join(__dirname, 'dist');
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
 
@@ -1328,8 +1435,13 @@ async function startServer() {
       }
     }));
 
-    // Fallback all routes to index.html for client-side SPA routing
-    app.get('*', (_req, res) => {
+    // Fallback all non-API routes to index.html for client-side SPA routing
+    app.get('*', (req, res) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.originalUrl}` });
+        return;
+      }
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });

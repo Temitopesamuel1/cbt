@@ -1,15 +1,15 @@
 import {
-  SchoolClass,
-  Subject,
-  SchoolSettings,
-  Student,
-  Examination,
-  Question,
-  StaffMember,
-  AdminUser,
+  type SchoolClass,
+  type Subject,
+  type SchoolSettings,
+  type Student,
+  type Examination,
+  type Question,
+  type StaffMember,
+  type AdminUser,
   DEFAULT_CA_WEIGHTS,
   DEFAULT_GRADE_SCALE
-} from '../types/cbt';
+} from '../types/cbt.ts';
 
 export const DEFAULT_ADMINS: AdminUser[] = [
   {

@@ -20,16 +20,32 @@ export const createPool = () => {
   if (!isSqlConfigured) return undefined;
   if (!global._postgresPool) {
     const host = (process.env['SQL_HOST'] || '').trim();
+    const isUnixSocketHost = host.startsWith('/');
+    const isLocalOrPrivateHost =
+      isUnixSocketHost ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      !host.includes('.');
     const isSupabaseHost =
       host.endsWith('.pooler.supabase.com') || host.endsWith('.supabase.co');
+    const tcpTlsConfig =
+      process.env['SQL_SSL_REJECT_UNAUTHORIZED'] === 'true'
+        ? { rejectUnauthorized: true }
+        : isSupabaseHost
+          ? { rejectUnauthorized: false }
+          : { rejectUnauthorized: true };
     const sslConfig =
-      process.env['SQL_SSL'] === 'false'
+      process.env['SQL_SSL'] === 'false' || isUnixSocketHost
         ? false
-        : process.env['SQL_SSL_REJECT_UNAUTHORIZED'] === 'true'
-          ? { rejectUnauthorized: true }
-          : isSupabaseHost
-            ? { rejectUnauthorized: false }
-            : { rejectUnauthorized: true };
+        : process.env['SQL_SSL'] === 'true'
+          ? tcpTlsConfig
+          : isLocalOrPrivateHost
+            ? false
+            : tcpTlsConfig;
 
     global._postgresPool = new Pool({
       host,
@@ -37,7 +53,7 @@ export const createPool = () => {
       password: process.env['SQL_PASSWORD'],
       database: process.env['SQL_DB_NAME'],
       port: Number(process.env['SQL_PORT'] || 5432),
-      // Supabase pooler presents Supabase Root 2021 CA, which is absent from Node's default CA bundle.
+      // Unix sockets & local internal proxies do not use TLS; public/Supabase hosts use TLS.
       ssl: sslConfig,
       max: Number(process.env['SQL_POOL_MAX'] || 5),
       connectionTimeoutMillis: 10000,
@@ -145,7 +161,10 @@ export async function getStorageHealth(): Promise<{
       missingTables,
       provider: 'postgresql'
     };
-  } catch {
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const code = (err as { code?: string })?.code || '';
+    console.error('Storage health check failed:', code, msg);
     return {
       configured: true,
       connected: false,
