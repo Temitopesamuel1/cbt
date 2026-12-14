@@ -42,15 +42,16 @@ import {
   type AuthRequest,
   type PortalActor
 } from './src/middleware/auth.ts';
-import type {
-  AdminUser,
-  ExamAttempt,
-  Examination,
-  Question,
-  StaffMember,
-  Student,
-  StudentAssessmentRecord,
-  StudentTermReportData
+import {
+  deriveDeterministicStudentAccessCode,
+  type AdminUser,
+  type ExamAttempt,
+  type Examination,
+  type Question,
+  type StaffMember,
+  type Student,
+  type StudentAssessmentRecord,
+  type StudentTermReportData
 } from './src/types/cbt.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -434,21 +435,69 @@ app.post('/api/portal/login', async (req, res) => {
     if (role === 'student') {
       const totalStudentsEver = await countAllPortalEntities('students');
       const storedStudents = await queryPortalEntities<Student>('students');
-      const pool = totalStudentsEver === 0 ? mergeEntityPool(DEFAULT_STUDENTS, storedStudents) : storedStudents;
+      const rawPool = totalStudentsEver === 0 ? mergeEntityPool(DEFAULT_STUDENTS, storedStudents) : storedStudents;
+      const pool = rawPool.map(s => ({
+        ...s,
+        accessCode:
+          s.accessCode && s.accessCode.trim() !== ''
+            ? s.accessCode.trim().toUpperCase()
+            : deriveDeterministicStudentAccessCode(s.id)
+      }));
       const upper = cleanId.toUpperCase();
       const lower = cleanId.toLowerCase();
-      const matched = pool.find(
-        s =>
-          s.status === 'active' &&
-          ((s.accessCode && s.accessCode.trim().toUpperCase() === upper) ||
-            (s.admissionNumber && s.admissionNumber.trim().toUpperCase() === upper) ||
-            s.id.trim().toUpperCase() === upper ||
-            (s.email && s.email.trim().toLowerCase() === lower))
-      );
+      const activePool = pool.filter(s => s.status === 'active');
+
+      let matched: Student | undefined;
+      const emailMatches = activePool.filter(s => s.email && s.email.trim().toLowerCase() === lower);
+      if (emailMatches.length === 1) {
+        matched = emailMatches[0];
+      } else if (emailMatches.length > 1) {
+        matched = (cleanPw ? emailMatches.find(s => verifySecretServer(cleanPw, s.password)) : undefined) || emailMatches[0];
+      }
+
       if (!matched) {
+        matched = activePool.find(s => s.accessCode && s.accessCode.trim().toUpperCase() === upper);
+      }
+      if (!matched) {
+        matched = activePool.find(s => s.id.trim().toUpperCase() === upper);
+      }
+      if (!matched) {
+        const admMatches = activePool.filter(
+          s => (s.admissionNumber || '').trim().toUpperCase() === upper
+        );
+        if (admMatches.length === 1) {
+          matched = admMatches[0];
+        } else if (admMatches.length > 1) {
+          const namesPreview = admMatches
+            .slice(0, 3)
+            .map(s => `${s.fullName} (${s.accessCode})`)
+            .join(', ');
+          res.status(401).json({
+            error: `Admission Number "${upper}" is shared by multiple student records (${namesPreview}). Please sign in using your unique Student Passcode (PRM-...) or Connected Email to open the right profile.`
+          });
+          return;
+        }
+      }
+
+      if (!matched) {
+        const inactiveMatch = pool.find(
+          s =>
+            s.status !== 'active' &&
+            ((s.accessCode && s.accessCode.trim().toUpperCase() === upper) ||
+              (s.admissionNumber && s.admissionNumber.trim().toUpperCase() === upper) ||
+              s.id.trim().toUpperCase() === upper ||
+              (s.email && s.email.trim().toLowerCase() === lower))
+        );
+        if (inactiveMatch) {
+          res.status(403).json({
+            error: `Student account for "${inactiveMatch.fullName}" is currently marked as ${inactiveMatch.status}. Contact school administration.`
+          });
+          return;
+        }
         res.status(401).json({ error: 'Student profile not found.' });
         return;
       }
+
       const googleEmailMatches = Boolean(
         verifiedFbUser &&
           verifiedFbUser.emailVerified &&
@@ -879,8 +928,12 @@ app.post('/api/portal/entities/:collection/batch', requirePortalAuth, async (req
       ? (req.body.items as Array<{ id: string; studentId?: string; senderId?: string } & Record<string, unknown>>)
       : [];
 
+    let itemsToSave = items;
     if (actor.role === 'student') {
+      const isSelfProfileUpdate =
+        collection === 'students' && items.length === 1 && items[0]?.id === actor.actorId;
       const studentWritable =
+        isSelfProfileUpdate ||
         (collection === 'submissions' && items.every(i => i.studentId === actor.actorId)) ||
         (collection === 'chat_messages' && items.every(i => !i.senderId || i.senderId === actor.actorId)) ||
         collection === 'chat_presence' ||
@@ -889,11 +942,47 @@ app.post('/api/portal/entities/:collection/batch', requirePortalAuth, async (req
         res.status(403).json({ error: 'Forbidden' });
         return;
       }
+      if (isSelfProfileUpdate) {
+        const existingStudent = await queryPortalEntityById<Record<string, unknown>>('students', actor.actorId);
+        if (!existingStudent) {
+          res.status(404).json({ error: 'Student profile not found.' });
+          return;
+        }
+        const incoming = items[0];
+        const allowedSelfFields = [
+          'firstName',
+          'surname',
+          'fullName',
+          'email',
+          'phoneNumber',
+          'dateOfBirth',
+          'stateOfOrigin',
+          'department',
+          'bio',
+          'passportUrl',
+          'password',
+          'parentName',
+          'parentPhone',
+          'parentEmail',
+          'parentPin',
+          'updatedAt'
+        ] as const;
+        const safeSelfPatch: { id: string } & Record<string, unknown> = {
+          ...existingStudent,
+          id: actor.actorId
+        };
+        for (const key of allowedSelfFields) {
+          if (Object.prototype.hasOwnProperty.call(incoming, key) && incoming[key] !== undefined) {
+            safeSelfPatch[key] = incoming[key];
+          }
+        }
+        itemsToSave = [safeSelfPatch];
+      }
     }
 
-    await upsertPortalEntities(collection, items);
+    await upsertPortalEntities(collection, itemsToSave);
     emitPortalEvent(collection);
-    res.json({ savedCount: items.length, durable: isSqlConfigured });
+    res.json({ savedCount: itemsToSave.length, durable: isSqlConfigured });
   } catch (error) {
     console.error('Failed saving portal entities batch:', error);
     res.status(503).json({ error: 'Failed to save school data.' });

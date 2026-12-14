@@ -321,8 +321,8 @@ const FIRESTORE_COLLECTION_BY_SQL: Record<PortalEntityCollection, string> = {
   fee_records: 'fee_records',
   result_verifications: 'result_verifications',
   security_audit_logs: 'security_audit_logs',
-  chat_messages: 'campus_chat_messages',
-  chat_presence: 'campus_chat_presence'
+  chat_messages: 'chat_messages',
+  chat_presence: 'chat_presence'
 };
 
 const FIRESTORE_ALLOWED_KEYS: Record<string, Set<string>> = {
@@ -1410,8 +1410,18 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
         ? await fetchCollectionAuthoritative(path, forceServer).catch(() => null)
         : null;
 
+    const localRawList = (() => {
+      try {
+        const raw = localStorage.getItem(SAVED_ADMINS_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed) ? (parsed as AdminUser[]) : [];
+        }
+      } catch {}
+      return [] as AdminUser[];
+    })();
     const localBefore = readLocalAdminsList();
-    // Seed from local cache only when neither SQL nor server Firestore returned data, or to preserve hashed passcodes
+    // Seed from local cache only when neither SQL nor server Firestore returned data, or to preserve hashed passcodes from actual stored admins
     if (!Array.isArray(sqlAdmins) && !(snapshot && !snapshot.metadata.fromCache)) {
       localBefore.forEach(a => {
         if (!deleted.has(a.id) && !pendingAdminDeletes.has(a.id)) {
@@ -1419,7 +1429,7 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
         }
       });
     } else {
-      localBefore.forEach(a => {
+      localRawList.forEach(a => {
         if (!deleted.has(a.id) && !pendingAdminDeletes.has(a.id) && a.passcode) {
           mergedMap.set(a.id, a);
         }
@@ -1491,19 +1501,39 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
   return finalAdmins;
 }
 
-export async function saveAdmin(admin: AdminUser): Promise<AdminUser> {
+export async function saveAdmin(
+  admin: AdminUser,
+  options?: { preserveExistingPasscode?: boolean }
+): Promise<AdminUser> {
   const cleanEmail = admin.email.trim().toLowerCase();
   const adminId = admin.id || `admin_${cleanEmail.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   pendingAdminDeletes.delete(adminId);
   removeTombstone(DELETED_ADMINS_KEY, adminId);
 
-  const existingLocal = readLocalAdminsList().find(
+  const storedAdminsRaw = (() => {
+    try {
+      const raw = localStorage.getItem(SAVED_ADMINS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? (parsed as AdminUser[]) : [];
+      }
+    } catch {}
+    return [] as AdminUser[];
+  })();
+  const existingLocal = storedAdminsRaw.find(
     a => a.id === adminId || a.email.toLowerCase() === cleanEmail
   );
+  const incomingPasscode = !options?.preserveExistingPasscode ? admin.passcode?.trim() || '' : '';
+  const shouldBootstrapDefault =
+    !options?.preserveExistingPasscode &&
+    !existingLocal &&
+    !isSchoolBootstrapped() &&
+    !getStoredPortalApiToken() &&
+    cleanEmail === 'fathertemitope@gmail.com';
   const rawPasscode = (
-    admin.passcode?.trim() ||
-    existingLocal?.passcode?.trim() ||
-    (!existingLocal && cleanEmail === 'fathertemitope@gmail.com' ? 'admin2025' : '')
+    incomingPasscode ||
+    (!options?.preserveExistingPasscode ? existingLocal?.passcode?.trim() || '' : '') ||
+    (shouldBootstrapDefault ? 'admin2025' : '')
   ).trim();
   const hashedPasscode = rawPasscode ? await hashSecret(rawPasscode) : '';
 
@@ -1774,31 +1804,23 @@ export async function verifyAdminLogin(
   }
 
   if (sqlRes.ok && sqlRes.admin) {
-    const localMatched = readLocalAdminsList().find(a => a.email.toLowerCase() === cleanEmail);
-    const mergedAdmin: AdminUser = localMatched
-      ? { ...localMatched, ...sqlRes.admin, passcode: localMatched.passcode }
-      : sqlRes.admin;
-
-    if (mergedAdmin.status === 'suspended') {
+    const serverAdmin = sqlRes.admin;
+    if (serverAdmin.status === 'suspended') {
       clearCloudSqlPortalSession();
       return {
         success: false,
-        error: `Access Suspended: The administrator account for "${mergedAdmin.fullName}" (${cleanEmail}) has been suspended. Please contact the Chief Super Administrator.`
+        error: `Access Suspended: The administrator account for "${serverAdmin.fullName}" (${cleanEmail}) has been suspended. Please contact the Chief Super Administrator.`
       };
     }
 
     clearLoginRateLimit(rateKey);
     void syncDeviceSnapshotToCloudSql('admin');
-    const upgradedPasscode =
-      mergedAdmin.passcode && isHashedSecret(mergedAdmin.passcode)
-        ? mergedAdmin.passcode
-        : await hashSecret(cleanPasscode);
     const updatedAdmin: AdminUser = {
-      ...mergedAdmin,
-      passcode: upgradedPasscode,
+      ...serverAdmin,
       lastLoginAt: new Date().toISOString()
     };
-    saveAdmin(updatedAdmin).catch(() => {});
+    delete (updatedAdmin as Partial<AdminUser>).passcode;
+    saveAdmin(updatedAdmin, { preserveExistingPasscode: true }).catch(() => {});
 
     void recordSecurityAuditLog({
       actorId: updatedAdmin.id,
@@ -1945,10 +1967,7 @@ export async function signInAdminWithGoogle(): Promise<{
 
     let matched: AdminUser | undefined;
     if (sqlRes.ok && sqlRes.admin) {
-      const localMatched = readLocalAdminsList().find(a => a.email.toLowerCase() === email);
-      matched = localMatched
-        ? { ...localMatched, ...sqlRes.admin, passcode: localMatched.passcode }
-        : sqlRes.admin;
+      matched = sqlRes.admin;
     } else {
       let admins: AdminUser[] = [];
       try {
@@ -1996,7 +2015,8 @@ export async function signInAdminWithGoogle(): Promise<{
       ...matched,
       lastLoginAt: new Date().toISOString()
     };
-    saveAdmin(updatedAdmin).catch(() => {});
+    delete (updatedAdmin as Partial<AdminUser>).passcode;
+    saveAdmin(updatedAdmin, { preserveExistingPasscode: true }).catch(() => {});
 
     void recordSecurityAuditLog({
       actorId: updatedAdmin.id,
@@ -11912,13 +11932,12 @@ export async function authenticateStudentWithCredentials(
       updateStudentProfile(finalStudent.id, { password: password.trim() }).catch(() => {});
     }
 
-    if (isOnline) {
-      void loginPortalToCloudSql(
+    if (isOnline && !getStoredPortalApiToken()) {
+      await loginPortalToCloudSql(
         { role: 'student', identifier: cleanId || finalStudent.accessCode || finalStudent.id, password },
         getFirebaseIdToken
-      ).finally(() => {
-        void syncDeviceSnapshotToCloudSql('student');
-      });
+      ).catch(() => null);
+      void syncDeviceSnapshotToCloudSql('student');
     }
 
     void recordSecurityAuditLog({
@@ -12728,11 +12747,36 @@ export async function authenticateByVerifiedPasskey(
   error?: string;
 }> {
   try {
+    const hasPortalToken = Boolean(getStoredPortalApiToken());
+
     if (portal === 'admin') {
-      const admins = await fetchAdmins();
-      const matched = admins.find(a => a.id === userId || a.email.toLowerCase() === userId.toLowerCase());
+      let matched: AdminUser | undefined;
+      if (hasPortalToken) {
+        const admins = await fetchAdmins();
+        matched = admins.find(a => a.id === userId || a.email.toLowerCase() === userId.toLowerCase());
+      } else {
+        matched = readLocalAdminsList().find(
+          a => a.id === userId || a.email.toLowerCase() === userId.toLowerCase()
+        );
+        if (!matched && !isFirestoreQuotaExhausted()) {
+          const admins = await fetchAdmins();
+          matched = admins.find(a => a.id === userId || a.email.toLowerCase() === userId.toLowerCase());
+        }
+      }
       if (!matched || matched.status !== 'active') {
         return { success: false, error: 'Administrator account is unavailable or suspended.' };
+      }
+      if (!getStoredPortalApiToken()) {
+        const fbUserEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+        if (fbUserEmail && fbUserEmail === matched.email.trim().toLowerCase()) {
+          await loginPortalToCloudSql({ role: 'admin', identifier: matched.email }, getFirebaseIdToken);
+        }
+      }
+      if (!getStoredPortalApiToken() && !auth.currentUser) {
+        return {
+          success: false,
+          error: 'Server session expired. Please sign in once with Google or your Security Key to refresh biometric unlock.'
+        };
       }
       void recordSecurityAuditLog({
         actorId: matched.id,
@@ -12748,20 +12792,43 @@ export async function authenticateByVerifiedPasskey(
     }
 
     if (portal === 'teacher') {
-      const sqlStaff = await fetchPortalEntityByIdFromCloudSql<StaffMember>('staff', userId, getFirebaseIdToken).catch(() => null);
+      const sqlStaff = hasPortalToken
+        ? await fetchPortalEntityByIdFromCloudSql<StaffMember>('staff', userId, getFirebaseIdToken).catch(() => null)
+        : null;
       let matched: StaffMember | undefined = sqlStaff ? normalizeStaffRecord(sqlStaff) : undefined;
       if (!matched) {
-        const snap = !isFirestoreQuotaExhausted()
-          ? await getDocServerWithFallback(doc(db, 'teachers', userId), 2500).catch(() => null)
-          : null;
-        const staffList =
-          snap && snap.exists()
-            ? [normalizeStaffRecord({ id: snap.id, ...snap.data() } as StaffMember)]
-            : await fetchStaffMembers();
-        matched = staffList.find(s => s.id === userId || s.uniqueId === userId);
+        const localMatch = readLocalStaffList().find(s => s.id === userId || s.uniqueId === userId);
+        if (localMatch) {
+          matched = normalizeStaffRecord(localMatch);
+        } else if (!isFirestoreQuotaExhausted()) {
+          const snap = await getDocServerWithFallback(doc(db, 'teachers', userId), 2500).catch(() => null);
+          if (snap && snap.exists()) {
+            matched = normalizeStaffRecord({ id: snap.id, ...snap.data() } as StaffMember);
+          } else {
+            const staffList = await fetchStaffMembers();
+            matched = staffList.find(s => s.id === userId || s.uniqueId === userId);
+          }
+        }
       }
       if (!matched || matched.status !== 'active') {
         return { success: false, error: 'Faculty account is unavailable or suspended.' };
+      }
+      if (!getStoredPortalApiToken()) {
+        const fbUserEmail = (auth.currentUser?.email || '').trim().toLowerCase();
+        if (fbUserEmail && matched.email && fbUserEmail === matched.email.trim().toLowerCase()) {
+          await loginPortalToCloudSql({ role: 'teacher', identifier: matched.email }, getFirebaseIdToken);
+        } else if (!matched.password || !matched.password.trim()) {
+          await loginPortalToCloudSql(
+            { role: 'teacher', identifier: matched.uniqueId || matched.id },
+            noFirebaseToken
+          );
+        }
+      }
+      if (!getStoredPortalApiToken() && !auth.currentUser) {
+        return {
+          success: false,
+          error: 'Server session expired. Please sign in once with your Staff Password or Google to refresh biometric unlock.'
+        };
       }
       void recordSecurityAuditLog({
         actorId: matched.uniqueId || matched.id,
@@ -12776,23 +12843,43 @@ export async function authenticateByVerifiedPasskey(
       return { success: true, staff: normalizeStaffRecord(matched) };
     }
 
-    const sqlStudent = await fetchPortalEntityByIdFromCloudSql<Student>('students', userId, getFirebaseIdToken).catch(() => null);
+    const sqlStudent = hasPortalToken
+      ? await fetchPortalEntityByIdFromCloudSql<Student>('students', userId, getFirebaseIdToken).catch(() => null)
+      : null;
     let matched: Student | undefined = sqlStudent || undefined;
     if (!matched) {
-      const stuSnap = !isFirestoreQuotaExhausted()
-        ? await getDocServerWithFallback(doc(db, 'students', userId), 2500).catch(() => null)
-        : null;
-      const students =
-        stuSnap && stuSnap.exists()
-          ? [{ id: stuSnap.id, ...stuSnap.data() } as Student]
-          : await fetchStudents();
-      matched = students.find(s => s.id === userId);
+      const localMatch = readLocalStudentsList().find(s => s.id === userId);
+      if (localMatch) {
+        matched = localMatch;
+      } else if (!isFirestoreQuotaExhausted()) {
+        const stuSnap = await getDocServerWithFallback(doc(db, 'students', userId), 2500).catch(() => null);
+        if (stuSnap && stuSnap.exists()) {
+          matched = { id: stuSnap.id, ...stuSnap.data() } as Student;
+        } else {
+          const students = await fetchStudents();
+          matched = students.find(s => s.id === userId);
+        }
+      }
     }
     if (!matched || matched.status === 'suspended') {
       return {
         success: false,
         error: portal === 'parent' ? 'Ward profile is unavailable or suspended.' : 'Student account is unavailable or inactive.'
       };
+    }
+    if (portal === 'student' && !getStoredPortalApiToken()) {
+      if (!matched.password || !matched.password.trim()) {
+        await loginPortalToCloudSql(
+          { role: 'student', identifier: matched.accessCode || matched.id },
+          noFirebaseToken
+        );
+      }
+      if (!getStoredPortalApiToken() && !auth.currentUser) {
+        return {
+          success: false,
+          error: 'Server session expired. Please sign in once with your Passcode or Password to refresh biometric unlock.'
+        };
+      }
     }
     void recordSecurityAuditLog({
       actorId: matched.id,

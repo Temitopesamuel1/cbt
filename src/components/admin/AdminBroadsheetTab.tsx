@@ -810,6 +810,14 @@ export const AdminBroadsheetTab: React.FC<AdminBroadsheetTabProps> = ({
       }
     }
 
+    if (toSaveList.length === 0) {
+      setSavingAll(false);
+      setSyncState('idle');
+      isInternalSaveRef.current = false;
+      showNotification('No entered or modified student scores to save yet.', 'error');
+      return;
+    }
+
     try {
       const res = await saveAssessmentBatch(toSaveList);
       dirtyStudentIdsRef.current.clear();
