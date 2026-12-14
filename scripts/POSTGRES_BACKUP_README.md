@@ -21,7 +21,11 @@ Enter the Supabase pooler host, port (5432), database (postgres), username, and 
 
 The script creates a timestamped custom-format dump, verifies that pg_restore can read the archive, writes a SHA-256 manifest, and retains the latest 30 dump files.
 
-Schedule the command daily in Windows Task Scheduler, using the same Windows account that ran setup. Configure a retry on failure.
+Register the daily 7:00 PM task by running:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\backup-postgres.ps1 -Schedule
+
+The task runs only while this Windows user is logged in. Keep the PC powered on and connected. Configure a retry on failure in Task Scheduler if desired.
 
 ## Restore test (never target production)
 1. Create a separate empty test database first (for example honeysworld_restore_test).
