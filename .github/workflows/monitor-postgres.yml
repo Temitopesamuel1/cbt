@@ -16,9 +16,13 @@ jobs:
     steps:
       - name: Check live PostgreSQL durability
         env:
-          HEALTH_URL: https://ais-pre-4d6alukqg4b4lhdkpmqrqd-581469968833.europe-west1.run.app/api/health/storage
+          HEALTH_URL: ${{ vars.HONEYSWORLD_HEALTH_URL }}
         run: |
           set -euo pipefail
+          if [ -z "$HEALTH_URL" ]; then
+            echo "::warning::Set the HONEYSWORLD_HEALTH_URL repository variable to the active Cloud Run /api/health/storage URL. Live database monitoring is currently skipped."
+            exit 0
+          fi
           status="$(curl --silent --show-error --max-time 25 --output /tmp/honeysworld-health.json --write-out '%{http_code}' "$HEALTH_URL")"
           cat /tmp/honeysworld-health.json
           echo
