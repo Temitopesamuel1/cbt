@@ -2,7 +2,7 @@ services:
   - type: web
     name: honeys-world-school-portal
     runtime: node
-    plan: starter
+    plan: free
     region: frankfurt
     branch: deploy/render-production
     buildCommand: npm install && npm run build
