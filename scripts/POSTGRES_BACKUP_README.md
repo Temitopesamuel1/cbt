@@ -42,3 +42,18 @@ The restore script refuses to target the configured production database and neve
 - A backup is not automatic failover. If Supabase is unavailable, the portal may be unavailable until Supabase recovers or a separately provisioned database is restored.
 - A backup stored only on this PC does not protect against PC or disk failure. Use a private synced cloud folder or separate physical drive and verify that synchronisation completed.
 - These scripts are committed but must still be configured and run in the school's environment. Do not call the backup system operational until an actual backup and restore test pass.
+
+
+## Live deployment health check and Android packaging
+
+Set one non-secret GitHub repository variable named `HONEYSWORLD_APP_URL` to the current public HTTPS base URL of the deployed school portal (for example, the Cloud Run service URL, with no trailing slash).
+
+GitHub location: **Settings → Secrets and variables → Actions → Variables → New repository variable**.
+
+The same URL is used to:
+- Check `/api/health/storage` every 30 minutes and after pushes to `main`.
+- Generate the Android Trusted Web Activity manifest URLs during the Android build.
+
+Do not use the previous Cloud Run URL: it returned HTTP 404 during the December 14 health check. Until the active URL is set, the monitor warns and skips the live check, and Android packaging is skipped rather than building an app that points to a dead host.
+
+For a Play Store-signed Android release, also configure the `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, and `ANDROID_KEY_PASSWORD` repository secrets. Without those secrets, CI can only produce an unsigned test artifact.
