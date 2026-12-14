@@ -494,8 +494,13 @@ function runFirestoreMirrorBackground(
   operationType: OperationType,
   path: string
 ): void {
-  if (!isClientOnline() || isFirestoreQuotaExhausted()) return;
-  void commitFirestoreFast(writeFn(), operationType, path, 2500).catch(() => {});
+  // Firestore is retained for Firebase Authentication and legacy recovery reads,
+  // but it is not an active school-record replica until a server-side durable
+  // outbox with retry and reconciliation status is deployed.
+  // Do not start client-side mirror writes: they can race with PostgreSQL commits.
+  void writeFn;
+  void operationType;
+  void path;
 }
 
 async function fetchPaginatedFirestoreDocs(
@@ -671,122 +676,13 @@ async function mirrorCollectionDiffBetweenDatabases(
     deletionField?: DeletionField;
   }
 ): Promise<{ pushedToSql: number; pushedToFirestore: number }> {
-  const result = { pushedToSql: 0, pushedToFirestore: 0 };
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return result;
-
-  const lockKey = `col:${col}`;
-  if (mirrorDiffInFlight.has(lockKey)) return result;
-  const now = Date.now();
-  const lastAt = mirrorDiffLastRunAt.get(lockKey) || 0;
-  if (!options?.force && now - lastAt < 15_000) return result;
-
-  mirrorDiffInFlight.add(lockKey);
-  mirrorDiffLastRunAt.set(lockKey, now);
-
-  try {
-    const fsCol = FIRESTORE_COLLECTION_BY_SQL[col];
-    const fsById = new Map<string, Record<string, unknown>>();
-    fsItems.forEach(item => {
-      const id = col === 'settings' ? 'school' : String(item?.id || '').trim();
-      if (id) fsById.set(id, { ...item, id });
-    });
-
-    const sqlById = new Map<string, Record<string, unknown>>();
-    sqlItems.forEach(item => {
-      const id = col === 'settings' ? 'school' : String(item?.id || '').trim();
-      if (id) sqlById.set(id, { ...item, id });
-    });
-
-    const missingOrNewerInSql: Array<{ id: string } & Record<string, unknown>> = [];
-    const missingOrNewerInFs: Array<{ id: string; data: Record<string, unknown> }> = [];
-
-    fsById.forEach((fsItem, id) => {
-      const sqlItem = sqlById.get(id);
-      if (!sqlItem || getEntityTimestampMs(fsItem) > getEntityTimestampMs(sqlItem) + 500) {
-        missingOrNewerInSql.push({ ...fsItem, id } as { id: string } & Record<string, unknown>);
-      }
-    });
-
-    sqlById.forEach((sqlItem, id) => {
-      const fsItem = fsById.get(id);
-      if (!fsItem || getEntityTimestampMs(sqlItem) > getEntityTimestampMs(fsItem) + 500) {
-        const mergedWithSecrets: Record<string, unknown> = { ...sqlItem };
-        if (col === 'admins' || col === 'staff' || col === 'students') {
-          const localMatch = options?.localLookup?.get(id);
-          const fsMatch = fsItem;
-          (['passcode', 'password', 'parentPin'] as const).forEach(secKey => {
-            if (typeof mergedWithSecrets[secKey] !== 'string' || !String(mergedWithSecrets[secKey]).trim()) {
-              const candidate =
-                (typeof localMatch?.[secKey] === 'string' && String(localMatch[secKey]).trim()) ||
-                (typeof fsMatch?.[secKey] === 'string' && String(fsMatch[secKey]).trim()) ||
-                '';
-              if (candidate) {
-                mergedWithSecrets[secKey] = candidate;
-              }
-            }
-          });
-        }
-        const safePayload = toFirestoreSafeEntityPayload(fsCol, mergedWithSecrets, { omitEmptySecrets: true });
-        if (isValidFirestoreDocId(id) && isValidForFirestoreRules(fsCol, safePayload)) {
-          missingOrNewerInFs.push({ id, data: safePayload });
-        }
-      }
-    });
-
-    // 1. Firestore -> Cloud SQL
-    const sessionRole = getPortalSessionRoleFromClient();
-    const actorId = getPortalSessionTokenPayload()?.actorId;
-    const sqlPushItems =
-      sessionRole === 'student'
-        ? col === 'submissions' && actorId
-          ? missingOrNewerInSql.filter(i => i.studentId === actorId)
-          : []
-        : canCurrentSessionWriteOrgCloudSql()
-        ? missingOrNewerInSql
-        : [];
-
-    if (sqlPushItems.length > 0) {
-      for (let i = 0; i < sqlPushItems.length; i += 150) {
-        const chunk = sqlPushItems.slice(i, i + 150);
-        const ok = await savePortalEntitiesToCloudSql(col, chunk, getFirebaseIdToken).catch(() => false);
-        if (ok) result.pushedToSql += chunk.length;
-      }
-    }
-
-    // 2. Cloud SQL -> Firestore
-    if (missingOrNewerInFs.length > 0 && canCurrentSessionWriteOrgFirestore() && !isFirestoreQuotaExhausted()) {
-      const committedIds: string[] = [];
-      for (let i = 0; i < missingOrNewerInFs.length; i += 250) {
-        const chunk = missingOrNewerInFs.slice(i, i + 250);
-        try {
-          const batch = writeBatch(db);
-          chunk.forEach(({ id, data }) => {
-            batch.set(doc(db, fsCol, id), data, { merge: true });
-          });
-          await batch.commit();
-          committedIds.push(...chunk.map(c => c.id));
-        } catch (batchErr) {
-          if (reportFirestoreQuotaIfNeeded(batchErr)) break;
-          for (const entry of chunk) {
-            try {
-              await setDoc(doc(db, fsCol, entry.id), entry.data, { merge: true });
-              committedIds.push(entry.id);
-            } catch (docErr) {
-              if (reportFirestoreQuotaIfNeeded(docErr)) break;
-            }
-          }
-        }
-      }
-      result.pushedToFirestore = committedIds.length;
-      if (committedIds.length > 0 && options?.deletionField && !isFirestoreQuotaExhausted()) {
-        void clearCloudDeletionsBatch(options.deletionField, committedIds).catch(() => {});
-      }
-    }
-  } finally {
-    mirrorDiffInFlight.delete(lockKey);
-  }
-
-  return result;
+  // Disabled until a server-side, durable replication outbox is implemented.
+  // Client reconciliation can import stale Firestore data into PostgreSQL.
+  void col;
+  void fsItems;
+  void sqlItems;
+  void options;
+  return { pushedToSql: 0, pushedToFirestore: 0 };
 }
 
 async function mirrorCaRecordsDiffBetweenDatabases(
@@ -794,103 +690,11 @@ async function mirrorCaRecordsDiffBetweenDatabases(
   sqlRecords: StudentAssessmentRecord[],
   force = false
 ): Promise<{ pushedToSql: number; pushedToFirestore: number }> {
-  const result = { pushedToSql: 0, pushedToFirestore: 0 };
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return result;
-
-  const lockKey = 'caRecords';
-  if (mirrorDiffInFlight.has(lockKey)) return result;
-  const now = Date.now();
-  const lastAt = mirrorDiffLastRunAt.get(lockKey) || 0;
-  if (!force && now - lastAt < 15_000) return result;
-
-  mirrorDiffInFlight.add(lockKey);
-  mirrorDiffLastRunAt.set(lockKey, now);
-
-  try {
-    const fsMap = new Map<string, StudentAssessmentRecord>();
-    fsRecords.forEach(r => { if (r?.id) fsMap.set(r.id, r); });
-    const sqlMap = new Map<string, StudentAssessmentRecord>();
-    sqlRecords.forEach(r => { if (r?.id) sqlMap.set(r.id, r); });
-
-    const missingInSql: StudentAssessmentRecord[] = [];
-    const missingInFs: StudentAssessmentRecord[] = [];
-
-    fsMap.forEach((fsRec, id) => {
-      const sqlRec = sqlMap.get(id);
-      if (!sqlRec || getEntityTimestampMs(fsRec as unknown as Record<string, unknown>) > getEntityTimestampMs(sqlRec as unknown as Record<string, unknown>) + 500) {
-        missingInSql.push(fsRec);
-      }
-    });
-
-    sqlMap.forEach((sqlRec, id) => {
-      const fsRec = fsMap.get(id);
-      if (!fsRec || getEntityTimestampMs(sqlRec as unknown as Record<string, unknown>) > getEntityTimestampMs(fsRec as unknown as Record<string, unknown>) + 500) {
-        missingInFs.push(normalizeCleanCaRecord(sqlRec));
-      }
-    });
-
-    const role = getPortalSessionRoleFromClient();
-    const actorId = getPortalSessionTokenPayload()?.actorId;
-    const sqlPush =
-      role === 'student'
-        ? missingInSql.filter(r => r.studentId === actorId && Boolean(r.isAutoSynced) && !r.manualScoreEdit)
-        : canCurrentSessionWriteOrgCloudSql()
-        ? missingInSql
-        : [];
-
-    if (sqlPush.length > 0) {
-      for (let i = 0; i < sqlPush.length; i += 150) {
-        const chunk = sqlPush.slice(i, i + 150);
-        const saved = await saveCaRecordsToCloudSql(chunk, getFirebaseIdToken).catch(() => null);
-        if (saved && saved.length > 0) result.pushedToSql += saved.length;
-      }
-    }
-
-    if (missingInFs.length > 0 && canCurrentSessionWriteOrgFirestore() && !isFirestoreQuotaExhausted()) {
-      for (let i = 0; i < missingInFs.length; i += 250) {
-        const chunk = missingInFs.slice(i, i + 250);
-        try {
-          const batch = writeBatch(db);
-          chunk.forEach(rec => {
-            if (!isValidFirestoreDocId(rec.id)) return;
-            batch.set(doc(db, 'caRecords', rec.id), toFirestoreCaRecordPayload(rec, caLegacyRuleSchemaOnly), { merge: true });
-          });
-          await batch.commit();
-          result.pushedToFirestore += chunk.length;
-        } catch (err) {
-          if (reportFirestoreQuotaIfNeeded(err)) break;
-          if (!caLegacyRuleSchemaOnly && isPermissionDeniedError(err) && chunk.some(hasExtendedCaRuleFields)) {
-            try {
-              const compatBatch = writeBatch(db);
-              chunk.forEach(rec => {
-                if (!isValidFirestoreDocId(rec.id)) return;
-                compatBatch.set(doc(db, 'caRecords', rec.id), toFirestoreCaRecordPayload(rec, true), { merge: true });
-              });
-              await compatBatch.commit();
-              caLegacyRuleSchemaOnly = true;
-              result.pushedToFirestore += chunk.length;
-              continue;
-            } catch (compatErr) {
-              if (reportFirestoreQuotaIfNeeded(compatErr)) break;
-            }
-          }
-          for (const rec of chunk) {
-            if (!isValidFirestoreDocId(rec.id)) continue;
-            try {
-              await setDoc(doc(db, 'caRecords', rec.id), toFirestoreCaRecordPayload(rec, caLegacyRuleSchemaOnly), { merge: true });
-              result.pushedToFirestore += 1;
-            } catch (docErr) {
-              if (reportFirestoreQuotaIfNeeded(docErr)) break;
-            }
-          }
-        }
-      }
-    }
-  } finally {
-    mirrorDiffInFlight.delete(lockKey);
-  }
-
-  return result;
+  // Disabled until a server-side, durable replication outbox is implemented.
+  void fsRecords;
+  void sqlRecords;
+  void force;
+  return { pushedToSql: 0, pushedToFirestore: 0 };
 }
 
 async function mirrorTermReportsDiffBetweenDatabases(
@@ -898,81 +702,11 @@ async function mirrorTermReportsDiffBetweenDatabases(
   sqlReports: StudentTermReportData[],
   force = false
 ): Promise<{ pushedToSql: number; pushedToFirestore: number }> {
-  const result = { pushedToSql: 0, pushedToFirestore: 0 };
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return result;
-
-  const lockKey = 'termReports';
-  if (mirrorDiffInFlight.has(lockKey)) return result;
-  const now = Date.now();
-  const lastAt = mirrorDiffLastRunAt.get(lockKey) || 0;
-  if (!force && now - lastAt < 15_000) return result;
-
-  mirrorDiffInFlight.add(lockKey);
-  mirrorDiffLastRunAt.set(lockKey, now);
-
-  try {
-    const fsMap = new Map<string, StudentTermReportData>();
-    fsReports.forEach(r => { if (r?.id) fsMap.set(r.id, r); });
-    const sqlMap = new Map<string, StudentTermReportData>();
-    sqlReports.forEach(r => { if (r?.id) sqlMap.set(r.id, r); });
-
-    const missingInSql: StudentTermReportData[] = [];
-    const missingInFs: StudentTermReportData[] = [];
-
-    fsMap.forEach((fsRep, id) => {
-      const sqlRep = sqlMap.get(id);
-      if (!sqlRep || getEntityTimestampMs(fsRep as unknown as Record<string, unknown>) > getEntityTimestampMs(sqlRep as unknown as Record<string, unknown>) + 500) {
-        missingInSql.push(fsRep);
-      }
-    });
-
-    sqlMap.forEach((sqlRep, id) => {
-      const fsRep = fsMap.get(id);
-      if (!fsRep || getEntityTimestampMs(sqlRep as unknown as Record<string, unknown>) > getEntityTimestampMs(fsRep as unknown as Record<string, unknown>) + 500) {
-        missingInFs.push(sqlRep);
-      }
-    });
-
-    if (missingInSql.length > 0 && canCurrentSessionWriteOrgCloudSql()) {
-      for (let i = 0; i < missingInSql.length; i += 150) {
-        const chunk = missingInSql.slice(i, i + 150);
-        const ok = await saveTermReportsToCloudSql(chunk, getFirebaseIdToken).catch(() => false);
-        if (ok) result.pushedToSql += chunk.length;
-      }
-    }
-
-    if (missingInFs.length > 0 && canCurrentSessionWriteOrgFirestore() && !isFirestoreQuotaExhausted()) {
-      for (let i = 0; i < missingInFs.length; i += 250) {
-        const chunk = missingInFs.slice(i, i + 250);
-        try {
-          const batch = writeBatch(db);
-          chunk.forEach(rep => {
-            if (!isValidFirestoreDocId(rep.id)) return;
-            const payload = toFirestoreSafeEntityPayload('termReports', rep as unknown as Record<string, unknown>, { omitEmptySecrets: false });
-            batch.set(doc(db, 'termReports', rep.id), payload, { merge: true });
-          });
-          await batch.commit();
-          result.pushedToFirestore += chunk.length;
-        } catch (err) {
-          if (reportFirestoreQuotaIfNeeded(err)) break;
-          for (const rep of chunk) {
-            if (!isValidFirestoreDocId(rep.id)) continue;
-            try {
-              const payload = toFirestoreSafeEntityPayload('termReports', rep as unknown as Record<string, unknown>, { omitEmptySecrets: false });
-              await setDoc(doc(db, 'termReports', rep.id), payload, { merge: true });
-              result.pushedToFirestore += 1;
-            } catch (docErr) {
-              if (reportFirestoreQuotaIfNeeded(docErr)) break;
-            }
-          }
-        }
-      }
-    }
-  } finally {
-    mirrorDiffInFlight.delete(lockKey);
-  }
-
-  return result;
+  // Disabled until a server-side, durable replication outbox is implemented.
+  void fsReports;
+  void sqlReports;
+  void force;
+  return { pushedToSql: 0, pushedToFirestore: 0 };
 }
 
 export enum OperationType {
