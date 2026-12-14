@@ -5065,7 +5065,11 @@ export async function markExamAttemptSubmitted(attemptId: string): Promise<void>
   try {
     localStorage.removeItem(`prime_cbt_attempt_${attemptId}`);
   } catch {}
-  const sqlAttempt = await saveAttemptToCloudSql(attemptId, { status: 'submitted', lastHeartbeatAt: now }, getFirebaseIdToken).catch(() => null);
+  const sqlPrimary = Boolean(getStoredPortalApiToken());
+  const sqlAttempt = await saveAttemptToCloudSql(attemptId, { status: 'submitted', lastHeartbeatAt: now }, getFirebaseIdToken).catch(error => {
+    if (sqlPrimary) throw error;
+    return null;
+  });
   const mirrorFs = () =>
     setDoc(
       doc(db, 'attempts', attemptId),
@@ -5074,35 +5078,49 @@ export async function markExamAttemptSubmitted(attemptId: string): Promise<void>
     );
   if (sqlAttempt) {
     runFirestoreMirrorBackground(mirrorFs, OperationType.WRITE, `attempts/${attemptId}`);
-  } else if (!getStoredPortalApiToken() && isClientOnline() && !isFirestoreQuotaExhausted()) {
+  } else if (sqlPrimary) {
+    throw new Error('PostgreSQL did not confirm exam submission; the attempt was not marked submitted.');
+  } else if (isClientOnline() && !isFirestoreQuotaExhausted()) {
     await commitFirestoreFast(mirrorFs(), OperationType.WRITE, `attempts/${attemptId}`).catch(() => {});
   }
 }
 
 export async function fetchStudentAttempts(studentId: string): Promise<ExamAttempt[]> {
+  const sqlPrimary = Boolean(getStoredPortalApiToken());
   const map = new Map<string, ExamAttempt>();
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith(`prime_cbt_attempt_attempt_${studentId}_`)) {
-        const raw = localStorage.getItem(k);
-        if (raw) {
-          const parsed = JSON.parse(raw) as ExamAttempt;
-          if (parsed && parsed.id) map.set(parsed.id, parsed);
+
+  // Browser cache is compatibility-only. It must never be merged into an authenticated SQL result.
+  if (!sqlPrimary) {
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(`prime_cbt_attempt_attempt_${studentId}_`)) {
+          const raw = localStorage.getItem(k);
+          if (raw) {
+            const parsed = JSON.parse(raw) as ExamAttempt;
+            if (parsed && parsed.id) map.set(parsed.id, parsed);
+          }
         }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   try {
-    const sqlAttempts = await fetchAttemptsFromCloudSql({ studentId }, getFirebaseIdToken).catch(() => null);
+    const sqlAttempts = await fetchAttemptsFromCloudSql({ studentId }, getFirebaseIdToken).catch(error => {
+      if (sqlPrimary) throw error;
+      return null;
+    });
+    if (sqlPrimary && !Array.isArray(sqlAttempts)) {
+      throw new Error('PostgreSQL exam attempts are unavailable; refusing stale browser or Firestore fallback.');
+    }
     if (Array.isArray(sqlAttempts)) {
+      if (sqlPrimary) return sqlAttempts.filter(a => Boolean(a?.id));
       sqlAttempts.forEach(a => {
         if (a?.id) map.set(a.id, a);
       });
       return Array.from(map.values());
     }
-    if (!isFirestoreQuotaExhausted()) {
+    if (!sqlPrimary && !isFirestoreQuotaExhausted()) {
       const q = query(collection(db, 'attempts'), where('studentId', '==', studentId));
       const snap = await getDocsServerWithFallback(q, 3500).catch(() => getDocsFromCache(q));
       snap.forEach(d => {
@@ -5110,7 +5128,9 @@ export async function fetchStudentAttempts(studentId: string): Promise<ExamAttem
         map.set(d.id, data);
       });
     }
-  } catch {}
+  } catch (error) {
+    if (sqlPrimary) throw error;
+  }
 
   return Array.from(map.values());
 }
@@ -7813,8 +7833,20 @@ export async function createExamAttempt(attempt: ExamAttempt): Promise<void> {
 }
 
 export async function getExamAttempt(attemptId: string): Promise<ExamAttempt | null> {
+  const sqlPrimary = Boolean(getStoredPortalApiToken());
   try {
-    const sqlAttempt = await fetchAttemptByIdFromCloudSql(attemptId, getFirebaseIdToken).catch(() => null);
+    const sqlAttempt = await fetchAttemptByIdFromCloudSql(attemptId, getFirebaseIdToken).catch(error => {
+      if (sqlPrimary) throw error;
+      return null;
+    });
+    if (sqlPrimary) {
+      if (sqlAttempt) {
+        try {
+          localStorage.setItem(`prime_cbt_attempt_${attemptId}`, JSON.stringify(sqlAttempt));
+        } catch {}
+      }
+      return sqlAttempt;
+    }
     if (sqlAttempt) {
       try {
         localStorage.setItem(`prime_cbt_attempt_${attemptId}`, JSON.stringify(sqlAttempt));
@@ -7833,7 +7865,8 @@ export async function getExamAttempt(attemptId: string): Promise<ExamAttempt | n
     }
     const local = localStorage.getItem(`prime_cbt_attempt_${attemptId}`);
     return local ? JSON.parse(local) : null;
-  } catch {
+  } catch (error) {
+    if (sqlPrimary) throw error;
     const local = localStorage.getItem(`prime_cbt_attempt_${attemptId}`);
     return local ? JSON.parse(local) : null;
   }
@@ -7885,7 +7918,11 @@ export async function updateExamAttemptProgress(
     }
   } catch {}
 
-  const sqlSaved = await saveAttemptToCloudSql(attemptId, mergedAttempt, getFirebaseIdToken).catch(() => null);
+  const sqlPrimary = Boolean(getStoredPortalApiToken());
+  const sqlSaved = await saveAttemptToCloudSql(attemptId, mergedAttempt, getFirebaseIdToken).catch(error => {
+    if (sqlPrimary) throw error;
+    return null;
+  });
   if (sqlSaved) {
     runFirestoreMirrorBackground(
       () => setDoc(doc(db, 'attempts', attemptId), payload, { merge: true }),
@@ -7894,8 +7931,11 @@ export async function updateExamAttemptProgress(
     );
     return;
   }
+  if (sqlPrimary) {
+    throw new Error('PostgreSQL did not confirm the exam attempt update; the change was not saved.');
+  }
 
-  if (!getStoredPortalApiToken() && !isFirestoreQuotaExhausted()) {
+  if (!sqlPrimary && !isFirestoreQuotaExhausted()) {
     try {
       await setDoc(doc(db, 'attempts', attemptId), payload, { merge: true });
     } catch (err) {
