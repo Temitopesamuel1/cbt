@@ -94,7 +94,8 @@ export async function getStorageHealth(): Promise<{
   missingTables: string[];
   provider: 'postgresql' | 'memory';
 }> {
-  const required = process.env.REQUIRE_DURABLE_STORAGE === 'true';
+  // Production must never silently operate on the in-memory compatibility store.
+  const required = process.env.NODE_ENV === 'production' || process.env.REQUIRE_DURABLE_STORAGE === 'true';
   if (!isSqlConfigured) {
     return {
       configured: false,
