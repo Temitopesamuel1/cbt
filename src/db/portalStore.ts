@@ -369,7 +369,6 @@ export async function upsertCaRecordsBatch(
 ): Promise<StudentAssessmentRecord[]> {
   if (!incomingList || incomingList.length === 0) return [];
 
-  // Deduplicate incoming records in order by ID before building a multi-row VALUES statement
   const dedupedIncomingMap = new Map<string, Partial<StudentAssessmentRecord> & { id: string }>();
   for (const item of incomingList) {
     if (!item || !item.id) continue;
@@ -393,92 +392,100 @@ export async function upsertCaRecordsBatch(
 
   try {
     const ids = uniqueIncoming.map(r => r.id);
-    const existingMap = new Map<string, StudentAssessmentRecord>();
-    for (let i = 0; i < ids.length; i += 500) {
-      const idChunk = ids.slice(i, i + 500);
-      const existingRows = await db
-        .select({ id: caRecords.id, deleted: caRecords.deleted, payload: caRecords.payload })
-        .from(caRecords)
-        .where(inArray(caRecords.id, idChunk));
-      existingRows.forEach(row => {
-        if (!row.deleted && row.payload) {
-          existingMap.set(row.id, row.payload as unknown as StudentAssessmentRecord);
-        }
-      });
-    }
+    const mergedRows = await db.transaction(async tx => {
+      // Serialize writes by record ID, including first-time inserts where SELECT FOR UPDATE
+      // cannot lock a row that does not exist yet. All CA writes and deletes use this lock.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(record_id, 0))
+        FROM unnest(${ids}::text[]) AS lock_ids(record_id)
+        ORDER BY record_id`);
 
-    const mergedRows: StudentAssessmentRecord[] = [];
-    for (const incoming of uniqueIncoming) {
-      const merged = mergeAssessmentPayload(existingMap.get(incoming.id), incoming);
-      existingMap.set(merged.id, merged);
-      mergedRows.push(merged);
-    }
-
-    for (let i = 0; i < mergedRows.length; i += UPSERT_CHUNK_SIZE) {
-      const chunk = mergedRows.slice(i, i + UPSERT_CHUNK_SIZE);
-      const values = chunk.map(merged => ({
-        id: merged.id,
-        studentId: merged.studentId,
-        studentName: merged.studentName,
-        admissionNumber: merged.admissionNumber || '',
-        classGrade: merged.classGrade,
-        subjectId: merged.subjectId,
-        subjectName: merged.subjectName,
-        academicSession: merged.academicSession,
-        term: merged.term,
-        assignmentScore: merged.assignmentScore || 0,
-        firstCaScore: getCaFirst(merged),
-        secondCaScore: getCaSecond(merged),
-        examScore: merged.examScore || 0,
-        totalScore: merged.totalScore || 0,
-        grade: merged.grade || '',
-        remark: merged.remark || '',
-        classAverage: typeof merged.classAverage === 'number' ? merged.classAverage : null,
-        teacherSignature: merged.teacherSignature || 'Signed',
-        teacherComment: merged.teacherComment || '',
-        cbtSubmissionId: merged.cbtSubmissionId || null,
-        isAutoSynced: Boolean(merged.isAutoSynced),
-        explicitlySaved: Boolean(merged.explicitlySaved),
-        manualScoreEdit: Boolean(merged.manualScoreEdit),
-        payload: merged as unknown as Record<string, unknown>,
-        deleted: false,
-        updatedAt: merged.updatedAt
-      }));
-
-      await db
-        .insert(caRecords)
-        .values(values)
-        .onConflictDoUpdate({
-          target: caRecords.id,
-          set: {
-            studentId: sql`excluded.student_id`,
-            studentName: sql`excluded.student_name`,
-            admissionNumber: sql`excluded.admission_number`,
-            classGrade: sql`excluded.class_grade`,
-            subjectId: sql`excluded.subject_id`,
-            subjectName: sql`excluded.subject_name`,
-            academicSession: sql`excluded.academic_session`,
-            term: sql`excluded.term`,
-            assignmentScore: sql`excluded.assignment_score`,
-            firstCaScore: sql`excluded.first_ca_score`,
-            secondCaScore: sql`excluded.second_ca_score`,
-            examScore: sql`excluded.exam_score`,
-            totalScore: sql`excluded.total_score`,
-            grade: sql`excluded.grade`,
-            remark: sql`excluded.remark`,
-            classAverage: sql`excluded.class_average`,
-            teacherSignature: sql`excluded.teacher_signature`,
-            teacherComment: sql`excluded.teacher_comment`,
-            cbtSubmissionId: sql`excluded.cbt_submission_id`,
-            isAutoSynced: sql`excluded.is_auto_synced`,
-            explicitlySaved: sql`excluded.explicitly_saved`,
-            manualScoreEdit: sql`excluded.manual_score_edit`,
-            payload: sql`excluded.payload`,
-            deleted: sql`excluded.deleted`,
-            updatedAt: sql`excluded.updated_at`
+      const existingMap = new Map<string, StudentAssessmentRecord>();
+      for (let i = 0; i < ids.length; i += 500) {
+        const idChunk = ids.slice(i, i + 500);
+        const existingRows = await tx
+          .select({ id: caRecords.id, deleted: caRecords.deleted, payload: caRecords.payload })
+          .from(caRecords)
+          .where(inArray(caRecords.id, idChunk));
+        existingRows.forEach(row => {
+          if (!row.deleted && row.payload) {
+            existingMap.set(row.id, row.payload as unknown as StudentAssessmentRecord);
           }
         });
-    }
+      }
+
+      const merged: StudentAssessmentRecord[] = uniqueIncoming.map(incoming => {
+        const row = mergeAssessmentPayload(existingMap.get(incoming.id), incoming);
+        existingMap.set(row.id, row);
+        return row;
+      });
+
+      for (let i = 0; i < merged.length; i += UPSERT_CHUNK_SIZE) {
+        const chunk = merged.slice(i, i + UPSERT_CHUNK_SIZE);
+        const values = chunk.map(record => ({
+          id: record.id,
+          studentId: record.studentId,
+          studentName: record.studentName,
+          admissionNumber: record.admissionNumber || '',
+          classGrade: record.classGrade,
+          subjectId: record.subjectId,
+          subjectName: record.subjectName,
+          academicSession: record.academicSession,
+          term: record.term,
+          assignmentScore: record.assignmentScore || 0,
+          firstCaScore: getCaFirst(record),
+          secondCaScore: getCaSecond(record),
+          examScore: record.examScore || 0,
+          totalScore: record.totalScore || 0,
+          grade: record.grade || '',
+          remark: record.remark || '',
+          classAverage: typeof record.classAverage === 'number' ? record.classAverage : null,
+          teacherSignature: record.teacherSignature || 'Signed',
+          teacherComment: record.teacherComment || '',
+          cbtSubmissionId: record.cbtSubmissionId || null,
+          isAutoSynced: Boolean(record.isAutoSynced),
+          explicitlySaved: Boolean(record.explicitlySaved),
+          manualScoreEdit: Boolean(record.manualScoreEdit),
+          payload: record as unknown as Record<string, unknown>,
+          deleted: false,
+          updatedAt: record.updatedAt
+        }));
+
+        await tx
+          .insert(caRecords)
+          .values(values)
+          .onConflictDoUpdate({
+            target: caRecords.id,
+            set: {
+              studentId: sql`excluded.student_id`,
+              studentName: sql`excluded.student_name`,
+              admissionNumber: sql`excluded.admission_number`,
+              classGrade: sql`excluded.class_grade`,
+              subjectId: sql`excluded.subject_id`,
+              subjectName: sql`excluded.subject_name`,
+              academicSession: sql`excluded.academic_session`,
+              term: sql`excluded.term`,
+              assignmentScore: sql`excluded.assignment_score`,
+              firstCaScore: sql`excluded.first_ca_score`,
+              secondCaScore: sql`excluded.second_ca_score`,
+              examScore: sql`excluded.exam_score`,
+              totalScore: sql`excluded.total_score`,
+              grade: sql`excluded.grade`,
+              remark: sql`excluded.remark`,
+              classAverage: sql`excluded.class_average`,
+              teacherSignature: sql`excluded.teacher_signature`,
+              teacherComment: sql`excluded.teacher_comment`,
+              cbtSubmissionId: sql`excluded.cbt_submission_id`,
+              isAutoSynced: sql`excluded.is_auto_synced`,
+              explicitlySaved: sql`excluded.explicitly_saved`,
+              manualScoreEdit: sql`excluded.manual_score_edit`,
+              payload: sql`excluded.payload`,
+              deleted: sql`excluded.deleted`,
+              updatedAt: sql`excluded.updated_at`
+            }
+          });
+      }
+      return merged;
+    });
 
     return mergedRows;
   } catch (error) {
@@ -494,10 +501,13 @@ export async function markCaRecordDeleted(recordId: string): Promise<void> {
   }
   if (!isSqlConfigured) return;
   try {
-    await db
-      .update(caRecords)
-      .set({ deleted: true, updatedAt: new Date().toISOString() })
-      .where(eq(caRecords.id, recordId));
+    await db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${recordId}, 0))`);
+      await tx
+        .update(caRecords)
+        .set({ deleted: true, updatedAt: new Date().toISOString() })
+        .where(eq(caRecords.id, recordId));
+    });
   } catch (error) {
     console.error('Durable CA record deletion failed:', error);
     throw new Error('Durable database is unavailable; assessment record deletion was not confirmed.');
