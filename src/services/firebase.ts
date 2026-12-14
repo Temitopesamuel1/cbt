@@ -11984,7 +11984,9 @@ export async function fetchStudentTermReport(
     console.warn('Firestore fetch warning for termReport, checking local cache:', err);
   }
 
-  if (getStoredPortalApiToken()) return null;
+  if (getStoredPortalApiToken()) {
+    throw new Error('PostgreSQL term reports are unavailable; refusing stale Firestore or browser-cache fallback.');
+  }
   if (dirtyDraft) return dirtyDraft;
 
   try {
