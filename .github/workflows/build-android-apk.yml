@@ -62,7 +62,7 @@ jobs:
           BUBBLEWRAP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           BUBBLEWRAP_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          npx --yes @bubblewrap/cli update --manifest twa-manifest.json
+          npx --yes @bubblewrap/cli update --manifest twa-manifest.json --skipVersionUpgrade
           if [ "$ANDROID_SIGNING_READY" = "true" ] && [ -n "$BUBBLEWRAP_KEYSTORE_PASSWORD" ] && [ -n "$BUBBLEWRAP_KEY_PASSWORD" ]; then
             npx --yes @bubblewrap/cli build --skipPwaValidation
             echo "ANDROID_ARTIFACT_NAME=honeysworld-android-release" >> "$GITHUB_ENV"
