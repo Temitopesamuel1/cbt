@@ -1101,6 +1101,7 @@ export async function fetchAdmins(forceServer = false): Promise<AdminUser[]> {
       ).catch(() => {});
     }
   } catch (error) {
+    if (getStoredPortalApiToken()) throw error;
     console.warn('Firestore fetchAdmins notice (using cache):', error);
     readLocalAdminsList().forEach(a => {
       if (!deleted.has(a.id) && !pendingAdminDeletes.has(a.id)) {
@@ -2804,6 +2805,7 @@ export async function fetchStaffMembers(forceServer = false): Promise<StaffMembe
       ).catch(() => {});
     }
   } catch (error) {
+    if (getStoredPortalApiToken()) throw error;
     console.warn('Fallback to cached staff roster:', error);
     readLocalStaffList().forEach(s => {
       if (!deleted.has(s.id) && !pendingStaffDeletes.has(s.id)) mergedMap.set(s.id, normalizeStaffRecord(s));
@@ -6981,6 +6983,7 @@ export async function fetchStudents(classGrade?: string, forceServer = false): P
       DEFAULT_STUDENTS.filter(s => !deleted.has(s.id)).forEach(s => mergedMap.set(s.id, s));
     }
   } catch (error) {
+    if (getStoredPortalApiToken()) throw error;
     console.warn('Fallback to cached students directory:', error);
     localBefore.forEach(s => {
       if (!deleted.has(s.id) && !pendingStudentDeletes.has(s.id)) mergedMap.set(s.id, s);
