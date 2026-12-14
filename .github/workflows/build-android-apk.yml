@@ -59,10 +59,31 @@ jobs:
 
       - name: Build Android TWA APK & App Bundle (AAB)
         env:
+          HONEYSWORLD_APP_URL: ${{ vars.HONEYSWORLD_APP_URL }}
           BUBBLEWRAP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           BUBBLEWRAP_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          npx --yes @bubblewrap/cli update --manifest twa-manifest.json --skipVersionUpgrade
+          if [ -z "$HONEYSWORLD_APP_URL" ]; then
+            echo "::warning::Set the HONEYSWORLD_APP_URL repository variable to the published HTTPS school portal URL. Android packaging was skipped because the previous preview URL returns HTTP 404."
+            exit 0
+          fi
+          APP_URL="${HONEYSWORLD_APP_URL%/}"
+          case "$APP_URL" in https://*) ;; *) echo "::error::HONEYSWORLD_APP_URL must start with https://"; exit 1 ;; esac
+          APP_HOST="${APP_URL#https://}"
+          APP_HOST="${APP_HOST%%/*}"
+          jq --arg base "$APP_URL" --arg host "$APP_HOST" '
+            .host = $host |
+            .iconUrl = ($base + "/pwa-512x512.png") |
+            .maskableIconUrl = ($base + "/pwa-maskable-512x512.png") |
+            .monochromeIconUrl = ($base + "/pwa-192x192.png") |
+            .webManifestUrl = ($base + "/manifest.webmanifest") |
+            .fullScopeUrl = ($base + "/") |
+            .shortcuts |= map(
+              .url = ($base + (if .name == "Student Portal" then "/student/login" else "/teacher/login" end)) |
+              .chosenIconUrl = ($base + "/pwa-192x192.png")
+            )
+          ' twa-manifest.json > twa-manifest.ci.json
+          npx --yes @bubblewrap/cli update --manifest twa-manifest.ci.json --skipVersionUpgrade
           if [ "$ANDROID_SIGNING_READY" = "true" ] && [ -n "$BUBBLEWRAP_KEYSTORE_PASSWORD" ] && [ -n "$BUBBLEWRAP_KEY_PASSWORD" ]; then
             npx --yes @bubblewrap/cli build --skipPwaValidation
             echo "ANDROID_ARTIFACT_NAME=honeysworld-android-release" >> "$GITHUB_ENV"
@@ -72,6 +93,7 @@ jobs:
           fi
 
       - name: Upload Android Artifacts
+        if: env.ANDROID_ARTIFACT_NAME != ''
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ANDROID_ARTIFACT_NAME }}
