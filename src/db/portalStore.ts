@@ -1027,53 +1027,56 @@ export async function upsertExamAttempt(
   }
 
   try {
-    const existingRows = await db
-      .select({ payload: examAttempts.payload })
-      .from(examAttempts)
-      .where(eq(examAttempts.id, incoming.id))
-      .limit(1);
-    const existing = existingRows[0]?.payload as unknown as ExamAttempt | undefined;
+    return await db.transaction(async tx => {
+      // Prevent simultaneous autosave/heartbeat requests from overwriting newer answers.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${incoming.id}, 0))`);
+      const existingRows = await tx
+        .select({ payload: examAttempts.payload })
+        .from(examAttempts)
+        .where(eq(examAttempts.id, incoming.id))
+        .limit(1);
+      const existing = existingRows[0]?.payload as unknown as ExamAttempt | undefined;
 
-    const merged: ExamAttempt = {
-      ...(existing || {}),
-      ...incoming,
-      id: incoming.id,
-      examId: incoming.examId || existing?.examId || '',
-      studentId: incoming.studentId || existing?.studentId || '',
-      studentAdmissionNumber: incoming.studentAdmissionNumber ?? existing?.studentAdmissionNumber ?? '',
-      studentName: incoming.studentName ?? existing?.studentName ?? '',
-      startTime: incoming.startTime || existing?.startTime || nowIso,
-      endTime: incoming.endTime || existing?.endTime || nowIso,
-      status: incoming.status || existing?.status || 'in_progress',
-      savedAnswers: incoming.savedAnswers ?? existing?.savedAnswers ?? {},
-      flaggedQuestions: incoming.flaggedQuestions ?? existing?.flaggedQuestions ?? {},
-      lastHeartbeatAt: incoming.lastHeartbeatAt || nowIso
-    };
+      const merged: ExamAttempt = {
+        ...(existing || {}),
+        ...incoming,
+        id: incoming.id,
+        examId: incoming.examId || existing?.examId || '',
+        studentId: incoming.studentId || existing?.studentId || '',
+        studentAdmissionNumber: incoming.studentAdmissionNumber ?? existing?.studentAdmissionNumber ?? '',
+        studentName: incoming.studentName ?? existing?.studentName ?? '',
+        startTime: incoming.startTime || existing?.startTime || nowIso,
+        endTime: incoming.endTime || existing?.endTime || nowIso,
+        status: incoming.status || existing?.status || 'in_progress',
+        savedAnswers: incoming.savedAnswers ?? existing?.savedAnswers ?? {},
+        flaggedQuestions: incoming.flaggedQuestions ?? existing?.flaggedQuestions ?? {},
+        lastHeartbeatAt: incoming.lastHeartbeatAt || nowIso
+      };
 
-    await db
-      .insert(examAttempts)
-      .values({
-        id: merged.id,
-        examId: merged.examId,
-        studentId: merged.studentId,
-        status: merged.status,
-        payload: merged as unknown as Record<string, unknown>,
-        lastHeartbeatAt: merged.lastHeartbeatAt || nowIso,
-        updatedAt: nowIso
-      })
-      .onConflictDoUpdate({
-        target: examAttempts.id,
-        set: {
-          examId: sql`excluded.exam_id`,
-          studentId: sql`excluded.student_id`,
-          status: sql`excluded.status`,
-          payload: sql`excluded.payload`,
-          lastHeartbeatAt: sql`excluded.last_heartbeat_at`,
-          updatedAt: sql`excluded.updated_at`
-        }
-      });
-
-    return merged;
+      await tx
+        .insert(examAttempts)
+        .values({
+          id: merged.id,
+          examId: merged.examId,
+          studentId: merged.studentId,
+          status: merged.status,
+          payload: merged as unknown as Record<string, unknown>,
+          lastHeartbeatAt: merged.lastHeartbeatAt || nowIso,
+          updatedAt: nowIso
+        })
+        .onConflictDoUpdate({
+          target: examAttempts.id,
+          set: {
+            examId: sql`excluded.exam_id`,
+            studentId: sql`excluded.student_id`,
+            status: sql`excluded.status`,
+            payload: sql`excluded.payload`,
+            lastHeartbeatAt: sql`excluded.last_heartbeat_at`,
+            updatedAt: sql`excluded.updated_at`
+          }
+        });
+      return merged;
+    });
   } catch (error) {
     console.error(`Durable exam attempt save failed (${incoming.id}):`, error);
     throw new Error('Durable database is unavailable; exam attempt state was not confirmed saved.');
