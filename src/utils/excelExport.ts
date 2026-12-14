@@ -1274,7 +1274,7 @@ export async function exportBatchResultSlipsToExcel(input: {
       item.student.resultWithheld ? 'WITHHELD' : grandTotal,
       item.student.resultWithheld ? 'WITHHELD' : avg,
       item.report?.overallPosition || '-',
-      String(item.report?.classAverage || item.classAverageLabel || '-'),
+      String(item.classAverageLabel || item.report?.classAverage || '-'),
       item.report?.classTeacherRemarks || '',
       item.report?.principalRemarks || '',
       item.report?.nextTermBegins || '',
@@ -1351,7 +1351,7 @@ export async function exportBatchResultSlipsToExcel(input: {
         maxTotalPossible,
         grandTotal,
         studentAverage,
-        classAverageLabel: item.report?.classAverage || item.classAverageLabel,
+        classAverageLabel: item.classAverageLabel || item.report?.classAverage,
         behaviours: item.report?.behaviours,
         skills: item.report?.skills,
         orientation: input.orientation || 'portrait'

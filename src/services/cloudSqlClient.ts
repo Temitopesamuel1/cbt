@@ -270,6 +270,35 @@ export async function fetchCaRecordsFromCloudSql(
   return data && data.durable === true && Array.isArray(data.records) ? data.records : null;
 }
 
+export interface ClassAverageSummaryPayload {
+  classGrade: string;
+  classAverage: number;
+  classAverageLabel: string;
+  scoredStudentCount: number;
+  totalStudentsInClass: number;
+  durable?: boolean;
+}
+
+export async function fetchClassAverageSummaryFromCloudSql(
+  filters: {
+    classGrade: string;
+    academicSession?: string;
+    term?: string;
+  },
+  getFirebaseToken: FirebaseTokenGetter
+): Promise<ClassAverageSummaryPayload | null> {
+  if (!filters.classGrade?.trim()) return null;
+  const params = new URLSearchParams();
+  params.set('classGrade', filters.classGrade.trim());
+  if (filters.academicSession?.trim()) params.set('academicSession', filters.academicSession.trim());
+  if (filters.term?.trim()) params.set('term', filters.term.trim());
+  const data = await authedJsonFetch<ClassAverageSummaryPayload>(
+    `/api/ca-records/class-summary?${params.toString()}`,
+    getFirebaseToken
+  );
+  return data && data.durable === true && typeof data.classAverage === 'number' ? data : null;
+}
+
 export async function saveCaRecordsToCloudSql(
   records: Array<Partial<StudentAssessmentRecord> & { id: string }>,
   getFirebaseToken: FirebaseTokenGetter

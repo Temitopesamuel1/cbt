@@ -113,6 +113,7 @@ import {
   fetchAttemptByIdFromCloudSql,
   fetchAttemptsFromCloudSql,
   fetchCaRecordsFromCloudSql,
+  fetchClassAverageSummaryFromCloudSql,
   fetchPortalEntitiesFromCloudSql,
   fetchPortalEntityByIdFromCloudSql,
   fetchPublicResultVerificationFromCloudSql,
@@ -129,8 +130,10 @@ import {
   saveQuestionsToCloudSql,
   saveTermReportsToCloudSql,
   subscribeCloudSqlPortalEvents,
+  type ClassAverageSummaryPayload,
   type PortalEntityCollection
 } from './cloudSqlClient';
+import { computeClassAssessmentStats } from '../utils/resultCalculations';
 
 export { clearCloudSqlPortalSession, getLastCloudSqlError };
 
@@ -11984,6 +11987,66 @@ export async function fetchClassAllAssessmentRecords(
   forceServer = false
 ): Promise<StudentAssessmentRecord[]> {
   return fetchAssessmentRecords(undefined, classGrade, academicSession, term, undefined, undefined, forceServer);
+}
+
+/**
+ * Fetches accurate class-wide overall average (%) and cohort counts for a class/session/term.
+ * Uses the server-side PostgreSQL aggregate endpoint first so even student sessions receive
+ * the true class average without exposing peer scores.
+ */
+export async function fetchClassAverageSummary(
+  classGrade: string,
+  academicSession: string,
+  term: string
+): Promise<ClassAverageSummaryPayload | null> {
+  const cls = (classGrade || '').trim();
+  if (!cls) return null;
+
+  const sqlSummary = await fetchClassAverageSummaryFromCloudSql(
+    { classGrade: cls, academicSession, term },
+    getFirebaseIdToken
+  ).catch(() => null);
+
+  if (sqlSummary) {
+    return sqlSummary;
+  }
+
+  try {
+    const [records, students, subjects, schoolSettings] = await Promise.all([
+      fetchClassAllAssessmentRecords(cls, academicSession, term, false).catch(() => [] as StudentAssessmentRecord[]),
+      fetchStudents(undefined, false).catch(() => [] as Student[]),
+      fetchSubjects().catch(() => [] as Subject[]),
+      fetchSchoolSettings(false).catch(() => null)
+    ]);
+    if (!records || records.length === 0) return null;
+
+    const stats = computeClassAssessmentStats({
+      records,
+      students: students.length > 0 ? students : undefined,
+      subjects: subjects.length > 0 ? subjects : undefined,
+      classGrade: cls,
+      academicSession,
+      term,
+      caWeights: schoolSettings?.caWeights
+    });
+
+    if (stats.scoredStudentCount === 0) return null;
+    // Prevent a student-scoped fallback (1 scored student out of >1 enrolled) from masking as class average
+    if (stats.scoredStudentCount === 1 && stats.totalStudentsInClass > 1) {
+      return null;
+    }
+
+    return {
+      classGrade: cls,
+      classAverage: stats.classAverage,
+      classAverageLabel: stats.classAverageLabel,
+      scoredStudentCount: stats.scoredStudentCount,
+      totalStudentsInClass: stats.totalStudentsInClass,
+      durable: false
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**

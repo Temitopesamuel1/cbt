@@ -37,7 +37,7 @@ import {
   fetchStudentTermReport,
   saveStudentTermReport,
   subscribeStudentAssessmentRecords,
-  fetchClassAllAssessmentRecords,
+  fetchClassAverageSummary,
   saveAssessmentBatch,
   deleteAssessmentRecord,
   fetchSubjects,
@@ -339,6 +339,7 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
   const [autoClassAverage, setAutoClassAverage] = useState<string>('');
+  const [manualClassAverageEdited, setManualClassAverageEdited] = useState<boolean>(false);
 
   useEffect(() => {
     setIsEditingInline(isEditable);
@@ -347,6 +348,8 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
   useEffect(() => {
     dirtyRowKeysRef.current.clear();
     setRemovedRecordIds([]);
+    setManualClassAverageEdited(false);
+    setAutoClassAverage('');
   }, [student.id, academicSession, term]);
 
   const getLabel = (key: string) =>
@@ -464,46 +467,35 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     return () => unsub();
   }, [student.id, student.admissionNumber, term, subjectRecords]);
 
-  // Auto-compute true class average from all scored class CA records when not explicitly passed or saved
+  // Auto-compute true class average from server/all scored class CA records whenever not explicitly passed
   useEffect(() => {
-    if (computedClassAverage || formData.classAverage || disableLiveSettingsSync) return;
+    if (computedClassAverage || disableLiveSettingsSync) return;
     const cls = (formData.classGrade || student.classGrade || '').trim();
     const sess = (formData.academicSession || academicSession || '').trim();
     const trm = (formData.term || term || '1st Term') as '1st Term' | '2nd Term' | '3rd Term';
     if (!cls) return;
 
     let active = true;
-    fetchClassAllAssessmentRecords(cls, sess, trm, false)
-      .then((recs) => {
-        if (!active || !Array.isArray(recs) || recs.length === 0) return;
-        const perStudent = new Map<string, { sum: number; count: number }>();
-        recs.forEach(r => {
-          if (!r || (!hasTeacherEnteredSubjectScores(r) && !(Number(r.totalScore) > 0))) return;
-          const total = Number(r.totalScore || 0);
-          if (total <= 0 && !r.manualScoreEdit) return;
-          const key = (r.studentId || r.admissionNumber || '').trim();
-          if (!key) return;
-          const prev = perStudent.get(key) || { sum: 0, count: 0 };
-          prev.sum += total;
-          prev.count += 1;
-          perStudent.set(key, prev);
-        });
-        const studentAvgs = Array.from(perStudent.values())
-          .filter(v => v.count > 0)
-          .map(v => v.sum / v.count);
-        if (studentAvgs.length > 0) {
-          const avg = studentAvgs.reduce((a, b) => a + b, 0) / studentAvgs.length;
-          setAutoClassAverage(`${avg.toFixed(1)}%`);
-        }
-      })
-      .catch(() => {});
+    const refreshClassAverage = () => {
+      fetchClassAverageSummary(cls, sess, trm)
+        .then((summary) => {
+          if (!active || !summary) return;
+          if (summary.classAverageLabel) {
+            setAutoClassAverage(summary.classAverageLabel);
+          }
+        })
+        .catch(() => {});
+    };
+
+    refreshClassAverage();
+    window.addEventListener('caRecordsUpdated', refreshClassAverage);
 
     return () => {
       active = false;
+      window.removeEventListener('caRecordsUpdated', refreshClassAverage);
     };
   }, [
     computedClassAverage,
-    formData.classAverage,
     formData.classGrade,
     formData.academicSession,
     formData.term,
@@ -952,12 +944,17 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
     setSaveFeedback(null);
     try {
       // 1. Save term report metadata (bio, psychomotor, skills, remarks, fees, signatures, customLabels)
+      const liveComputedClassAvg = computedClassAverage || autoClassAverage;
+      const resolvedClassAverageToSave = manualClassAverageEdited
+        ? String(formData.classAverage || '')
+        : liveComputedClassAvg || String(formData.classAverage || '');
       const reportToSave: StudentTermReportData = {
         ...formData,
-        classAverage: formData.classAverage || computedClassAverage || autoClassAverage || '',
+        classAverage: resolvedClassAverageToSave,
         updatedAt: new Date().toISOString()
       };
       const reportRes = await saveStudentTermReport(reportToSave);
+      setManualClassAverageEdited(false);
 
       // 2. Delete any explicitly removed saved rows
       for (const delId of removedRecordIds) {
@@ -1188,7 +1185,10 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
         maxTotalPossible: maxTotal,
         grandTotal: totals.grandTotal,
         studentAverage: avgNumeric,
-        classAverageLabel: computedClassAverage || autoClassAverage || formData.classAverage || '-',
+        classAverageLabel:
+          (manualClassAverageEdited && formData.classAverage
+            ? String(formData.classAverage)
+            : computedClassAverage || autoClassAverage || String(formData.classAverage || '')) || '-',
         behaviours: formData.behaviours,
         skills: formData.skills,
         ratingLabelForScore: getRatingWord,
@@ -1897,12 +1897,22 @@ export const HwsOfficialResultSlip: React.FC<HwsOfficialResultSlipProps> = ({
                               <input
                                 type="text"
                                 placeholder={computedClassAverage || autoClassAverage || 'Class Avg'}
-                                value={formData.classAverage || ''}
-                                onChange={(e) => setFormData({ ...formData, classAverage: e.target.value })}
+                                value={
+                                  manualClassAverageEdited
+                                    ? formData.classAverage || ''
+                                    : computedClassAverage || autoClassAverage || formData.classAverage || ''
+                                }
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  setManualClassAverageEdited(nextVal.trim() !== '');
+                                  setFormData({ ...formData, classAverage: nextVal });
+                                }}
                                 className="w-16 text-center font-black bg-blue-50 border-b border-blue-500 text-xs focus:bg-white"
                               />
                             ) : (
-                              formData.classAverage || computedClassAverage || autoClassAverage || '—'
+                              (manualClassAverageEdited && formData.classAverage
+                                ? formData.classAverage
+                                : computedClassAverage || autoClassAverage || formData.classAverage) || '—'
                             )}
                           </td>
                         ) : null}

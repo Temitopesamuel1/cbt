@@ -70,7 +70,8 @@ import {
   fetchAttendanceRecords,
   fetchClassTimetables,
   fetchFeeRecords,
-  fetchStudentTermReport
+  fetchStudentTermReport,
+  fetchClassAverageSummary
 } from '../../services/firebase';
 import { StudentPracticeQuiz } from './StudentPracticeQuiz';
 import { StudentCumulativeTranscript } from './StudentCumulativeTranscript';
@@ -78,6 +79,7 @@ import { StudentAiAdvisorView } from './StudentAiAdvisorView';
 import { StudentProfileView } from './StudentProfileView';
 import { HwsOfficialResultSlip } from '../common/HwsOfficialResultSlip';
 import { exportOfficialResultSlipToExcel } from '../../utils/excelExport';
+import { deduplicateScoredSubjectRecords, resolveMaxTotal } from '../../utils/resultCalculations';
 
 interface StudentDashboardViewProps {
   student: Student;
@@ -493,9 +495,19 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
     try {
       const sess = selectedCaSession || schoolSettings?.academicSession || currentStudent.academicSession || '2025/2026';
       const trm = selectedCaTerm !== 'All Terms' ? selectedCaTerm : (schoolSettings?.currentTerm || '1st Term');
-      const report = await fetchStudentTermReport(currentStudent.id, sess, trm, currentStudent).catch(() => null);
+      const [report, classSummary] = await Promise.all([
+        fetchStudentTermReport(currentStudent.id, sess, trm, currentStudent).catch(() => null),
+        fetchClassAverageSummary(currentStudent.classGrade, sess, trm).catch(() => null)
+      ]);
 
-      const safeSubjects = filteredCaRecords.map(r => {
+      const maxTotal = resolveMaxTotal(caMeta);
+      const dedupedSubjects = deduplicateScoredSubjectRecords(filteredCaRecords, {
+        academicSession: sess,
+        term: trm,
+        maxTotal
+      });
+
+      const safeSubjects = dedupedSubjects.map(r => {
         const isWithheld = currentStudent.withheldSubjectIds?.some(
           w => w.trim().toLowerCase() === r.subjectName.trim().toLowerCase()
         );
@@ -518,11 +530,6 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
       const released = safeSubjects.filter(s => s.remark !== 'WITHHELD');
       const grandTotal = released.reduce((sum, r) => sum + (Number(r.totalScore) || 0), 0);
       const studentAverage = released.length > 0 ? Number((grandTotal / released.length).toFixed(1)) : 0;
-      const maxTotal =
-        (caMeta.assignmentMax || 0) +
-        (caMeta.firstCaMax || 0) +
-        (caMeta.secondCaMax || 0) +
-        (caMeta.examMax || 0) || 100;
 
       await exportOfficialResultSlipToExcel({
         schoolName: schoolSettings?.schoolName || "HONEY'S WORLD HIGH SCHOOL",
@@ -547,7 +554,7 @@ export const StudentDashboardView: React.FC<StudentDashboardViewProps> = ({
         maxTotalPossible: maxTotal,
         grandTotal,
         studentAverage,
-        classAverageLabel: report?.classAverage || '-',
+        classAverageLabel: classSummary?.classAverageLabel || report?.classAverage || '-',
         behaviours: report?.behaviours,
         skills: report?.skills
       });

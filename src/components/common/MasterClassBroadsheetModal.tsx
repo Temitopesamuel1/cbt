@@ -32,6 +32,13 @@ import {
   getLastFirestoreWriteFailure
 } from '../../services/firebase';
 import { exportMasterBroadsheetToExcel } from '../../utils/excelExport';
+import {
+  deduplicateScoredSubjectRecords,
+  isScoredAssessmentRecord,
+  normalizeSubjectKey,
+  resolveMaxTotal,
+  resolveRecordTotalScore
+} from '../../utils/resultCalculations';
 
 interface MasterClassBroadsheetModalProps {
   isOpen: boolean;
@@ -162,34 +169,44 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
 
   // Compute student rows, averages, GPA, and competition ranking (1st, 2nd, 2nd, 4th)
   const { rankedRows, subjectAverages, overallClassAverage } = useMemo(() => {
+    const maxTotal = resolveMaxTotal(settings?.caWeights);
     const rosterStudentIds = new Set(students.map(s => (s.id || '').trim()).filter(Boolean));
     const baseRows: Omit<StudentMatrixRow, 'rank' | 'positionLabel'>[] = classStudents.map(stu => {
-      const scoresBySubjectKey: Record<string, StudentAssessmentRecord> = {};
-
-      records.forEach(rec => {
-        if (!hasScoreData(rec)) return;
-        if (!doesCaRecordBelongToStudent(rec, stu.id, stu.admissionNumber, rosterStudentIds)) return;
-
-        const sk = normSubj(rec.subjectName);
-        if (!sk) return;
-        const prev = scoresBySubjectKey[sk];
-        if (!prev || new Date(rec.updatedAt || 0).getTime() >= new Date(prev.updatedAt || 0).getTime()) {
-          scoresBySubjectKey[sk] = rec;
-        }
+      const stuRawRecs = records.filter(
+        rec =>
+          isScoredAssessmentRecord(rec, maxTotal) &&
+          doesCaRecordBelongToStudent(rec, stu.id, stu.admissionNumber, rosterStudentIds)
+      );
+      const subjRecs = deduplicateScoredSubjectRecords(stuRawRecs, {
+        academicSession,
+        term,
+        subjects,
+        maxTotal
       });
 
-      const subjRecs = Object.values(scoresBySubjectKey).filter(
-        r => Number(r.totalScore || 0) > 0 || Boolean(r.manualScoreEdit)
-      );
-      const totalScoreSum = subjRecs.reduce((sum, r) => sum + (Number(r.totalScore) || 0), 0);
+      const scoresBySubjectKey: Record<string, StudentAssessmentRecord> = {};
+      subjRecs.forEach(rec => {
+        const sk = normalizeSubjectKey(rec.subjectName || rec.subjectId);
+        if (sk) scoresBySubjectKey[sk] = rec;
+      });
+
+      const totalScoreSum = subjRecs.reduce((sum, r) => sum + resolveRecordTotalScore(r, maxTotal), 0);
       const subjectsCount = subjRecs.length;
-      const averagePct = subjectsCount > 0 ? Number((totalScoreSum / subjectsCount).toFixed(1)) : 0;
+      const averagePct =
+        subjectsCount > 0 ? Number(((totalScoreSum / (subjectsCount * maxTotal)) * 100).toFixed(1)) : 0;
       const gpa =
         subjectsCount > 0
           ? Number(
               (
-                subjRecs.reduce((sum, r) => sum + calculateGradePoint(Number(r.totalScore) || 0, settings?.gradingScale), 0) /
-                subjectsCount
+                subjRecs.reduce(
+                  (sum, r) =>
+                    sum +
+                    calculateGradePoint(
+                      maxTotal > 0 ? (resolveRecordTotalScore(r, maxTotal) / maxTotal) * 100 : 0,
+                      settings?.gradingScale
+                    ),
+                  0
+                ) / subjectsCount
               ).toFixed(2)
             )
           : 0;
@@ -245,8 +262,8 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
     subjectColumns.forEach(col => {
       const vals = ranked
         .map(row => row.scoresBySubjectKey[col.key])
-        .filter((r): r is StudentAssessmentRecord => Boolean(r && (Number(r.totalScore || 0) > 0 || r.manualScoreEdit)))
-        .map(r => Number(r.totalScore) || 0);
+        .filter((r): r is StudentAssessmentRecord => Boolean(r && isScoredAssessmentRecord(r, maxTotal)))
+        .map(r => resolveRecordTotalScore(r, maxTotal));
       subjAvgMap[col.key] =
         vals.length > 0 ? Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1)) : 0;
     });
@@ -262,7 +279,7 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
       subjectAverages: subjAvgMap,
       overallClassAverage: overallAvg
     };
-  }, [classStudents, records, subjectColumns, settings?.gradingScale]);
+  }, [classStudents, students, records, subjects, subjectColumns, academicSession, term, settings?.caWeights, settings?.gradingScale]);
 
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -321,7 +338,7 @@ export const MasterClassBroadsheetModal: React.FC<MasterClassBroadsheetModalProp
         academicSession,
         term,
         noInClass: String(rankedRows.length),
-        classAverage: `${overallClassAverage}%`,
+        classAverage: `${overallClassAverage.toFixed(1)}%`,
         overallPosition: row.positionLabel,
         updatedAt: nowIso
       }));
