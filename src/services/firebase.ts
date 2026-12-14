@@ -10686,7 +10686,8 @@ export async function fetchAssessmentRecords(
     studentId
   );
   const mergedMap: Record<string, StudentAssessmentRecord> = {};
-  const allLocal = getStoredPortalApiToken() ? [] : readLocalCaRecords();
+  const cachedLocal = readLocalCaRecords();
+  const allLocal = getStoredPortalApiToken() ? [] : cachedLocal;
 
   // Browser snapshots are compatibility caches only, never authoritative in SQL mode.
   if (!getStoredPortalApiToken()) {
@@ -10778,7 +10779,7 @@ export async function fetchAssessmentRecords(
             }
           });
         }
-        const preserved = allLocal.filter(r => !matchesFilters(r));
+        const preserved = (getStoredPortalApiToken() ? cachedLocal : allLocal).filter(r => !matchesFilters(r));
         writeLocalCaRecordsMerged([...preserved, ...Object.values(mergedMap)]);
       } else {
         const queries = buildQueries();
@@ -11207,10 +11208,8 @@ export async function fetchStudentAllAssessmentRecords(
         rec?.id && isStudentMatch(rec)
       );
       const result = deduplicateCaRecordsByEntity(authoritative);
-      if (result.length > 0) {
-        const others = allLocal.filter(r => !isStudentMatch(r));
-        writeLocalCaRecordsMerged([...others, ...result]);
-      }
+      const others = allLocal.filter(r => !isStudentMatch(r));
+      writeLocalCaRecordsMerged([...others, ...result]);
       return result;
     }
     if (Array.isArray(sqlRecords)) {
@@ -12094,31 +12093,30 @@ export async function fetchStudentTermReport(
     console.warn('Firestore fetch warning for termReport, checking local cache:', err);
   }
 
-  if (getStoredPortalApiToken()) {
-    throw new Error('PostgreSQL term reports are unavailable; refusing stale Firestore or browser-cache fallback.');
-  }
-  if (dirtyDraft) return dirtyDraft;
+  if (!getStoredPortalApiToken()) {
+    if (dirtyDraft) return dirtyDraft;
 
-  try {
-    const local = localStorage.getItem(`prime_term_report_${reportDocId}`);
-    if (local) {
-      return JSON.parse(local) as StudentTermReportData;
-    }
-    const allRaw = localStorage.getItem('prime_term_reports_all');
-    const localList = allRaw
-      ? (JSON.parse(allRaw) as StudentTermReportData[])
-      : await idbGet<StudentTermReportData[]>('prime_term_reports_all');
-    if (Array.isArray(localList)) {
-      const match = localList.find(r => {
-        const idOk = r.studentId === studentId || r.id === reportDocId;
-        const admOk = Boolean(normAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm) && (r.admissionNumber || '').trim().toUpperCase() === normAdm);
-        const termOk = !targetTermNorm || normalizeTermCode(r.term) === targetTermNorm;
-        const sessOk = !targetSessNorm || normalizeSessionCode(r.academicSession) === targetSessNorm;
-        return (idOk || admOk) && termOk && sessOk;
-      });
-      if (match) return match;
-    }
-  } catch {}
+    try {
+      const local = localStorage.getItem(`prime_term_report_${reportDocId}`);
+      if (local) {
+        return JSON.parse(local) as StudentTermReportData;
+      }
+      const allRaw = localStorage.getItem('prime_term_reports_all');
+      const localList = allRaw
+        ? (JSON.parse(allRaw) as StudentTermReportData[])
+        : await idbGet<StudentTermReportData[]>('prime_term_reports_all');
+      if (Array.isArray(localList)) {
+        const match = localList.find(r => {
+          const idOk = r.studentId === studentId || r.id === reportDocId;
+          const admOk = Boolean(normAdm && !PLACEHOLDER_ADMISSION_NUMBERS.has(normAdm) && (r.admissionNumber || '').trim().toUpperCase() === normAdm);
+          const termOk = !targetTermNorm || normalizeTermCode(r.term) === targetTermNorm;
+          const sessOk = !targetSessNorm || normalizeSessionCode(r.academicSession) === targetSessNorm;
+          return (idOk || admOk) && termOk && sessOk;
+        });
+        if (match) return match;
+      }
+    } catch {}
+  }
 
   const clsUpper = (fallbackStudent?.classGrade || '').toUpperCase();
   return {
