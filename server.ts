@@ -107,16 +107,18 @@ function emitPortalEvent(type: string, scopeId = ''): void {
   });
 }
 
-setInterval(() => {
-  if (sseClients.size === 0) return;
-  sseClients.forEach(client => {
-    try {
-      client.res.write(`: ping ${Date.now()}\n\n`);
-    } catch {
-      sseClients.delete(client);
-    }
-  });
-}, 25_000).unref();
+if (!isCloudflareWorker) {
+  setInterval(() => {
+    if (sseClients.size === 0) return;
+    sseClients.forEach(client => {
+      try {
+        client.res.write(`: ping ${Date.now()}\n\n`);
+      } catch {
+        sseClients.delete(client);
+      }
+    });
+  }, 25_000).unref();
+}
 
 // Liveness/startup health check endpoint for Cloud Run; DB durability is enforced on /api/health/storage
 // (and on /healthz only when REQUIRE_DURABLE_STORAGE=true is explicitly enabled).
