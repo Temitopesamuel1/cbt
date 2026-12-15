@@ -33,6 +33,19 @@ The first deploy will use the Cloudflare-provided `workers.dev` hostname. A cust
 
 The existing idempotent baseline SQL is `migrations/0001_honeysworld_baseline.sql`. Before running it against the current Supabase database, take a fresh export and inspect current table names and row counts. The migration uses `CREATE TABLE IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`; it does not copy Firestore data and does not delete rows. Run it through the Supabase SQL editor only if the required tables are actually missing.
 
+## Encrypted PostgreSQL backups
+
+The repository includes a daily encrypted export workflow at `.github/workflows/backup-postgres-encrypted.yml`. Supabase Free does not provide automatic database backups, so configure this before any live use.
+
+1. Generate an age key pair on a trusted computer and keep the private key offline:
+   `age-keygen -o honeysworld-backup-key.txt`
+2. Copy only the public `age1...` recipient printed by the command into the GitHub Actions secret `BACKUP_AGE_PUBLIC_KEY`.
+3. Add `SUPABASE_DATABASE_URL` as a GitHub Actions secret. Use the existing Supabase Session Pooler connection string. Never commit it.
+4. Run **Actions → Encrypted daily PostgreSQL backup → Run workflow** once and confirm that an encrypted backup artifact is created.
+5. Keep the private key separate from GitHub. To restore, download an artifact, decrypt it with the private key, then restore into a separate test database first. Never test a restore over the live school database.
+
+Artifacts are encrypted before upload and retained for 90 days. Download and archive them to an additional secure location periodically; GitHub artifact retention is not permanent backup storage.
+
 ## Production verification (mandatory)
 
 After deployment, test these endpoints:
