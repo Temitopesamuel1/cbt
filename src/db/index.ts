@@ -123,7 +123,12 @@ export const createPool = () => {
             : tcpTlsConfig;
 
     const sanitizedUser = (process.env['SQL_USER'] || '').trim();
-    const sanitizedDatabase = (process.env['SQL_DB_NAME'] || '').trim();
+    // Supabase's PostgreSQL database is named "postgres". AI Studio-managed Cloud Run
+    // can expose a locked SQL_DB_NAME value belonging to a previous Cloud SQL setup.
+    // When the configured host is Supabase, use its canonical database name instead
+    // of allowing that stale Cloud SQL value to break the connection.
+    const configuredDatabase = (process.env['SQL_DB_NAME'] || '').trim();
+    const sanitizedDatabase = isSupabaseHost ? 'postgres' : configuredDatabase;
     // Strip trailing CR/LF commonly introduced when piping secrets into Cloud Run Secret Manager.
     const sanitizedPassword = (process.env['SQL_PASSWORD'] || '').replace(/[\r\n]+$/, '');
 
