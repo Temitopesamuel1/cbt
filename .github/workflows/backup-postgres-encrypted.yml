@@ -12,19 +12,32 @@ jobs:
   backup:
     runs-on: ubuntu-latest
     steps:
+      - name: Check backup configuration
+        id: backup-config
+        env:
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          BACKUP_AGE_PUBLIC_KEY: ${{ secrets.BACKUP_AGE_PUBLIC_KEY }}
+        run: |
+          if [ -z "$SUPABASE_DATABASE_URL" ] || [ -z "$BACKUP_AGE_PUBLIC_KEY" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Encrypted backups are not configured yet. Add SUPABASE_DATABASE_URL and BACKUP_AGE_PUBLIC_KEY secrets."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install PostgreSQL client and age
+        if: steps.backup-config.outputs.configured == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y postgresql-client age
 
       - name: Create encrypted database export
+        if: steps.backup-config.outputs.configured == 'true'
         env:
           SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
           BACKUP_AGE_PUBLIC_KEY: ${{ secrets.BACKUP_AGE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
-          test -n "$SUPABASE_DATABASE_URL" || { echo "Missing SUPABASE_DATABASE_URL secret"; exit 1; }
-          test -n "$BACKUP_AGE_PUBLIC_KEY" || { echo "Missing BACKUP_AGE_PUBLIC_KEY secret"; exit 1; }
           mkdir -p /tmp/hwhs-backup
           backup_file="/tmp/hwhs-backup/honeysworld-postgres-$(date -u +%Y%m%dT%H%M%SZ).dump.age"
           pg_dump --format=custom --no-owner --no-acl "$SUPABASE_DATABASE_URL" | age --recipient "$BACKUP_AGE_PUBLIC_KEY" > "$backup_file"
@@ -32,6 +45,7 @@ jobs:
           sha256sum "$backup_file" | tee /tmp/hwhs-backup/SHA256SUMS.txt
 
       - name: Store encrypted backup artifact
+        if: steps.backup-config.outputs.configured == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: honeysworld-postgres-encrypted-backup-${{ github.run_id }}
