@@ -25,5 +25,8 @@
   ],
   "observability": {
     "enabled": true
+  },
+  "alias": {
+    "vite": "./worker-vite-stub.ts"
   }
 }
