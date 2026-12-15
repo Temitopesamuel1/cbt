@@ -60,7 +60,8 @@ import { computeClassAssessmentStats } from './src/utils/resultCalculations.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
+export const app = express();
+const isCloudflareWorker = Boolean((globalThis as typeof globalThis & { __CLOUDFLARE_WORKERS__?: boolean }).__CLOUDFLARE_WORKERS__);
 const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '15mb' }));
@@ -1402,13 +1403,17 @@ async function startServer() {
     });
   });
 
-  const appRoot = fs.existsSync(path.join(__dirname, 'package.json'))
-    ? __dirname
-    : fs.existsSync(path.join(__dirname, '..', 'package.json'))
-      ? path.resolve(__dirname, '..')
-      : process.cwd();
-  const distDir = path.join(appRoot, 'dist');
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
+  const appRoot = isCloudflareWorker
+    ? ''
+    : fs.existsSync(path.join(__dirname, 'package.json'))
+      ? __dirname
+      : fs.existsSync(path.join(__dirname, '..', 'package.json'))
+        ? path.resolve(__dirname, '..')
+        : process.cwd();
+  const distDir = isCloudflareWorker ? '' : path.join(appRoot, 'dist');
+  const isProd =
+    process.env.NODE_ENV === 'production' &&
+    (isCloudflareWorker || fs.existsSync(distDir));
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -1417,7 +1422,7 @@ async function startServer() {
       appType: 'spa'
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (!isCloudflareWorker) {
     // Serve compiled static assets from dist (including .well-known for Android Play Store TWA verification)
     app.use(express.static(distDir, {
       dotfiles: 'allow',
@@ -1477,7 +1482,8 @@ async function startServer() {
   });
 }
 
-void startServer().catch((error) => {
+export const serverReady = startServer().catch((error) => {
   console.error('[startup] Application did not start safely:', error);
-  process.exitCode = 1;
+  if (!isCloudflareWorker) process.exitCode = 1;
+  throw error;
 });
