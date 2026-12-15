@@ -1,0 +1,53 @@
+name: Validate Cloudflare Worker deployment bundle
+
+on:
+  push:
+    branches: [deployment/cloudflare-workers]
+    paths:
+      - 'src/**'
+      - 'server.ts'
+      - 'worker.ts'
+      - 'wrangler.jsonc'
+      - 'package.json'
+      - 'bun.lock'
+      - 'public/**'
+      - 'index.html'
+      - '.github/workflows/validate-cloudflare.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'server.ts'
+      - 'worker.ts'
+      - 'wrangler.jsonc'
+      - 'package.json'
+      - 'bun.lock'
+      - 'public/**'
+      - 'index.html'
+
+permissions:
+  contents: read
+
+jobs:
+  validate-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Type-check
+        run: bun run lint
+
+      - name: Build production application
+        run: bun run build
+
+      - name: Bundle Cloudflare Worker without deploying
+        run: npx --yes wrangler deploy --dry-run

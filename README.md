@@ -25,8 +25,8 @@ The application serves three distinct institutional stakeholders with strict rol
 | **Bundler & Build Tool** | Vite 8 (Native ESM bundling, dynamic code splitting) |
 | **Styling & Design System** | Tailwind CSS v4 (`@tailwindcss/vite`), Zero-Pill Typography, Responsive Layouts |
 | **AI Academic Advisor** | Google GenAI SDK (`@google/genai`), Google Gemini 3.8 Flash (`gemini-3.8-flash`) |
-| **Database & Real-time Sync** | Google Cloud Firestore (v13 Firebase SDK), Real-time Snapshots, Security Rules |
-| **Production Server** | Node.js 22 + Express (Dynamic `$PORT` binding for Cloud Run / Container deployment) |
+| **Authoritative school database** | PostgreSQL via Drizzle ORM; Firebase Authentication and legacy Firestore compatibility remain during data reconciliation |
+| **API Server & Independent Hosting** | Node.js + Express; Cloudflare Workers adapter, Workers Static Assets, and Hyperdrive for PostgreSQL |
 | **Icons & Visuals** | Lucide React, Canvas Confetti |
 
 ---
@@ -188,10 +188,10 @@ Here is where every element and functionality of the application lives:
 
 ---
 
-### C. Database & Security Layer (`firestore.rules`, `src/services/firebase.ts`)
-- Configured for project `ai-studio-primecbtpractice-04b8cb97-2db7-4c39-a5cf-d6203d6d046e`.
-- Security rules enforce schema constraints on `examinations`, `questions`, `students`, `teachers`, `attempts`, `submissions`, and `caRecords`.
-- Real-time client listeners (`onSnapshot`) combined with cross-tab local storage broadcasts (`caRecordsUpdated`) ensure instant synchronization across student and teacher tabs.
+### C. Database & Security Layer (`src/db/`, `src/middleware/auth.ts`)
+- PostgreSQL is the authoritative store for school records accessed through the Express API and Drizzle ORM. The required tables are defined in `src/db/schema.ts` and the idempotent baseline is `migrations/0001_honeysworld_baseline.sql`.
+- Firebase Authentication and legacy Firestore code remain for compatibility and recovery while historical data is reconciled. Firestore and browser caches must not be treated as proof that a PostgreSQL write succeeded.
+- Production API access uses signed portal sessions and role-aware middleware. Database credentials and session-signing secrets belong only in backend secrets, never in frontend variables or Git.
 
 ---
 
