@@ -7,11 +7,23 @@ import * as schema from './schema.ts';
 // A database is configured only when every credential required for an authenticated
 // PostgreSQL connection is present. Missing passwords must never be mistaken for
 // a usable durable database.
+declare global {
+  // Set by worker.ts before the database module is imported. The connection string
+  // is supplied by Cloudflare Hyperdrive and is never stored in source control.
+  var __HYPERDRIVE_CONNECTION_STRING: string | undefined;
+  var __CLOUDFLARE_WORKERS__: boolean | undefined;
+}
+
+const hyperdriveConnectionString = globalThis.__HYPERDRIVE_CONNECTION_STRING;
+
 export const isSqlConfigured = Boolean(
-  process.env['SQL_HOST']?.trim() &&
-  process.env['SQL_DB_NAME']?.trim() &&
-  process.env['SQL_USER']?.trim() &&
-  process.env['SQL_PASSWORD']
+  hyperdriveConnectionString ||
+  (
+    process.env['SQL_HOST']?.trim() &&
+    process.env['SQL_DB_NAME']?.trim() &&
+    process.env['SQL_USER']?.trim() &&
+    process.env['SQL_PASSWORD']
+  )
 );
 
 interface ResolvedHostInfo {
@@ -92,6 +104,23 @@ declare global {
 export const createPool = () => {
   if (!isSqlConfigured) return undefined;
   if (!global._postgresPool) {
+    if (hyperdriveConnectionString) {
+      // Hyperdrive owns upstream pooling/TLS. Keep a small per-isolate client pool
+      // and use its generated connection string rather than exposing DB credentials.
+      global._postgresPool = new Pool({
+        connectionString: hyperdriveConnectionString,
+        max: Number(process.env['SQL_POOL_MAX'] || 5),
+        connectionTimeoutMillis: 15000,
+        idleTimeoutMillis: 30000,
+        keepAlive: true,
+        application_name: 'honeysworld-school-cbt'
+      });
+      global._postgresPool.on('error', (err) => {
+        console.error('Unexpected error on Hyperdrive SQL pool client:', err);
+      });
+      return global._postgresPool;
+    }
+
     const port = Number(process.env['SQL_PORT'] || 5432);
     const resolved = resolveSqlHost(process.env['SQL_HOST'] || '', port);
     const host = resolved.host;
@@ -162,7 +191,7 @@ try {
   }
   db = drizzle(pool, { schema });
 } catch {
-  console.warn('[AI Studio] PostgreSQL is not configured; database operations will fail explicitly.');
+  console.warn('PostgreSQL is not configured; database operations will fail explicitly.');
   const unavailable = new Proxy(
     () => {
       throw new Error('PostgreSQL is not configured. This operation cannot be treated as saved or loaded.');
@@ -216,8 +245,9 @@ export async function getStorageHealth(): Promise<{
     };
   }
 
-  const port = Number(process.env['SQL_PORT'] || 5432);
-  const hostInfo = resolveSqlHost(process.env['SQL_HOST'] || '', port);
+  const hyperdriveUrl = hyperdriveConnectionString ? new URL(hyperdriveConnectionString) : null;
+  const port = Number(process.env['SQL_PORT'] || hyperdriveUrl?.port || 5432);
+  const hostInfo = resolveSqlHost(process.env['SQL_HOST'] || hyperdriveUrl?.hostname || '', port);
 
   try {
     const pool = createPool();
