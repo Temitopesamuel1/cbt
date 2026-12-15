@@ -50,4 +50,12 @@ Do not direct real school users to the new hostname until these checks pass. Kee
 
 The current application uses an in-process Server-Sent Events broadcaster. That is not a cross-isolate event bus in a horizontally scaled serverless runtime. PostgreSQL remains the durable source of truth, but live cross-device notifications must be verified; if they do not reach users across Worker isolates, replace the in-process broadcaster with a shared realtime channel before depending on instant updates. A failed database write must never be shown as saved.
 
-Cloudflare Workers and Supabase Free are subject to service limits. This is an independent deployment path, not a paid high-availability SLA. For a school-critical production service, maintain encrypted off-platform backups and test restoration regularly.
+## Free-tier limits — important for a school portal
+
+This route can be started without a payment card, but the free tiers are not a university-grade availability guarantee:
+
+- Cloudflare Workers Free currently allows 100,000 requests per day and only 10 ms of CPU time per request. Authentication, large roster processing, or score-batch operations can exceed that CPU allowance. Hyperdrive Free is limited to 100,000 SQL statements per day.
+- Supabase Free currently provides 500 MB of database storage, can pause a project after a week of low activity, and does not include automatic database backups.
+- A successful deployment does not remove those provider limits. The school must keep independent encrypted database exports and test restoration.
+
+Therefore, use the free deployment as an independent pilot and complete real load tests before using it for live examinations or official results. A school-critical production service with predictable uptime, automatic backups, and room for heavy concurrent use requires a funded hosting/database tier. I will not describe the free tier as a guaranteed high-availability university system.
