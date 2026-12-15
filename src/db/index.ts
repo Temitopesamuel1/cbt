@@ -122,11 +122,16 @@ export const createPool = () => {
             ? false
             : tcpTlsConfig;
 
+    const sanitizedUser = (process.env['SQL_USER'] || '').trim();
+    const sanitizedDatabase = (process.env['SQL_DB_NAME'] || '').trim();
+    // Strip trailing CR/LF commonly introduced when piping secrets into Cloud Run Secret Manager.
+    const sanitizedPassword = (process.env['SQL_PASSWORD'] || '').replace(/[\r\n]+$/, '');
+
     global._postgresPool = new Pool({
       host,
-      user: process.env['SQL_USER'],
-      password: process.env['SQL_PASSWORD'],
-      database: process.env['SQL_DB_NAME'],
+      user: sanitizedUser,
+      password: sanitizedPassword,
+      database: sanitizedDatabase,
       port,
       // Unix sockets & local internal proxies do not use TLS; public/Supabase hosts use TLS.
       ssl: sslConfig,
